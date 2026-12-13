@@ -1597,6 +1597,11 @@ td .bar {
   color: var(--amber);
 }
 
+.stat-icon.red {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
 .stat-card > strong {
   display: block;
   font-size: 32px;
@@ -1966,8 +1971,57 @@ td .bar {
   color: var(--text-tertiary);
 }
 
-.metadata .json-wrap {
+.metadata .json-wrap,
+.metadata .error,
+.metadata .raw {
   grid-column: 1 / -1;
+}
+
+.credential-box {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--r-md);
+  background: var(--bg-surface-secondary);
+  border: 1px solid var(--border);
+}
+
+.credential-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.credential-box-head strong {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.credential-box p {
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.credential-box .actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.credential-fallback summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.credential-fallback[open] summary {
+  margin-bottom: 10px;
 }
 
 .tool-cards {
@@ -2488,6 +2542,12 @@ td .bar {
   background: var(--amber-soft);
   border-color: transparent;
   color: var(--amber);
+}
+
+.notice.success {
+  background: var(--green-soft);
+  border-color: transparent;
+  color: var(--green);
 }
 
 .token-notice {

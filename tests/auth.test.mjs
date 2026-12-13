@@ -159,6 +159,10 @@ async function upstream(t, options = {}) {
       });
       return res.end(imageMode === "svg" ? "<svg/>" : png);
     }
+    if (u.pathname === "/_synapse/admin/v1/media/delete")
+      return send({ total: 4, deleted_media: [] });
+    if (u.pathname === "/_synapse/admin/v1/purge_media_cache")
+      return send({ deleted: 2 });
     return send({});
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -575,4 +579,102 @@ test("OAuth supports a separately configured private authorization server", asyn
     ),
   );
   assert.ok(!issuer.calls.some((c) => c.path.endsWith("/whoami")));
+});
+
+test("policy OAuth credential authorizes independently, auto-refreshes on cleanup, and revokes cleanly", async (t) => {
+  const { app, up } = await fixture(t, { oauth: true, short: true });
+  const login = await post(app, "/login", { accessToken: "admin-web-token" });
+  assert.equal(login.res.status, 200);
+  const cookie = sessionCookie(login.res);
+  const csrf = login.data.csrf;
+  const start = await post(
+    app,
+    "/policy/auth/start",
+    {},
+    { cookie, "x-csrf-token": csrf },
+  );
+  assert.equal(start.res.status, 200, JSON.stringify(start.data));
+  const authCookie = start.res.headers.get("set-cookie").split(";")[0];
+  const auth = await fetch(start.data.url, { redirect: "manual" });
+  const cb = new URL(auth.headers.get("location"));
+  const done = await callback(app, cb, authCookie);
+  assert.equal(done.status, 303);
+  assert.equal(done.headers.get("location"), "/?policy_auth=ok#media");
+  const disk = await readFile(join(app.directory, "state.json"), "utf8");
+  assert.ok(!disk.includes("oauth-access"));
+  assert.ok(!disk.includes("initial-refresh"));
+  const beforeSave = await (
+    await fetch(app.base + "/api/policy", { headers: { cookie } })
+  ).json();
+  assert.equal(beforeSave.hasCredential, true);
+  assert.equal(beforeSave.credentialType, "oauth");
+  assert.equal(beforeSave.owner, "@admin:test");
+  assert.equal(beforeSave.enabled, false);
+  const saveRes = await fetch(app.base + "/api/policy", {
+    method: "PUT",
+    headers: {
+      origin: "http://admin.test",
+      "content-type": "application/json",
+      cookie,
+      "x-csrf-token": csrf,
+    },
+    body: JSON.stringify({
+      enabled: true,
+      localDays: 90,
+      remoteDays: 30,
+      intervalHours: 24,
+      sizeGt: 1024,
+      keepProfiles: true,
+      confirm: true,
+    }),
+  });
+  assert.equal(saveRes.status, 200);
+  const run = await post(
+    app,
+    "/policy/run",
+    { confirm: true },
+    { cookie, "x-csrf-token": csrf },
+  );
+  assert.equal(run.res.status, 200, JSON.stringify(run.data));
+  assert.equal(run.data.lastResult.ok, true);
+  assert.equal(run.data.lastResult.credentialType, "oauth");
+  assert.deepEqual(run.data.lastResult.counts, {
+    deleteOldMedia: 4,
+    purgeRemote: 2,
+  });
+  assert.equal(up.refreshes, 1);
+  assert.ok(
+    up.calls.some(
+      (c) =>
+        c.path === "/_synapse/admin/v1/media/delete" &&
+        c.auth === "Bearer refreshed-access",
+    ),
+  );
+  const diskAfter = await readFile(join(app.directory, "state.json"), "utf8");
+  assert.ok(!diskAfter.includes("rotated-refresh"));
+  assert.ok(!diskAfter.includes("refreshed-access"));
+  const revoked = await post(
+    app,
+    "/policy/credential/revoke",
+    { confirm: true },
+    { cookie, "x-csrf-token": csrf },
+  );
+  assert.equal(revoked.res.status, 200);
+  assert.equal(revoked.data.hasCredential, false);
+  assert.equal(revoked.data.credentialType, "none");
+  assert.equal(revoked.data.enabled, false);
+  for (
+    let i = 0;
+    i < 30 &&
+    !up.calls.some(
+      (c) => c.path === "/revoke" && c.data.token === "rotated-refresh",
+    );
+    i++
+  )
+    await new Promise((r) => setTimeout(r, 10));
+  assert.ok(
+    up.calls.some(
+      (c) => c.path === "/revoke" && c.data.token === "rotated-refresh",
+    ),
+  );
 });

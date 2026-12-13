@@ -1,7 +1,9 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Clock3,
   HardDrive,
+  KeyRound,
+  LoaderCircle,
   Play,
   Save,
   Search,
@@ -34,13 +36,26 @@ export function MediaPage({
   operate: Operate;
   session?: Session;
 }) {
-  const [tab, setTab] = useState("stats"),
+  const initialPolicyAuth =
+    new URLSearchParams(location.search).get("policy_auth") || "";
+  const initialTab =
+    initialPolicyAuth
+      ? "lifecycle"
+      : sessionStorage.getItem("media_tab") || "stats";
+  const [tab, setTab] = useState(initialTab),
+    [policyAuth, setPolicyAuth] = useState(initialPolicyAuth),
     [selected, setSelected] = useState<Data[]>([]),
     [cleanup, setCleanup] = useState<Data[] | null>(null),
     [mxc, setMxc] = useState(""),
     [metadata, setMetadata] = useState<Data>(),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
+  useEffect(() => {
+    sessionStorage.removeItem("media_tab");
+    if (initialPolicyAuth) {
+      history.replaceState(null, "", "/#media");
+    }
+  }, [initialPolicyAuth]);
   const stats = useInfinite(
     (from) =>
       admin(
@@ -231,7 +246,12 @@ export function MediaPage({
           />
         </Panel>
       ) : tab === "lifecycle" ? (
-        <Lifecycle operate={operate} />
+        <Lifecycle
+          operate={operate}
+          session={session}
+          policyAuth={policyAuth}
+          clearPolicyAuth={() => setPolicyAuth("")}
+        />
       ) : (
         <div className="stack">
           <Panel
@@ -412,10 +432,45 @@ export function MediaPage({
     </>
   );
 }
-function Lifecycle({ operate }: { operate: Operate }) {
+const POLICY_AUTH_MESSAGES: Record<string, string> = {
+  ok: "OIDC 后台自动续期凭据已授权并加密保存，后续清理任务将自动续期访问令牌。",
+  not_admin: "授权账号不是服务器管理员，已自动拒绝并撤销本次后台授权。",
+  no_refresh:
+    "认证服务器未返回 refresh_token，无法用于长期后台自动续期，请改用永不过期的静态设备令牌。",
+  busy: "媒体清理正在运行，请等待当前任务结束后再重新授权凭据。",
+  expired: "OIDC 后台凭据授权已取消或超时，请重新发起授权。",
+  failed: "OIDC 后台凭据授权失败，请检查服务器 OIDC 配置后重试。",
+};
+function Lifecycle({
+  operate,
+  session,
+  policyAuth,
+  clearPolicyAuth,
+}: {
+  operate: Operate;
+  session?: Session;
+  policyAuth: string;
+  clearPolicyAuth: () => void;
+}) {
   const result = useLoad(() => request("/policy"));
+  const discovery = useLoad(
+    () =>
+      session?.homeserver
+        ? request("/auth/discover", "POST", { homeserver: session.homeserver })
+        : Promise.resolve(null),
+    [session?.homeserver],
+  );
   return (
     <>
+      {policyAuth && POLICY_AUTH_MESSAGES[policyAuth] && (
+        <div
+          className={
+            policyAuth === "ok" ? "notice success" : "notice warning"
+          }
+        >
+          {POLICY_AUTH_MESSAGES[policyAuth]}
+        </div>
+      )}
       <ErrorBox error={result.error} />
       {result.loading ? (
         <Loading />
@@ -424,7 +479,11 @@ function Lifecycle({ operate }: { operate: Operate }) {
           <PolicyForm
             key={JSON.stringify(result.data)}
             value={result.data}
-            reload={result.reload}
+            oauthSupported={Boolean(discovery.data?.oauth)}
+            reload={() => {
+              clearPolicyAuth();
+              result.reload();
+            }}
             operate={operate}
           />
         )
@@ -434,25 +493,60 @@ function Lifecycle({ operate }: { operate: Operate }) {
 }
 function PolicyForm({
   value,
+  oauthSupported,
   reload,
   operate,
 }: {
   value: Data;
+  oauthSupported: boolean;
   reload: () => void;
   operate: Operate;
 }) {
   const [form, setForm] = useState(value),
-    [token, setToken] = useState("");
+    [token, setToken] = useState(""),
+    [authBusy, setAuthBusy] = useState(false),
+    [authError, setAuthError] = useState("");
   const set = (key: string, value: any) =>
     setForm((f) => ({ ...f, [key]: value }));
+  const credentialType = value.credentialType || (value.hasCredential ? "token" : "none");
+  const tokenExpired = Boolean(
+    value.lastResult &&
+      !value.lastResult.ok &&
+      /M_UNKNOWN_TOKEN|Expired|过期|401|续期失败|未授权/i.test(
+        String(value.lastResult.error || ""),
+      ),
+  );
+  const startOAuth = async () => {
+    setAuthBusy(true);
+    setAuthError("");
+    try {
+      const res = await request("/policy/auth/start", "POST", {});
+      location.assign(res.url);
+    } catch (e) {
+      setAuthError((e as Error).message);
+      setAuthBusy(false);
+    }
+  };
   return (
     <div className="policy-grid">
       <Panel
         title="媒体保留策略"
         subtitle="计划由本管理系统执行，需保持容器运行"
         action={
-          <Badge tone={value.enabled ? "green" : ""}>
-            {value.enabled ? "已启用" : "未启用"}
+          <Badge
+            tone={
+              value.enabled
+                ? value.lastResult?.ok === false
+                  ? "red"
+                  : "green"
+                : ""
+            }
+          >
+            {value.enabled
+              ? value.lastResult?.ok === false
+                ? "最近执行失败"
+                : "已启用"
+              : "未启用"}
           </Badge>
         }
       >
@@ -484,6 +578,15 @@ function PolicyForm({
           }}
         >
           <div className="panel-body">
+            {tokenExpired && (
+              <ErrorBox
+                error={
+                  oauthSupported
+                    ? "当前后台调度凭据已过期或失效（M_UNKNOWN_TOKEN），定时清理无法继续。请点击下方「授权 OIDC 后台自动续期凭据」升级为自动续期凭据。"
+                    : "当前后台调度凭据已过期或失效（M_UNKNOWN_TOKEN），请更换一个永不过期的独立管理员 Access Token 并保存。"
+                }
+              />
+            )}
             <label className="switch-row">
               <span>
                 <strong>启用自动清理</strong>
@@ -529,24 +632,113 @@ function PolicyForm({
               />
               <span>保留用户与房间资料媒体（头像）</span>
             </label>
-            <label className="field">
-              <span>
-                独立管理员 Access Token{" "}
-                {value.hasCredential && <Badge tone="green">已配置</Badge>}
-              </span>
-              <input
-                type="password"
-                autoComplete="new-password"
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-                placeholder={
-                  value.hasCredential ? "留空保留已有凭据" : "启用计划时必填"
-                }
-              />
-              <small>
-                用于后台执行，与网页登录会话分开；令牌加密保存在数据卷中。
-              </small>
-            </label>
+            <div className="credential-box">
+              <div className="credential-box-head">
+                <strong>后台调度凭据</strong>
+                {credentialType === "oauth" ? (
+                  <Badge tone={tokenExpired ? "red" : "green"}>
+                    {tokenExpired ? "OIDC 凭据需重新授权" : "OIDC 自动续期已配置"}
+                  </Badge>
+                ) : credentialType === "token" ? (
+                  <Badge tone={tokenExpired ? "red" : "amber"}>
+                    {tokenExpired ? "静态令牌已过期" : "静态访问令牌"}
+                  </Badge>
+                ) : (
+                  <Badge>未配置</Badge>
+                )}
+              </div>
+              <p>
+                {oauthSupported
+                  ? "推荐通过 OIDC 授权独立的后台自动续期凭据（含 refresh_token），与当前网页登录会话隔离，退出网页不影响定时清理，每次执行前自动续期永不过期。"
+                  : "用于后台定时清理的独立管理员凭据，与网页登录会话分开，使用 AES-256-GCM 加密保存在数据卷中。"}
+              </p>
+              <ErrorBox error={authError} />
+              <div className="actions">
+                {oauthSupported && (
+                  <Button
+                    kind={
+                      credentialType !== "oauth" || tokenExpired
+                        ? "primary"
+                        : ""
+                    }
+                    disabled={authBusy || value.running}
+                    onClick={startOAuth}
+                  >
+                    {authBusy ? (
+                      <LoaderCircle size={15} className="spin" />
+                    ) : (
+                      <KeyRound size={15} />
+                    )}
+                    {credentialType === "oauth"
+                      ? "重新授权 OIDC 后台凭据"
+                      : "授权 OIDC 后台自动续期凭据"}
+                  </Button>
+                )}
+                {value.hasCredential && (
+                  <Button
+                    kind="danger-soft"
+                    disabled={authBusy || value.running}
+                    onClick={() =>
+                      operate({
+                        title: "撤销后台调度凭据",
+                        description:
+                          "将清除已保存的后台调度凭据（若为 OIDC 将同步吊销上游令牌）并暂停自动清理计划。",
+                        danger: true,
+                        run: () =>
+                          request("/policy/credential/revoke", "POST", {
+                            confirm: true,
+                          }),
+                        onDone: reload,
+                      })
+                    }
+                  >
+                    <Trash2 size={14} />
+                    撤销凭据
+                  </Button>
+                )}
+              </div>
+              {oauthSupported ? (
+                <details
+                  className="credential-fallback"
+                  open={credentialType === "token" && !tokenExpired ? undefined : undefined}
+                >
+                  <summary>高级：手动填写静态管理员 Access Token（备选）</summary>
+                  <label className="field">
+                    <span>独立管理员 Access Token</span>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      value={token}
+                      onChange={(e) => setToken(e.target.value)}
+                      placeholder={
+                        value.hasCredential
+                          ? "留空保留已有凭据；填入将覆盖现有凭据"
+                          : "仅在无法使用 OIDC 授权时填写"
+                      }
+                    />
+                    <small>
+                      注意：切勿直接复制 OIDC 客户端的短效 Access Token（会在数天后过期），静态令牌必须使用不含 refresh_token 的永久设备令牌。
+                    </small>
+                  </label>
+                </details>
+              ) : (
+                <label className="field">
+                  <span>独立管理员 Access Token</span>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={token}
+                    onChange={(e) => setToken(e.target.value)}
+                    placeholder={
+                      value.hasCredential ? "留空保留已有凭据" : "启用计划时必填"
+                    }
+                  />
+                  <small>
+                    用于后台执行，与网页登录会话分开；令牌加密保存在数据卷中。
+                  </small>
+                </label>
+              )}
+            </div>
           </div>
           <div className="panel-foot">
             <Button type="submit" kind="primary">
@@ -593,21 +785,53 @@ function PolicyForm({
         </div>
         <Panel title="运行状态">
           <div className="panel-body metadata">
+            <span>凭据模式</span>
+            <strong>
+              {credentialType === "oauth"
+                ? "OIDC 自动续期"
+                : credentialType === "token"
+                  ? "静态访问令牌"
+                  : "尚未配置"}
+            </strong>
+            <span>执行者</span>
+            <code>{value.owner || "尚未配置"}</code>
             <span>上次执行</span>
             <strong>{fmtDate(value.lastRun)}</strong>
             <span>下次执行</span>
             <strong>
               {value.enabled ? fmtDate(value.nextRun) : "策略未启用"}
             </strong>
-            <span>执行者</span>
-            <code>{value.owner || "尚未配置"}</code>
             {value.lastResult && (
               <>
                 <span>最近结果</span>
-                <Badge tone={value.lastResult.ok ? "green" : "red"}>
-                  {value.lastResult.ok ? "成功" : "失败 / 部分完成"}
-                </Badge>
-                <JsonView value={value.lastResult} />
+                <div className="inline">
+                  <Badge tone={value.lastResult.ok ? "green" : "red"}>
+                    {value.lastResult.ok ? "成功" : "失败 / 部分完成"}
+                  </Badge>
+                  {typeof value.lastResult.durationMs === "number" && (
+                    <small className="muted">
+                      耗时 {(value.lastResult.durationMs / 1000).toFixed(1)}s
+                    </small>
+                  )}
+                </div>
+                {value.lastResult.counts &&
+                  (value.lastResult.counts.deleteOldMedia !== undefined ||
+                    value.lastResult.counts.purgeRemote !== undefined) && (
+                    <>
+                      <span>清理数量</span>
+                      <strong>
+                        本地 {value.lastResult.counts.deleteOldMedia ?? 0} 个 ·
+                        远程缓存 {value.lastResult.counts.purgeRemote ?? 0} 个
+                      </strong>
+                    </>
+                  )}
+                {value.lastResult.error && (
+                  <ErrorBox error={value.lastResult.error} />
+                )}
+                <details className="raw">
+                  <summary>查看原始执行结果</summary>
+                  <JsonView value={value.lastResult} />
+                </details>
               </>
             )}
           </div>

@@ -111,23 +111,40 @@ export default function Dashboard({
           {
             name: "生命周期",
             value: d?.policy?.data?.enabled
-              ? "已启用"
+              ? d?.policy?.data?.lastResult?.ok === false
+                ? "执行失败"
+                : "已启用"
               : d?.policy?.data
                 ? "未启用"
                 : undefined,
             icon: Clock3,
-            tone: d?.policy?.data?.enabled ? "green" : "amber",
+            tone: d?.policy?.data?.enabled
+              ? d?.policy?.data?.lastResult?.ok === false
+                ? "red"
+                : "green"
+              : "amber",
             page: "media",
             label: d?.policy?.data?.enabled
-              ? `每 ${d.policy.data.intervalHours} 小时自动清理`
+              ? d?.policy?.data?.lastResult?.ok === false
+                ? "最近清理异常 · 点击排查或重新授权"
+                : `每 ${d.policy.data.intervalHours} 小时自动清理`
               : "配置自动保留规则",
+            alert: Boolean(
+              d?.policy?.data?.enabled &&
+                d?.policy?.data?.lastResult?.ok === false,
+            ),
             error: d?.policy?.error,
           },
         ].map((s) => (
           <button
             className="stat-card"
             key={s.name}
-            onClick={() => navigate(s.page)}
+            onClick={() => {
+              if (s.name === "生命周期") {
+                sessionStorage.setItem("media_tab", "lifecycle");
+              }
+              navigate(s.page);
+            }}
           >
             <div className="stat-card-head">
               <span>{s.name}</span>
@@ -142,7 +159,7 @@ export default function Dashboard({
                   ? s.value.toLocaleString()
                   : s.value}
             </strong>
-            <small className={s.error ? "error-text" : ""}>
+            <small className={s.error || s.alert ? "error-text" : ""}>
               {s.error ? "暂不可用 · 进入页面查看" : s.label}
               <ArrowRight size={13} />
             </small>

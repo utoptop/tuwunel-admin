@@ -262,7 +262,7 @@ pub async fn auth(
         persist_session(state, &id, &session).await;
     }
     if now() - session.verified > 60000 {
-        let verification = session
+        let mut verification = session
             .matrix
             .verify(&session.token)
             .await
@@ -273,6 +273,43 @@ pub async fn auth(
                     Err(AppError::new(401, "认证身份发生变化，请重新登录"))
                 }
             });
+        if let Err(ref e) = verification
+            && e.status == StatusCode::UNAUTHORIZED
+            && let Some(oauth) = &session.oauth
+        {
+            let refreshed = {
+                let mut guard = oauth.lock().await;
+                if guard.has_refresh() {
+                    Some(
+                        guard
+                            .force_refresh(&state.config, &session.matrix.origin)
+                            .await,
+                    )
+                } else {
+                    None
+                }
+            };
+            if let Some(Ok(new_token)) = refreshed {
+                session.token = new_token;
+                session.verified = 0;
+                if let Some(s) = state.sessions.write().await.get_mut(&id) {
+                    s.token = session.token.clone();
+                    s.verified = 0;
+                }
+                persist_session(state, &id, &session).await;
+                verification = session
+                    .matrix
+                    .verify(&session.token)
+                    .await
+                    .and_then(|user| {
+                        if user == session.user_id {
+                            Ok(user)
+                        } else {
+                            Err(AppError::new(401, "认证身份发生变化，请重新登录"))
+                        }
+                    });
+            }
+        }
         if let Err(e) = verification {
             if e.status == StatusCode::UNAUTHORIZED || e.status == StatusCode::FORBIDDEN {
                 state.sessions.write().await.remove(&id);
@@ -343,6 +380,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/admin", post(admin))
         .route("/api/audit", get(get_audit))
         .route("/api/policy", get(get_policy).put(save_policy))
+        .route("/api/policy/auth/start", post(authentication::start_policy))
+        .route(
+            "/api/policy/credential/revoke",
+            post(revoke_policy_credential),
+        )
         .route("/api/policy/run", post(run_policy))
         .route(
             "/api/{*path}",
@@ -690,24 +732,39 @@ async fn save_policy(
         Some(token) => Some(s.matrix.verify(token).await?),
         None => None,
     };
-    let value = store::access(&state.store, true, move |store| {
+    let origin_for_revoke = origin.clone();
+    let (value, replaced_oauth) = store::access(&state.store, true, move |store| {
         let old = store.data.policies.get(&origin);
         if old.is_none() && store.data.policies.len() >= 128 {
             return Err(AppError::new(400, "媒体策略数量达到上限"));
         }
-        let credential = match token {
-            Some(token) => Some(store.seal(&token)?),
-            None => old.and_then(|p| p.credential.clone()),
+        let replaced_oauth = if token.is_some() {
+            old.and_then(|p| p.oauth_credential.as_deref())
+                .and_then(|sealed| store.unseal(sealed).ok())
+                .and_then(|raw| serde_json::from_str::<OAuthSession>(&raw).ok())
+        } else {
+            None
+        };
+        let (credential, oauth_credential) = match token {
+            Some(token) => (Some(store.seal(&token)?), None),
+            None => (
+                old.and_then(|p| p.credential.clone()),
+                old.and_then(|p| p.oauth_credential.clone()),
+            ),
         };
         let owner = owner.or_else(|| old.and_then(|p| p.owner.clone()));
-        if settings.enabled && credential.is_none() {
-            return Err(AppError::new(400, "启用策略需要独立的管理员访问令牌"));
+        if settings.enabled && credential.is_none() && oauth_credential.is_none() {
+            return Err(AppError::new(
+                400,
+                "启用策略需要授权 OIDC 后台凭据或填写独立的管理员访问令牌",
+            ));
         }
         let enabled = settings.enabled;
         let policy = Policy {
             next_run: now() + settings.interval_hours * 3600000,
             settings,
             credential,
+            oauth_credential,
             owner,
             homeserver: origin.clone(),
             last_run: old.and_then(|p| p.last_run),
@@ -722,9 +779,59 @@ async fn save_policy(
             if enabled { "enabled" } else { "disabled" },
             "success",
         );
-        Ok(public)
+        Ok((public, replaced_oauth))
     })
     .await?;
+    if let Some(old) = replaced_oauth {
+        let config = state.config.clone();
+        tokio::spawn(async move {
+            old.revoke(&config, &origin_for_revoke).await;
+        });
+    }
+    Ok(Json(value))
+}
+async fn revoke_policy_credential(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Payload(input): Payload<Value>,
+) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, true).await?;
+    if input["confirm"] != true {
+        return Err(AppError::new(400, "撤销后台凭据需要明确确认"));
+    }
+    let origin = s.matrix.origin.clone();
+    let mutex = state.policy_lock(&origin).await;
+    let _guard = mutex
+        .try_lock()
+        .map_err(|_| AppError::new(409, "清理运行期间不能撤销凭据"))?;
+    let origin_for_revoke = origin.clone();
+    let (value, old_oauth) = store::access(&state.store, true, move |store| {
+        let old_oauth = store
+            .data
+            .policies
+            .get(&origin)
+            .and_then(|p| p.oauth_credential.as_deref())
+            .and_then(|sealed| store.unseal(sealed).ok())
+            .and_then(|raw| serde_json::from_str::<OAuthSession>(&raw).ok());
+        let public = if let Some(policy) = store.data.policies.get_mut(&origin) {
+            policy.credential = None;
+            policy.oauth_credential = None;
+            policy.owner = None;
+            policy.settings.enabled = false;
+            policy::public(Some(policy), false)
+        } else {
+            policy::public(None, false)
+        };
+        store.audit(&origin, &s.user_id, "撤销媒体调度凭据", &origin, "success");
+        Ok((public, old_oauth))
+    })
+    .await?;
+    if let Some(old) = old_oauth {
+        let config = state.config.clone();
+        tokio::spawn(async move {
+            old.revoke(&config, &origin_for_revoke).await;
+        });
+    }
     Ok(Json(value))
 }
 async fn run_policy(

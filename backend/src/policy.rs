@@ -1,9 +1,11 @@
 use crate::{
     app::AppState,
+    authentication::OAuthSession,
     error::{AppError, Result},
     matrix::Matrix,
     store::{self, now},
 };
+use axum::http::StatusCode;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -54,6 +56,8 @@ pub struct Policy {
     #[serde(flatten)]
     pub settings: Settings,
     pub credential: Option<String>,
+    #[serde(default)]
+    pub oauth_credential: Option<String>,
     pub owner: Option<String>,
     pub homeserver: String,
     #[serde(default)]
@@ -69,12 +73,38 @@ pub fn public(policy: Option<&Policy>, running: bool) -> Value {
         .unwrap_or_else(|| serde_json::to_value(Settings::default()).unwrap());
     let object = value.as_object_mut().unwrap();
     let credential = object.remove("credential");
+    let oauth_credential = object.remove("oauthCredential");
+    let has_static = credential.is_some_and(|v| v.as_str().is_some_and(|v| !v.is_empty()));
+    let has_oauth = oauth_credential.is_some_and(|v| v.as_str().is_some_and(|v| !v.is_empty()));
+    object.insert("hasCredential".into(), json!(has_oauth || has_static));
     object.insert(
-        "hasCredential".into(),
-        json!(credential.is_some_and(|v| v.as_str().is_some_and(|v| !v.is_empty()))),
+        "credentialType".into(),
+        json!(if has_oauth {
+            "oauth"
+        } else if has_static {
+            "token"
+        } else {
+            "none"
+        }),
     );
     object.insert("running".into(), json!(running));
     value
+}
+async fn persist_rotated_oauth(
+    state: &AppState,
+    origin: &str,
+    oauth: &OAuthSession,
+) -> Result<String> {
+    let key = origin.to_owned();
+    let raw = serde_json::to_string(oauth).map_err(AppError::internal)?;
+    store::access(&state.store, true, move |s| {
+        let sealed = s.seal(&raw)?;
+        if let Some(p) = s.data.policies.get_mut(&key) {
+            p.oauth_credential = Some(sealed.clone());
+        }
+        Ok(sealed)
+    })
+    .await
 }
 pub async fn run(state: AppState, origin: String, force: bool) -> Result<Value> {
     let mutex = state.policy_lock(&origin).await;
@@ -98,17 +128,56 @@ pub async fn run(state: AppState, origin: String, force: bool) -> Result<Value> 
     }
     let started = now();
     let mut counts = json!({});
+    let credential_type = if policy
+        .oauth_credential
+        .as_deref()
+        .is_some_and(|v| !v.is_empty())
+    {
+        "oauth"
+    } else {
+        "token"
+    };
     let result: Result<()> = async {
         // Reapply current address policy for every run, including migrated jobs.
         let matrix = Matrix::new(&state.config, &origin)?;
-        let credential = policy
-            .credential
-            .clone()
-            .ok_or_else(|| AppError::new(400, "请重新保存策略凭据"))?;
-        let token = store::access(&state.store, false, move |s| s.unseal(&credential)).await?;
-        matrix.verify(&token).await?;
-        // Long-running storage sweeps can take longer than interactive API calls.
-        let sweep_timeout = Some(state.config.limits.request_timeout_seconds.clamp(120, 300));
+        let mut active_oauth: Option<OAuthSession> = None;
+        let mut token = if let Some(sealed_oauth) =
+            policy.oauth_credential.clone().filter(|v| !v.is_empty())
+        {
+            let raw = store::access(&state.store, false, move |s| s.unseal(&sealed_oauth)).await?;
+            let mut oauth: OAuthSession = serde_json::from_str(&raw)
+                .map_err(|_| AppError::new(500, "OIDC 后台凭据格式无效，请重新授权"))?;
+            let (tok, rotated) = oauth.current_with_status(&state.config, &origin).await?;
+            if rotated {
+                policy.oauth_credential =
+                    Some(persist_rotated_oauth(&state, &origin, &oauth).await?);
+            }
+            active_oauth = Some(oauth);
+            tok
+        } else {
+            let credential = policy
+                .credential
+                .clone()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| AppError::new(400, "请重新授权 OIDC 后台凭据或保存策略令牌"))?;
+            store::access(&state.store, false, move |s| s.unseal(&credential)).await?
+        };
+        match matrix.verify(&token).await {
+            Ok(_) => {}
+            Err(err) if err.status == StatusCode::UNAUTHORIZED => {
+                if let Some(oauth) = active_oauth.as_mut().filter(|o| o.has_refresh()) {
+                    token = oauth.force_refresh(&state.config, &origin).await?;
+                    policy.oauth_credential =
+                        Some(persist_rotated_oauth(&state, &origin, oauth).await?);
+                    matrix.verify(&token).await?;
+                } else {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        // Long-running storage sweeps (e.g., S3/R2 HEAD scans) can take several minutes.
+        let sweep_timeout = Some(state.config.limits.request_timeout_seconds.clamp(300, 600));
         let cutoff = started.saturating_sub(policy.settings.local_days * 86400000);
         let path = format!(
             "/_synapse/admin/v1/media/delete?before_ts={cutoff}&size_gt={}&keep_profiles={}",
@@ -118,6 +187,14 @@ pub async fn run(state: AppState, origin: String, force: bool) -> Result<Value> 
             .request_with_timeout(&token, Method::POST, &path, Some(&json!({})), sweep_timeout)
             .await?;
         counts["deleteOldMedia"] = local.get("total").cloned().unwrap_or(json!(0));
+        if let Some(oauth) = active_oauth.as_mut() {
+            let (fresh, rotated) = oauth.current_with_status(&state.config, &origin).await?;
+            if rotated {
+                policy.oauth_credential =
+                    Some(persist_rotated_oauth(&state, &origin, oauth).await?);
+            }
+            token = fresh;
+        }
         let cutoff = started.saturating_sub(policy.settings.remote_days * 86400000);
         let remote = matrix
             .request_with_timeout(
@@ -133,9 +210,21 @@ pub async fn run(state: AppState, origin: String, force: bool) -> Result<Value> 
     }
     .await;
     let ok = result.is_ok();
+    let duration_ms = now().saturating_sub(started);
     policy.last_result = Some(match result {
-        Ok(()) => json!({"ok":true,"counts":counts}),
-        Err(e) => json!({"ok":false,"counts":counts,"error":e.message}),
+        Ok(()) => json!({
+            "ok": true,
+            "counts": counts,
+            "durationMs": duration_ms,
+            "credentialType": credential_type
+        }),
+        Err(e) => json!({
+            "ok": false,
+            "counts": counts,
+            "error": e.message,
+            "durationMs": duration_ms,
+            "credentialType": credential_type
+        }),
     });
     policy.last_run = Some(started);
     policy.next_run = now() + policy.settings.interval_hours * 3600000;

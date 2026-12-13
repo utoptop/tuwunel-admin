@@ -53,6 +53,12 @@ pub struct Pending {
     nonce: String,
     expires: u64,
     flow: Flow,
+    purpose: Purpose,
+}
+#[derive(Clone)]
+enum Purpose {
+    Login,
+    Policy { actor: String },
 }
 #[derive(Clone)]
 enum Flow {
@@ -350,6 +356,87 @@ async fn client_id(state: &AppState, d: &Discovery, m: &Value, redirect: &str) -
     .await?;
     Ok(id)
 }
+async fn build_oauth_flow(
+    state: &AppState,
+    d: &Discovery,
+    redirect: String,
+    id: &str,
+) -> Result<(Url, Flow)> {
+    let metadata = d
+        .metadata
+        .as_ref()
+        .ok_or_else(|| AppError::new(400, "当前服务器未启用 OIDC 认证"))?
+        .clone();
+    let client_id = client_id(state, d, &metadata, &redirect).await?;
+    let verifier = random_hex(32);
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let prefix = if contains(&metadata, "scopes_supported", "urn:matrix:client:api:*") {
+        "urn:matrix:client"
+    } else {
+        "urn:matrix:org.matrix.msc2967.client"
+    };
+    let scope = format!("{prefix}:api:* {prefix}:device:{}", random_hex(16));
+    let mut url = Url::parse(field(&metadata, "authorization_endpoint")?).unwrap();
+    url.query_pairs_mut().extend_pairs([
+        ("client_id", client_id.as_str()),
+        ("response_type", "code"),
+        ("response_mode", "query"),
+        ("redirect_uri", redirect.as_str()),
+        ("scope", scope.as_str()),
+        ("state", id),
+        ("code_challenge", challenge.as_str()),
+        ("code_challenge_method", "S256"),
+    ]);
+    Ok((
+        url,
+        Flow::OAuth {
+            metadata,
+            client_id,
+            verifier,
+            redirect_uri: redirect,
+            scope,
+        },
+    ))
+}
+pub async fn start_policy(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Result<Response> {
+    let (_, s) = app::auth(&state, &headers, true).await?;
+    app::limit(
+        &state.attempts,
+        addr.ip(),
+        state.config.limits.login_attempts,
+        state.config.limits.login_window_seconds * 1000,
+    )
+    .await?;
+    let d = discover(&state, Some(&s.matrix.origin)).await?;
+    let id = random_hex(32);
+    let nonce = random_hex(32);
+    let redirect = format!("{}/api/auth/callback", state.config.server.public_url);
+    let (url, flow) = build_oauth_flow(&state, &d, redirect, &id).await?;
+    let mut pending = state.pending_auth.lock().await;
+    pending.retain(|_, p| p.expires > now());
+    if pending.len() >= 1024 {
+        return Err(AppError::new(429, "等待认证的请求过多，请稍后重试"));
+    }
+    pending.insert(
+        id,
+        Pending {
+            origin: d.matrix.origin,
+            nonce: nonce.clone(),
+            expires: now() + 600000,
+            flow,
+            purpose: Purpose::Policy { actor: s.user_id },
+        },
+    );
+    let mut response = Json(json!({"url":url.as_str()})).into_response();
+    response
+        .headers_mut()
+        .append("set-cookie", pending_cookie(&state, &nonce, 600));
+    Ok(response)
+}
 pub async fn start(
     State(state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -387,39 +474,7 @@ pub async fn start(
                 .append_pair("redirectUrl", &format!("{redirect}?state={id}"));
             (url, Flow::Sso)
         }
-        "oauth" if d.metadata.is_some() => {
-            let metadata = d.metadata.as_ref().unwrap().clone();
-            let client_id = client_id(&state, &d, &metadata, &redirect).await?;
-            let verifier = random_hex(32);
-            let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-            let prefix = if contains(&metadata, "scopes_supported", "urn:matrix:client:api:*") {
-                "urn:matrix:client"
-            } else {
-                "urn:matrix:org.matrix.msc2967.client"
-            };
-            let scope = format!("{prefix}:api:* {prefix}:device:{}", random_hex(16));
-            let mut url = Url::parse(field(&metadata, "authorization_endpoint")?).unwrap();
-            url.query_pairs_mut().extend_pairs([
-                ("client_id", client_id.as_str()),
-                ("response_type", "code"),
-                ("response_mode", "query"),
-                ("redirect_uri", redirect.as_str()),
-                ("scope", scope.as_str()),
-                ("state", id.as_str()),
-                ("code_challenge", challenge.as_str()),
-                ("code_challenge_method", "S256"),
-            ]);
-            (
-                url,
-                Flow::OAuth {
-                    metadata,
-                    client_id,
-                    verifier,
-                    redirect_uri: redirect,
-                    scope,
-                },
-            )
-        }
+        "oauth" if d.metadata.is_some() => build_oauth_flow(&state, &d, redirect, &id).await?,
         _ => return Err(AppError::new(400, "该服务器未提供所选登录方式")),
     };
     let mut pending = state.pending_auth.lock().await;
@@ -434,6 +489,7 @@ pub async fn start(
             nonce: nonce.clone(),
             expires: now() + 600000,
             flow,
+            purpose: Purpose::Login,
         },
     );
     let mut response = Json(json!({"url":url.as_str()})).into_response();
@@ -456,23 +512,42 @@ pub async fn callback(
     headers: HeaderMap,
     Query(input): Query<Callback>,
 ) -> Response {
-    let result = complete(&state, &headers, input).await;
+    let (is_policy, result) = complete(&state, &headers, input).await;
     let mut response = match result {
         Ok(mut response) => {
             *response.status_mut() = axum::http::StatusCode::SEE_OTHER;
+            let target = if is_policy {
+                "/?policy_auth=ok#media"
+            } else {
+                "/"
+            };
             response
                 .headers_mut()
-                .insert("location", HeaderValue::from_static("/"));
+                .insert("location", HeaderValue::from_static(target));
             *response.body_mut() = axum::body::Body::empty();
             response
         }
         Err(error) => {
-            let code = match error.status.as_u16() {
-                403 => "not_admin",
-                400 | 401 => "expired",
-                _ => "failed",
-            };
-            Redirect::to(&format!("/?auth_error={code}")).into_response()
+            if is_policy {
+                let code = if error.code == "M_NO_REFRESH" {
+                    "no_refresh"
+                } else {
+                    match error.status.as_u16() {
+                        403 => "not_admin",
+                        409 => "busy",
+                        400 | 401 => "expired",
+                        _ => "failed",
+                    }
+                };
+                Redirect::to(&format!("/?policy_auth={code}#media")).into_response()
+            } else {
+                let code = match error.status.as_u16() {
+                    403 => "not_admin",
+                    400 | 401 => "expired",
+                    _ => "failed",
+                };
+                Redirect::to(&format!("/?auth_error={code}")).into_response()
+            }
         }
     };
     response
@@ -480,23 +555,39 @@ pub async fn callback(
         .append("set-cookie", pending_cookie(&state, "", 0));
     response
 }
-async fn complete(state: &AppState, headers: &HeaderMap, input: Callback) -> Result<Response> {
-    let id = input
-        .state
-        .ok_or_else(|| AppError::new(400, "认证状态缺失"))?;
+async fn complete(
+    state: &AppState,
+    headers: &HeaderMap,
+    input: Callback,
+) -> (bool, Result<Response>) {
+    let Some(id) = input.state.as_deref() else {
+        return (false, Err(AppError::new(400, "认证状态缺失")));
+    };
     let cookie = app::cookie_value(headers, "ta_auth").unwrap_or_default();
     let pending = {
         let mut map = state.pending_auth.lock().await;
-        let p = map
-            .get(&id)
-            .filter(|p| {
-                p.expires > now() && bool::from(p.nonce.as_bytes().ct_eq(cookie.as_bytes()))
-            })
-            .ok_or_else(|| AppError::new(400, "认证已过期或不是当前浏览器发起"))?;
+        let Some(p) = map.get(id).filter(|p| {
+            p.expires > now() && bool::from(p.nonce.as_bytes().ct_eq(cookie.as_bytes()))
+        }) else {
+            return (
+                false,
+                Err(AppError::new(400, "认证已过期或不是当前浏览器发起")),
+            );
+        };
         let p = p.clone();
-        map.remove(&id);
+        map.remove(id);
         p
     };
+    let is_policy = matches!(pending.purpose, Purpose::Policy { .. });
+    let result = complete_pending(state, headers, pending, input).await;
+    (is_policy, result)
+}
+async fn complete_pending(
+    state: &AppState,
+    headers: &HeaderMap,
+    pending: Pending,
+    input: Callback,
+) -> Result<Response> {
     if input.error.is_some() {
         return Err(AppError::new(400, "认证已取消"));
     }
@@ -549,9 +640,90 @@ async fn complete(state: &AppState, headers: &HeaderMap, input: Callback) -> Res
             (session.access.clone(), Some(Arc::new(Mutex::new(session))))
         }
     };
-    app::finish_login(state, headers, matrix, token, true, oauth).await
+    match pending.purpose {
+        Purpose::Login => app::finish_login(state, headers, matrix, token, true, oauth).await,
+        Purpose::Policy { actor } => {
+            let oauth = oauth.ok_or_else(|| AppError::new(400, "媒体调度授权仅支持 OIDC 流程"))?;
+            let oauth_session = oauth.lock().await.clone();
+            if !oauth_session.has_refresh() {
+                oauth_session.revoke(&state.config, &pending.origin).await;
+                let mut err = AppError::new(
+                    400,
+                    "认证服务器未返回 refresh_token，无法用于长期后台自动续期",
+                );
+                err.code = "M_NO_REFRESH".into();
+                return Err(err);
+            }
+            let owner = match matrix.verify(&oauth_session.access).await {
+                Ok(user) => user,
+                Err(err) => {
+                    oauth_session.revoke(&state.config, &pending.origin).await;
+                    return Err(err);
+                }
+            };
+            let mutex = state.policy_lock(&pending.origin).await;
+            let Ok(_guard) = mutex.try_lock() else {
+                oauth_session.revoke(&state.config, &pending.origin).await;
+                return Err(AppError::new(409, "清理运行期间不能更换策略凭据"));
+            };
+            let origin = pending.origin.clone();
+            let raw = serde_json::to_string(&oauth_session).map_err(AppError::internal)?;
+            let old_oauth = match store::access(&state.store, true, move |store| {
+                let existing = store.data.policies.get(&origin).cloned();
+                if existing.is_none() && store.data.policies.len() >= 128 {
+                    return Err(AppError::new(400, "媒体策略数量达到上限"));
+                }
+                let old_oauth = existing
+                    .as_ref()
+                    .and_then(|p| p.oauth_credential.as_deref())
+                    .and_then(|sealed| store.unseal(sealed).ok())
+                    .and_then(|json| serde_json::from_str::<OAuthSession>(&json).ok());
+                let sealed = store.seal(&raw)?;
+                let policy = match existing {
+                    Some(mut p) => {
+                        p.oauth_credential = Some(sealed);
+                        p.credential = None;
+                        p.owner = Some(owner.clone());
+                        p
+                    }
+                    None => crate::policy::Policy {
+                        settings: crate::policy::Settings::default(),
+                        credential: None,
+                        oauth_credential: Some(sealed),
+                        owner: Some(owner.clone()),
+                        homeserver: origin.clone(),
+                        next_run: 0,
+                        last_run: None,
+                        last_result: None,
+                    },
+                };
+                store.data.policies.insert(origin.clone(), policy);
+                store.audit(&origin, &actor, "授权媒体调度 OIDC 凭据", &owner, "success");
+                Ok(old_oauth)
+            })
+            .await
+            {
+                Ok(old) => old,
+                Err(err) => {
+                    oauth_session.revoke(&state.config, &pending.origin).await;
+                    return Err(err);
+                }
+            };
+            if let Some(old) = old_oauth {
+                let config = state.config.clone();
+                let origin = pending.origin.clone();
+                tokio::spawn(async move {
+                    old.revoke(&config, &origin).await;
+                });
+            }
+            Ok(Json(json!({"ok":true})).into_response())
+        }
+    }
 }
 impl OAuthSession {
+    pub fn has_refresh(&self) -> bool {
+        self.refresh.is_some()
+    }
     fn from_tokens(
         data: Value,
         metadata: Value,
@@ -579,34 +751,46 @@ impl OAuthSession {
             client_id,
         })
     }
-    pub async fn current(&mut self, config: &Config, hs: &str) -> Result<String> {
-        if now() + 30000 >= self.expires {
-            let token = self
-                .refresh
-                .clone()
-                .ok_or_else(|| AppError::new(401, "认证已过期，请重新登录"))?;
-            let data = remote(
-                config,
-                hs,
-                field(&self.metadata, "token_endpoint")?,
-                Method::POST,
-                None,
-                Some(vec![
-                    ("grant_type", "refresh_token".into()),
-                    ("refresh_token", token),
-                    ("client_id", self.client_id.clone()),
-                ]),
-            )
-            .await
-            .map_err(|_| AppError::new(401, "认证续期失败，请重新登录"))?;
-            *self = Self::from_tokens(
-                data,
-                self.metadata.clone(),
-                self.client_id.clone(),
-                self.refresh.clone(),
-            )?;
-        }
+    pub async fn force_refresh(&mut self, config: &Config, hs: &str) -> Result<String> {
+        let token = self
+            .refresh
+            .clone()
+            .ok_or_else(|| AppError::new(401, "认证已过期，请重新登录或重新授权"))?;
+        let data = remote(
+            config,
+            hs,
+            field(&self.metadata, "token_endpoint")?,
+            Method::POST,
+            None,
+            Some(vec![
+                ("grant_type", "refresh_token".into()),
+                ("refresh_token", token),
+                ("client_id", self.client_id.clone()),
+            ]),
+        )
+        .await
+        .map_err(|_| AppError::new(401, "认证续期失败，请重新登录或重新授权"))?;
+        *self = Self::from_tokens(
+            data,
+            self.metadata.clone(),
+            self.client_id.clone(),
+            self.refresh.clone(),
+        )?;
         Ok(self.access.clone())
+    }
+    pub async fn current_with_status(
+        &mut self,
+        config: &Config,
+        hs: &str,
+    ) -> Result<(String, bool)> {
+        if now() + 30000 >= self.expires {
+            let access = self.force_refresh(config, hs).await?;
+            return Ok((access, true));
+        }
+        Ok((self.access.clone(), false))
+    }
+    pub async fn current(&mut self, config: &Config, hs: &str) -> Result<String> {
+        Ok(self.current_with_status(config, hs).await?.0)
     }
     pub async fn revoke(&self, config: &Config, hs: &str) {
         if let Some(url) = self.metadata["revocation_endpoint"].as_str() {
