@@ -231,8 +231,8 @@ async fn execute(
             }
             Err(err) => return Err(err),
         }
-        // Long-running storage sweeps (e.g., S3/R2 sequential remote-cache scans) can take several minutes.
-        let sweep_timeout = Some(state.config.limits.request_timeout_seconds.clamp(600, 1800));
+        // Long-running storage sweeps (e.g., S3/R2 remote-cache scans) use a dedicated wide timeout.
+        let sweep_timeout = Some(state.config.limits.sweep_timeout_seconds);
         if policy.settings.clean_local {
             set_stage(&state, &origin, "正在清理本地到期媒体…", &counts).await;
             let cutoff = started.saturating_sub(policy.settings.local_days * 86400000);

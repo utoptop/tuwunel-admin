@@ -98,6 +98,11 @@ fn toml_rejects_unknown_fields_and_invalid_limits() {
     c.scheduler.poll_seconds = 0;
     assert!(c.validate().is_err());
     c = Config::default();
+    assert_eq!(c.limits.sweep_timeout_seconds, 1800);
+    c.limits.sweep_timeout_seconds = 30;
+    assert!(c.validate().is_err());
+    c.limits.sweep_timeout_seconds = 3600;
+    assert!(c.validate().is_ok());
     c.server.public_url = "https://admin.example".into();
     assert!(c.validate().is_err());
     c.server.cookie_secure = true;

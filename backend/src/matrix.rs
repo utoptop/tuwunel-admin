@@ -167,10 +167,16 @@ impl Matrix {
         }
         let mut response = request.send().await.map_err(|err| {
             if err.is_timeout() {
-                AppError::new(
-                    504,
-                    "Matrix 服务器响应超时，请稍后重试或调大 limits.request_timeout_seconds",
-                )
+                let msg = match timeout_seconds {
+                    Some(secs) => format!(
+                        "Matrix 服务器响应超时（已等待 {secs} 秒），请稍后重试或调大 limits.sweep_timeout_seconds"
+                    ),
+                    None => {
+                        "Matrix 服务器响应超时，请稍后重试或调大 limits.request_timeout_seconds"
+                            .to_owned()
+                    }
+                };
+                AppError::new(504, msg)
             } else {
                 AppError::new(
                     502,

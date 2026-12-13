@@ -694,7 +694,7 @@ async fn admin(
             | "purgeHistory"
             | "redactUser"
     )
-    .then(|| state.config.limits.request_timeout_seconds.clamp(600, 1800));
+    .then_some(state.config.limits.sweep_timeout_seconds);
     let result = s
         .matrix
         .request_with_timeout(&s.token, method, &path, body.as_ref(), long_timeout)

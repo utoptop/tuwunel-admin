@@ -79,6 +79,7 @@ pub struct Limits {
     pub login_window_seconds: u64,
     pub max_sessions: usize,
     pub request_timeout_seconds: u64,
+    pub sweep_timeout_seconds: u64,
     pub max_response_bytes: usize,
 }
 impl Default for Limits {
@@ -89,6 +90,7 @@ impl Default for Limits {
             login_window_seconds: 600,
             max_sessions: 1024,
             request_timeout_seconds: 30,
+            sweep_timeout_seconds: 1800,
             max_response_bytes: 8 * 1024 * 1024,
         }
     }
@@ -192,6 +194,7 @@ impl Config {
             || !(1..=86400).contains(&self.limits.login_window_seconds)
             || !(1..=100000).contains(&self.limits.max_sessions)
             || !(1..=300).contains(&self.limits.request_timeout_seconds)
+            || !(60..=7200).contains(&self.limits.sweep_timeout_seconds)
             || !(1024..=64 * 1024 * 1024).contains(&self.limits.max_response_bytes)
             || !(1..=3600).contains(&self.scheduler.poll_seconds)
         {
