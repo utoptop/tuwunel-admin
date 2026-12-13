@@ -39,6 +39,7 @@ pub struct Session {
     pub verified: u64,
     pub matrix: Matrix,
     pub oauth: Option<Arc<Mutex<OAuthSession>>>,
+    pub verify_lock: Arc<Mutex<()>>,
 }
 #[derive(Serialize, Deserialize)]
 struct PersistedSession {
@@ -83,6 +84,7 @@ pub struct Inner {
     pub cleanup_plans: Mutex<HashMap<String, crate::bridges::Plan>>,
     pub room_cache: Mutex<HashMap<String, (u64, Value)>>,
     pub policy_runtime: Mutex<HashMap<String, policy::RuntimeStatus>>,
+    pub policy_cancel: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     policy_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 pub type AppState = Arc<Inner>;
@@ -111,6 +113,7 @@ impl Inner {
                         verified: 0,
                         matrix,
                         oauth: p.oauth.map(|o| Arc::new(Mutex::new(o))),
+                        verify_lock: Arc::new(Mutex::new(())),
                     })
                 });
             if let Some(session) = keep {
@@ -140,6 +143,7 @@ impl Inner {
             cleanup_plans: Mutex::new(HashMap::new()),
             room_cache: Mutex::new(HashMap::new()),
             policy_runtime: Mutex::new(HashMap::new()),
+            policy_cancel: Mutex::new(HashMap::new()),
             policy_locks: Mutex::new(HashMap::new()),
         }))
     }
@@ -264,63 +268,80 @@ pub async fn auth(
         persist_session(state, &id, &session).await;
     }
     if now() - session.verified > 60000 {
-        let mut verification = session
-            .matrix
-            .verify(&session.token)
-            .await
-            .and_then(|user| {
-                if user == session.user_id {
-                    Ok(user)
-                } else {
-                    Err(AppError::new(401, "认证身份发生变化，请重新登录"))
-                }
-            });
-        if let Err(ref e) = verification
-            && e.status == StatusCode::UNAUTHORIZED
-            && let Some(oauth) = &session.oauth
-        {
-            let refreshed = {
-                let mut guard = oauth.lock().await;
-                if guard.has_refresh() {
-                    Some(
-                        guard
-                            .force_refresh(&state.config, &session.matrix.origin)
-                            .await,
-                    )
-                } else {
-                    None
-                }
-            };
-            if let Some(Ok(new_token)) = refreshed {
-                session.token = new_token;
-                session.verified = 0;
-                if let Some(s) = state.sessions.write().await.get_mut(&id) {
-                    s.token = session.token.clone();
-                    s.verified = 0;
-                }
-                persist_session(state, &id, &session).await;
-                verification = session
-                    .matrix
-                    .verify(&session.token)
-                    .await
-                    .and_then(|user| {
-                        if user == session.user_id {
-                            Ok(user)
+        let verify_lock = session.verify_lock.clone();
+        let _verify_guard = verify_lock.lock().await;
+        // Re-check after acquiring per-session lock so parallel requests share one upstream verify.
+        let latest = state.sessions.read().await.get(&id).cloned();
+        match latest {
+            None => return Err(AppError::new(401, "会话已过期，请重新登录")),
+            Some(fresh) if now() - fresh.verified <= 60000 => {
+                session = fresh;
+            }
+            Some(fresh) => {
+                session = fresh;
+                let mut verification =
+                    session
+                        .matrix
+                        .verify(&session.token)
+                        .await
+                        .and_then(|user| {
+                            if user == session.user_id {
+                                Ok(user)
+                            } else {
+                                Err(AppError::new(401, "认证身份发生变化，请重新登录"))
+                            }
+                        });
+                if let Err(ref e) = verification
+                    && e.status == StatusCode::UNAUTHORIZED
+                    && let Some(oauth) = &session.oauth
+                {
+                    let refreshed = {
+                        let mut guard = oauth.lock().await;
+                        if guard.has_refresh() {
+                            Some(
+                                guard
+                                    .force_refresh(&state.config, &session.matrix.origin)
+                                    .await,
+                            )
                         } else {
-                            Err(AppError::new(401, "认证身份发生变化，请重新登录"))
+                            None
                         }
-                    });
+                    };
+                    if let Some(Ok(new_token)) = refreshed {
+                        session.token = new_token;
+                        session.verified = 0;
+                        if let Some(s) = state.sessions.write().await.get_mut(&id) {
+                            s.token = session.token.clone();
+                            s.verified = 0;
+                        }
+                        persist_session(state, &id, &session).await;
+                        verification =
+                            session
+                                .matrix
+                                .verify(&session.token)
+                                .await
+                                .and_then(|user| {
+                                    if user == session.user_id {
+                                        Ok(user)
+                                    } else {
+                                        Err(AppError::new(401, "认证身份发生变化，请重新登录"))
+                                    }
+                                });
+                    }
+                }
+                if let Err(e) = verification {
+                    if e.status == StatusCode::UNAUTHORIZED || e.status == StatusCode::FORBIDDEN {
+                        state.sessions.write().await.remove(&id);
+                        forget_session(state, &id).await;
+                    }
+                    return Err(e);
+                }
+                let verified_at = now();
+                session.verified = verified_at;
+                if let Some(s) = state.sessions.write().await.get_mut(&id) {
+                    s.verified = verified_at;
+                }
             }
-        }
-        if let Err(e) = verification {
-            if e.status == StatusCode::UNAUTHORIZED || e.status == StatusCode::FORBIDDEN {
-                state.sessions.write().await.remove(&id);
-                forget_session(state, &id).await;
-            }
-            return Err(e);
-        }
-        if let Some(s) = state.sessions.write().await.get_mut(&id) {
-            s.verified = now();
         }
     }
     Ok((id, session))
@@ -391,6 +412,7 @@ pub fn router(state: AppState) -> Router {
             post(revoke_policy_credential),
         )
         .route("/api/policy/run", post(run_policy))
+        .route("/api/policy/cancel", post(cancel_policy))
         .route(
             "/api/{*path}",
             get(|| async { AppError::new(404, "接口不存在") })
@@ -402,7 +424,8 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    let mut response = if req.uri().path().starts_with("/api/")
+    let req_path = req.uri().path().to_owned();
+    let mut response = if req_path.starts_with("/api/")
         && !matches!(*req.method(), Method::GET | Method::HEAD)
         && req.headers().get("origin").and_then(|v| v.to_str().ok())
             != Some(&state.config.server.public_url)
@@ -415,11 +438,20 @@ async fn guard(State(state): State<AppState>, req: Request, next: Next) -> Respo
     } else {
         next.run(req).await
     };
+    let cache_control = if req_path.starts_with("/assets/") && response.status().is_success() {
+        "public, max-age=31536000, immutable"
+    } else if req_path == "/api/avatar" && response.status().is_success() {
+        "private, max-age=300"
+    } else if req_path.starts_with("/api/") {
+        "no-store"
+    } else {
+        "no-cache"
+    };
     for (name, value) in [
         ("x-content-type-options", "nosniff"),
         ("x-frame-options", "DENY"),
         ("referrer-policy", "no-referrer"),
-        ("cache-control", "no-store"),
+        ("cache-control", cache_control),
         (
             "content-security-policy",
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
@@ -535,6 +567,7 @@ pub async fn finish_login(
         verified: now(),
         matrix,
         oauth,
+        verify_lock: Arc::new(Mutex::new(())),
     };
     let id = random_hex(32);
     let old_id = cookie_id(&headers);
@@ -730,11 +763,13 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
     let mutex = state.policy_lock(&origin).await;
     let policy_running = mutex.try_lock().is_err();
     let runtime = state.policy_runtime.lock().await.get(&origin).cloned();
+    let sweep_timeout = state.config.limits.sweep_timeout_seconds;
     let payload = store::access(&state.store, false, move |store| {
         let policy = policy::public(
             store.data.policies.get(&origin),
             policy_running,
             runtime.as_ref(),
+            sweep_timeout,
         );
         let mut media_jobs = store
             .data
@@ -796,11 +831,13 @@ async fn get_policy(State(state): State<AppState>, headers: HeaderMap) -> Result
     let mutex = state.policy_lock(&origin).await;
     let running = mutex.try_lock().is_err();
     let runtime = state.policy_runtime.lock().await.get(&origin).cloned();
+    let sweep_timeout = state.config.limits.sweep_timeout_seconds;
     let value = store::access(&state.store, false, move |store| {
         Ok(policy::public(
             store.data.policies.get(&origin),
             running,
             runtime.as_ref(),
+            sweep_timeout,
         ))
     })
     .await?;
@@ -833,6 +870,7 @@ async fn save_policy(
         None => None,
     };
     let origin_for_revoke = origin.clone();
+    let sweep_timeout = state.config.limits.sweep_timeout_seconds;
     let (value, replaced_oauth) = store::access(&state.store, true, move |store| {
         let old = store.data.policies.get(&origin);
         if old.is_none() && store.data.policies.len() >= 128 {
@@ -869,8 +907,9 @@ async fn save_policy(
             homeserver: origin.clone(),
             last_run: old.and_then(|p| p.last_run),
             last_result: old.and_then(|p| p.last_result.clone()),
+            history: old.map(|p| p.history.clone()).unwrap_or_default(),
         };
-        let public = policy::public(Some(&policy), false, None);
+        let public = policy::public(Some(&policy), false, None, sweep_timeout);
         store.data.policies.insert(origin.clone(), policy);
         store.audit(
             &origin,
@@ -905,6 +944,7 @@ async fn revoke_policy_credential(
         .try_lock()
         .map_err(|_| AppError::new(409, "清理运行期间不能撤销凭据"))?;
     let origin_for_revoke = origin.clone();
+    let sweep_timeout = state.config.limits.sweep_timeout_seconds;
     let (value, old_oauth) = store::access(&state.store, true, move |store| {
         let old_oauth = store
             .data
@@ -918,9 +958,9 @@ async fn revoke_policy_credential(
             policy.oauth_credential = None;
             policy.owner = None;
             policy.settings.enabled = false;
-            policy::public(Some(policy), false, None)
+            policy::public(Some(policy), false, None, sweep_timeout)
         } else {
-            policy::public(None, false, None)
+            policy::public(None, false, None, sweep_timeout)
         };
         store.audit(&origin, &s.user_id, "撤销媒体调度凭据", &origin, "success");
         Ok((public, old_oauth))
@@ -947,6 +987,12 @@ async fn run_policy(
         return policy::spawn(state, s.matrix.origin, true).await.map(Json);
     }
     policy::run(state, s.matrix.origin, true).await.map(Json)
+}
+async fn cancel_policy(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, true).await?;
+    policy::cancel(&state, &s.matrix.origin, &s.user_id)
+        .await
+        .map(Json)
 }
 pub fn maintenance(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {

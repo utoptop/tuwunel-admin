@@ -8,9 +8,11 @@ import {
   HardDrive,
   MemoryStick,
   Network,
+  Search,
   Settings2,
   ShieldCheck,
   ExternalLink,
+  X,
 } from "lucide-react";
 import { request, bytes, fmtDate, type Data } from "./api";
 import {
@@ -72,6 +74,7 @@ export default function Observability() {
     [error, setError] = useState(""),
     [tab, setTab] = useState("metrics"),
     [filter, setFilter] = useState(""),
+    [configFilter, setConfigFilter] = useState(""),
     [repeated, setRepeated] = useState(false);
   const load = async () => {
     try {
@@ -328,40 +331,83 @@ export default function Observability() {
             </>
           ) : tab === "configuration" ? (
             <Panel title="部署配置快照" subtitle="已配置的非敏感字段 · 只读">
-              <p className="notice">
-                来自挂载的 Tuwunel TOML
-                文件，包含显式填写的安全字段。未填写的默认值、环境变量覆盖及运行时变更不在此快照内。令牌、密码与密钥不会输出。
-              </p>
-              {Object.keys(s.configuration).length ? (
-                <div className="table-scroll">
-                  <table className="data-table config-table">
-                    <colgroup>
-                      <col className="col-config-key" />
-                      <col className="col-primary" />
-                    </colgroup>
-                    <thead>
-                      <tr>
-                        <th>配置项</th>
-                        <th>文件中的值</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {Object.entries(s.configuration).map(([k, v]) => (
-                        <tr key={k}>
-                          <td>
-                            <code className="cell-code" title={k}>{k}</code>
-                          </td>
-                          <td>
-                            <code className="break">{JSON.stringify(v)}</code>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+              <div className="toolbar">
+                <div className="search">
+                  <Search size={15} />
+                  <input
+                    aria-label="筛选配置项"
+                    placeholder="搜索配置项，例如 timeout / oidc / media…"
+                    value={configFilter}
+                    onChange={(e) => setConfigFilter(e.target.value)}
+                  />
+                  {configFilter && (
+                    <button
+                      type="button"
+                      className="search-clear"
+                      aria-label="清空搜索"
+                      onClick={() => setConfigFilter("")}
+                    >
+                      <X size={14} />
+                    </button>
+                  )}
                 </div>
-              ) : (
-                <Empty text="尚未挂载 Tuwunel 配置文件，或文件中没有支持展示的字段" />
-              )}
+                <div className="toolbar-spacer" />
+                <Badge>
+                  共 {Object.keys(s.configuration || {}).length} 项
+                </Badge>
+              </div>
+              <div className="panel-subnote">
+                来自挂载的 Tuwunel TOML 文件，仅包含显式填写的非敏感安全字段；令牌、密码与密钥不会输出。
+              </div>
+              {(() => {
+                const entries = Object.entries(s.configuration || {}).filter(
+                  ([k, v]) =>
+                    !configFilter.trim() ||
+                    `${k} ${JSON.stringify(v)}`
+                      .toLowerCase()
+                      .includes(configFilter.trim().toLowerCase()),
+                );
+                return entries.length ? (
+                  <div className="table-scroll">
+                    <table className="data-table config-table">
+                      <colgroup>
+                        <col className="col-config-key" />
+                        <col className="col-primary" />
+                      </colgroup>
+                      <thead>
+                        <tr>
+                          <th>配置项</th>
+                          <th>文件中的值</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {entries.map(([k, v]) => (
+                          <tr key={k}>
+                            <td>
+                              <code className="cell-code" title={k}>
+                                {k}
+                              </code>
+                            </td>
+                            <td>
+                              <code className="break">
+                                {JSON.stringify(v)}
+                              </code>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <Empty
+                    text={
+                      configFilter
+                        ? "没有匹配的配置项"
+                        : "尚未挂载 Tuwunel 配置文件，或文件中没有支持展示的字段"
+                    }
+                  />
+                );
+              })()}
             </Panel>
           ) : (
             <>
@@ -404,7 +450,16 @@ export default function Observability() {
                     subtitle="最近 24 小时 · 当前日志可见范围"
                   >
                     <div className="table-scroll">
-                      <table>
+                      <table className="data-table">
+                        <colgroup>
+                          <col className="col-primary" />
+                          <col className="col-stat" />
+                          <col className="col-stat" />
+                          <col className="col-stat" />
+                          <col className="col-stat" />
+                          <col className="col-stat" />
+                          <col className="col-time" />
+                        </colgroup>
                         <thead>
                           <tr>
                             <th>来源 IP</th>
@@ -413,7 +468,7 @@ export default function Observability() {
                             <th>限流</th>
                             <th>认证挑战</th>
                             <th>服务错误</th>
-                            <th>最近请求</th>
+                            <th className="col-right">最近请求</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -427,18 +482,22 @@ export default function Observability() {
                             .map((v: Data) => (
                               <tr key={v.ip}>
                                 <td>
-                                  <code>{v.ip}</code>
+                                  <code className="cell-code" title={v.ip}>
+                                    {v.ip}
+                                  </code>
                                 </td>
-                                <td>{v.success}</td>
-                                <td>
+                                <td className="num">{v.success}</td>
+                                <td className="num">
                                   <Badge tone={v.refused ? "red" : ""}>
                                     {v.refused}
                                   </Badge>
                                 </td>
-                                <td>{v.limited}</td>
-                                <td>{v.challenges}</td>
-                                <td>{v.server_errors}</td>
-                                <td>{fmtDate(v.last_seen)}</td>
+                                <td className="num">{v.limited}</td>
+                                <td className="num">{v.challenges}</td>
+                                <td className="num">{v.server_errors}</td>
+                                <td className="num nowrap muted col-right">
+                                  {fmtDate(v.last_seen)}
+                                </td>
                               </tr>
                             ))}
                         </tbody>
@@ -453,12 +512,17 @@ export default function Observability() {
                     subtitle="仅关联成功注册响应的用户 ID；最多展示 200 条搜索结果"
                   >
                     <div className="table-scroll">
-                      <table>
+                      <table className="data-table">
+                        <colgroup>
+                          <col className="col-primary" />
+                          <col className="col-ip" />
+                          <col className="col-time" />
+                        </colgroup>
                         <thead>
                           <tr>
                             <th>Matrix 用户 ID</th>
                             <th>创建 IP</th>
-                            <th>注册时间</th>
+                            <th className="col-right">注册时间</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -470,12 +534,18 @@ export default function Observability() {
                             .map((v: Data) => (
                               <tr key={v.user_id}>
                                 <td>
-                                  <code>{v.user_id}</code>
+                                  <code className="cell-code" title={v.user_id}>
+                                    {v.user_id}
+                                  </code>
                                 </td>
                                 <td>
-                                  <code>{v.ip}</code>
+                                  <code className="cell-code" title={v.ip}>
+                                    {v.ip}
+                                  </code>
                                 </td>
-                                <td>{fmtDate(v.at)}</td>
+                                <td className="num nowrap muted col-right">
+                                  {fmtDate(v.at)}
+                                </td>
                               </tr>
                             ))}
                         </tbody>

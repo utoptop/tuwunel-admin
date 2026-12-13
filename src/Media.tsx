@@ -8,6 +8,7 @@ import {
   Save,
   Search,
   ShieldCheck,
+  StopCircle,
   Trash2,
 } from "lucide-react";
 import {
@@ -19,6 +20,7 @@ import {
   notifyTasks,
   openActivityDrawer,
   request,
+  toast,
   type Data,
   type Session,
 } from "./api";
@@ -507,6 +509,8 @@ function Lifecycle({
   const result = useLoad(() => request("/policy"));
   const [live, setLive] = useState<Data | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [cancelError, setCancelError] = useState("");
   const discovery = useLoad(
     () =>
       session?.homeserver
@@ -524,7 +528,21 @@ function Lifecycle({
     const pollTimer = setInterval(async () => {
       try {
         const fresh = await request("/policy");
-        if (active) setLive(fresh);
+        if (active) {
+          setLive(fresh);
+          if (!fresh.running) {
+            notifyTasks();
+            notifyAudit();
+            toast(
+              fresh.lastResult?.ok
+                ? "媒体生命周期后台清理已完成"
+                : fresh.lastResult?.canceled
+                  ? "媒体生命周期清理已停止"
+                  : "媒体生命周期后台清理失败，请查看详情",
+              fresh.lastResult?.ok ? "success" : "error",
+            );
+          }
+        }
       } catch {
         // Ignore transient poll errors while task continues in background
       }
@@ -567,12 +585,35 @@ function Lifecycle({
                 : ""}
             </span>
           </div>
-          <Button kind="text" onClick={() => openActivityDrawer("tasks")}>
-            在任务窗口查看
-          </Button>
+          <div className="actions">
+            <Button
+              kind="danger-soft"
+              disabled={cancelBusy}
+              onClick={async () => {
+                setCancelBusy(true);
+                setCancelError("");
+                try {
+                  await request("/policy/cancel", "POST", {});
+                  toast("已发出停止媒体清理信号", "info");
+                  notifyTasks();
+                  notifyAudit();
+                } catch (e) {
+                  setCancelError((e as Error).message);
+                } finally {
+                  setCancelBusy(false);
+                }
+              }}
+            >
+              <StopCircle size={14} />
+              {cancelBusy ? "正在停止…" : "停止清理"}
+            </Button>
+            <Button kind="text" onClick={() => openActivityDrawer("tasks")}>
+              任务窗口
+            </Button>
+          </div>
         </div>
       )}
-      <ErrorBox error={result.error} />
+      <ErrorBox error={result.error || cancelError} />
       {result.loading && !current ? (
         <Loading />
       ) : (
@@ -945,6 +986,7 @@ function PolicyForm({
                     onUpdate(started);
                     notifyTasks();
                     notifyAudit();
+                    toast("媒体清理任务已挂起至后台执行", "success");
                     return started;
                   },
                 })
@@ -990,6 +1032,15 @@ function PolicyForm({
             </strong>
             <span>执行者</span>
             <code>{value.owner || "尚未配置"}</code>
+            {typeof value.sweepTimeoutSeconds === "number" && (
+              <>
+                <span>单步超时上限</span>
+                <strong className="num">
+                  {Math.round(value.sweepTimeoutSeconds / 60)} 分钟（
+                  {value.sweepTimeoutSeconds}s）
+                </strong>
+              </>
+            )}
             <span>上次执行</span>
             <strong>{fmtDate(value.lastRun)}</strong>
             <span>下次执行</span>
@@ -1000,8 +1051,20 @@ function PolicyForm({
               <>
                 <span>最近结果</span>
                 <div className="inline">
-                  <Badge tone={value.lastResult.ok ? "green" : "red"}>
-                    {value.lastResult.ok ? "成功" : "失败 / 部分完成"}
+                  <Badge
+                    tone={
+                      value.lastResult.ok
+                        ? "green"
+                        : value.lastResult.canceled
+                          ? "amber"
+                          : "red"
+                    }
+                  >
+                    {value.lastResult.ok
+                      ? "成功"
+                      : value.lastResult.canceled
+                        ? "已取消"
+                        : "失败 / 部分完成"}
                   </Badge>
                   {typeof value.lastResult.durationMs === "number" && (
                     <small className="muted num">
@@ -1031,6 +1094,39 @@ function PolicyForm({
             )}
           </div>
         </Panel>
+        {Array.isArray(value.history) && value.history.length > 0 && (
+          <Panel title="最近执行历史" subtitle="保留最近 10 次生命周期执行记录">
+            <div className="history-list">
+              {value.history.map((h: Data, idx: number) => (
+                <div className="history-row" key={`${h.at || idx}-${idx}`}>
+                  <div className="history-head">
+                    <Badge
+                      tone={h.ok ? "green" : h.canceled ? "amber" : "red"}
+                    >
+                      {h.ok ? "成功" : h.canceled ? "已取消" : "失败"}
+                    </Badge>
+                    <span className="num muted">{fmtDate(h.at)}</span>
+                    <small className="num muted">
+                      {fmtDuration(h.durationMs)}
+                    </small>
+                  </div>
+                  <div className="history-meta">
+                    {h.ok ? (
+                      <span className="num">
+                        本地 {h.counts?.deleteOldMedia ?? 0} · 远程缓存{" "}
+                        {h.counts?.purgeRemote ?? 0}
+                      </span>
+                    ) : (
+                      <span className="history-err">
+                        {h.error || "执行未完成"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </Panel>
+        )}
       </div>
     </div>
   );

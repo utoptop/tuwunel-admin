@@ -30,6 +30,20 @@ export function openActivityDrawer(tab: "tasks" | "audit" = "tasks") {
     new CustomEvent("open-activity-drawer", { detail: tab }),
   );
 }
+export function toast(
+  message: string,
+  tone: "info" | "success" | "error" = "info",
+) {
+  window.dispatchEvent(
+    new CustomEvent("app-toast", { detail: { message, tone } }),
+  );
+}
+export function copyText(text: string, label = "内容") {
+  navigator.clipboard
+    ?.writeText(text)
+    .then(() => toast(`已复制${label}`, "success"))
+    .catch(() => toast("复制失败，请手动选择复制", "error"));
+}
 export async function request(
   path: string,
   method = "GET",

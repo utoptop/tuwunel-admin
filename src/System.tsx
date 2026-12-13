@@ -7,6 +7,7 @@ import {
   Clock3,
   Code2,
   Copy,
+  Download,
   Globe2,
   HardDrive,
   LoaderCircle,
@@ -27,6 +28,7 @@ import {
   notifyAudit,
   notifyTasks,
   request,
+  toast,
   type Data,
   type Endpoint,
 } from "./api";
@@ -534,6 +536,26 @@ export function TasksPage({
         subtitle="由本管理系统后台异步执行，支持 OIDC 自动续期与独立停止"
         action={
           <div className="actions">
+            {policy?.running && (
+              <Button
+                kind="danger-soft"
+                onClick={async () => {
+                  setActionError("");
+                  try {
+                    await request("/policy/cancel", "POST", {});
+                    toast("已发出停止媒体清理信号", "info");
+                    notifyTasks();
+                    notifyAudit();
+                    onReloadOverview();
+                  } catch (e) {
+                    setActionError((e as Error).message);
+                  }
+                }}
+              >
+                <StopCircle size={14} />
+                停止清理
+              </Button>
+            )}
             {policy?.enabled && !policy?.running && (
               <Button
                 onClick={() =>
@@ -551,6 +573,7 @@ export function TasksPage({
                       notifyTasks();
                       notifyAudit();
                       onReloadOverview();
+                      toast("媒体清理任务已挂起至后台执行", "success");
                       return res;
                     },
                   })
@@ -902,6 +925,11 @@ export function AuditPage() {
     ),
     [from, setFrom] = useState(0);
   const result = useLoad(() => request("/audit"));
+  useEffect(() => {
+    const sync = () => result.reload(true);
+    window.addEventListener("audit-updated", sync);
+    return () => window.removeEventListener("audit-updated", sync);
+  }, []);
   const entries: Data[] = result.data?.entries || [];
   const successCount = entries.filter((e) => e.status === "success").length;
   const failedCount = entries.filter((e) => e.status === "failed").length;
@@ -917,12 +945,29 @@ export function AuditPage() {
   const clampedFrom = from >= filtered.length ? 0 : from;
   const rows = filtered.slice(clampedFrom, clampedFrom + pageSize);
 
+  const exportJson = () => {
+    const blob = new Blob([JSON.stringify(filtered, null, 2)], {
+      type: "application/json;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `tuwunel-audit-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    toast(`已导出 ${filtered.length} 条操作记录`, "success");
+  };
+
   return (
     <>
       <PageTitle
         title="操作记录"
         description="追踪本管理系统发起的所有管理操作与执行详情，最多保留最近 2,000 条。"
       >
+        <Button disabled={!filtered.length} onClick={exportJson}>
+          <Download size={14} />
+          导出 JSON
+        </Button>
         <Refresh
           onClick={() => result.reload()}
           busy={result.refreshing}

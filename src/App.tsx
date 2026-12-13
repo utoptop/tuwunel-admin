@@ -33,6 +33,7 @@ import {
   Badge,
   Button,
   Loading,
+  ToastHost,
   useLoad,
   type Operation,
 } from "./ui";
@@ -358,6 +359,7 @@ export default function App() {
           setDrawerOpen(true);
         }}
       />
+      <ToastHost />
       {operation && (
         <ActionDialog
           key={operation.title}

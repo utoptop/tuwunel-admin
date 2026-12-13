@@ -14,7 +14,15 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { fmtDate, fmtDuration, notifyTasks, request, type Data } from "./api";
+import {
+  fmtDate,
+  fmtDuration,
+  notifyAudit,
+  notifyTasks,
+  request,
+  toast,
+  type Data,
+} from "./api";
 import { Badge, Button, Empty, ErrorBox, Loading } from "./ui";
 
 export type TasksOverview = {
@@ -302,13 +310,35 @@ export function ActivityDrawer({
                               : "未启用"}
                       </Badge>
                     </div>
-                    {policy.running &&
-                      policy.liveCounts?.deleteOldMedia !== undefined && (
-                        <div className="drawer-task-meta">
-                          本地到期媒体已处理 {policy.liveCounts.deleteOldMedia}{" "}
-                          个
-                        </div>
-                      )}
+                    {policy.running && (
+                      <div className="drawer-task-meta drawer-task-actions">
+                        <span>
+                          {policy.liveCounts?.deleteOldMedia !== undefined
+                            ? `本地已清理 ${policy.liveCounts.deleteOldMedia} 个`
+                            : "任务在后台执行中"}
+                          {policy.sweepTimeoutSeconds
+                            ? ` · 上限 ${Math.round(policy.sweepTimeoutSeconds / 60)} 分钟`
+                            : ""}
+                        </span>
+                        <Button
+                          kind="danger-soft"
+                          onClick={async () => {
+                            setActionError("");
+                            try {
+                              await request("/policy/cancel", "POST", {});
+                              toast("已发出停止媒体清理信号", "info");
+                              notifyTasks();
+                              notifyAudit();
+                            } catch (e) {
+                              setActionError((e as Error).message);
+                            }
+                          }}
+                        >
+                          <StopCircle size={13} />
+                          停止
+                        </Button>
+                      </div>
+                    )}
                     {!policy.running && policy.lastResult && (
                       <div className="drawer-task-meta">
                         {policy.lastResult.ok ? (

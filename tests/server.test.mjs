@@ -11,6 +11,7 @@ async function fake(t) {
   let isAdmin = true,
     failRemote = false,
     timeoutRemote = false,
+    slowRemoteMs = 0,
     redirect = false;
   const server = http.createServer(async (req, res) => {
     let text = "";
@@ -51,6 +52,9 @@ async function fake(t) {
       return send({ name: "@admin:test", admin: isAdmin });
     if (url.pathname.endsWith("/media/delete")) return send({ total: 3 });
     if (url.pathname.endsWith("/purge_media_cache")) {
+      if (slowRemoteMs > 0) {
+        await new Promise((r) => setTimeout(r, slowRemoteMs));
+      }
       if (timeoutRemote) {
         res.writeHead(408);
         return res.end();
@@ -81,6 +85,7 @@ async function fake(t) {
     setAdmin: (v) => (isAdmin = v),
     setRemoteFailure: (v) => (failRemote = v),
     setRemoteTimeout: (v) => (timeoutRemote = v),
+    setSlowRemoteMs: (v) => (slowRemoteMs = v),
     setRedirect: (v) => (redirect = v),
   };
 }
@@ -559,4 +564,37 @@ test("upstream empty HTTP 408 reports explicit timeout guidance and records audi
   assert.ok(Array.isArray(overview.data.mediaJobs));
   assert.ok(Array.isArray(overview.data.bridgeJobs));
   assert.equal(typeof overview.data.policy.enabled, "boolean");
+});
+test("background policy sweep can be cancelled, records history, and serves smart cache headers", async (t) => {
+  const f = await fixture(t);
+  f.upstream.setSlowRemoteMs(4000);
+  await f.call("/login", "POST", { accessToken: "test" });
+
+  const cfgRes = await fetch(f.app.base + "/api/config");
+  assert.equal(cfgRes.headers.get("cache-control"), "no-store");
+
+  await f.call("/policy", "PUT", { ...policy, schedulerToken: "scheduler" });
+  const started = await f.call("/policy/run", "POST", {
+    confirm: true,
+    background: true,
+  });
+  assert.equal(started.status, 200);
+  assert.equal(started.data.running, true);
+  assert.equal(started.data.sweepTimeoutSeconds, 1800);
+
+  await new Promise((r) => setTimeout(r, 80));
+  const cancelRes = await f.call("/policy/cancel", "POST", {});
+  assert.equal(cancelRes.status, 200);
+
+  let pol;
+  for (let i = 0; i < 30; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    pol = (await f.call("/policy")).data;
+    if (!pol.running) break;
+  }
+  assert.equal(pol.running, false);
+  assert.equal(pol.lastResult.canceled, true);
+  assert.equal(pol.lastResult.ok, false);
+  assert.ok(Array.isArray(pol.history) && pol.history.length >= 1);
+  assert.equal(pol.history[0].canceled, true);
 });

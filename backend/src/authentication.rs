@@ -695,6 +695,7 @@ async fn complete_pending(
                         next_run: 0,
                         last_run: None,
                         last_result: None,
+                        history: Vec::new(),
                     },
                 };
                 store.data.policies.insert(origin.clone(), policy);

@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import {
   Activity,
   AlertCircle,
@@ -55,6 +56,11 @@ export default function Dashboard({
       ]),
     );
   });
+  useEffect(() => {
+    const sync = () => result.reload(true);
+    window.addEventListener("audit-updated", sync);
+    return () => window.removeEventListener("audit-updated", sync);
+  }, []);
   const d = result.data;
   const policy = overview?.policy || d?.policy?.data;
   const activeCount = overview?.activeCount || 0;

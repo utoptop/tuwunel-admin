@@ -89,8 +89,15 @@ pub struct Policy {
     pub last_run: Option<u64>,
     #[serde(default)]
     pub last_result: Option<Value>,
+    #[serde(default)]
+    pub history: Vec<Value>,
 }
-pub fn public(policy: Option<&Policy>, running: bool, runtime: Option<&RuntimeStatus>) -> Value {
+pub fn public(
+    policy: Option<&Policy>,
+    running: bool,
+    runtime: Option<&RuntimeStatus>,
+    sweep_timeout_seconds: u64,
+) -> Value {
     let mut value = policy
         .map(|p| serde_json::to_value(p).unwrap())
         .unwrap_or_else(|| serde_json::to_value(Settings::default()).unwrap());
@@ -111,6 +118,7 @@ pub fn public(policy: Option<&Policy>, running: bool, runtime: Option<&RuntimeSt
         }),
     );
     object.insert("running".into(), json!(running));
+    object.insert("sweepTimeoutSeconds".into(), json!(sweep_timeout_seconds));
     if running && let Some(rt) = runtime {
         object.insert("runningSince".into(), json!(rt.started_at));
         object.insert("stage".into(), json!(rt.stage));
@@ -192,7 +200,14 @@ async fn execute(
             counts: counts.clone(),
         },
     );
-    let result: Result<()> = async {
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    state
+        .policy_cancel
+        .lock()
+        .await
+        .insert(origin.clone(), cancel_tx);
+    let mut canceled = false;
+    let sweep_fut = async {
         // Reapply current address policy for every run, including migrated jobs.
         let matrix = Matrix::new(&state.config, &origin)?;
         let mut active_oauth: Option<OAuthSession> = None;
@@ -249,7 +264,7 @@ async fn execute(
             set_stage(
                 &state,
                 &origin,
-                "正在清理远程媒体缓存（对象存储逐条扫描可能耗时数分钟）…",
+                "正在清理远程媒体缓存（对象存储逐条扫描可能耗时较长）…",
                 &counts,
             )
             .await;
@@ -274,8 +289,21 @@ async fn execute(
             counts["purgeRemote"] = remote.get("deleted").cloned().unwrap_or(json!(0));
         }
         Ok(())
-    }
-    .await;
+    };
+    let result: Result<()> = tokio::select! {
+        res = sweep_fut => res,
+        _ = async {
+            while !*cancel_rx.borrow() {
+                if cancel_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => {
+            canceled = true;
+            Err(AppError::new(409, "已手动停止本次媒体生命周期清理"))
+        }
+    };
+    state.policy_cancel.lock().await.remove(&origin);
     state.policy_runtime.lock().await.remove(&origin);
     let ok = result.is_ok();
     let duration_ms = now().saturating_sub(started);
@@ -298,6 +326,7 @@ async fn execute(
             (
                 json!({
                     "ok": true,
+                    "canceled": false,
                     "counts": counts,
                     "durationMs": duration_ms,
                     "credentialType": credential_type
@@ -306,10 +335,14 @@ async fn execute(
             )
         }
         Err(e) => {
-            let is_timeout = e.status == StatusCode::GATEWAY_TIMEOUT
-                || e.status == StatusCode::REQUEST_TIMEOUT
-                || e.message.to_lowercase().contains("timed out");
-            let error_msg = if is_timeout && !e.message.contains("request_timeout") {
+            let is_timeout = !canceled
+                && (e.status == StatusCode::GATEWAY_TIMEOUT
+                    || e.status == StatusCode::REQUEST_TIMEOUT
+                    || e.message.to_lowercase().contains("timed out"));
+            let error_msg = if is_timeout
+                && !e.message.contains("request_timeout")
+                && !e.message.contains("sweep_timeout")
+            {
                 format!(
                     "{}（提示：若媒体托管在 S3/R2 等对象存储，请确保反向代理与 Tuwunel 的 [global.http] request_timeout 足够长）",
                     e.message
@@ -321,6 +354,7 @@ async fn execute(
             (
                 json!({
                     "ok": false,
+                    "canceled": canceled,
                     "counts": counts,
                     "error": error_msg,
                     "durationMs": duration_ms,
@@ -330,10 +364,19 @@ async fn execute(
             )
         }
     };
+    let mut history_entry = last_result.clone();
+    history_entry["at"] = json!(started);
+    policy.history.insert(0, history_entry);
+    policy.history.truncate(10);
     policy.last_result = Some(last_result);
     policy.last_run = Some(started);
     policy.next_run = now() + policy.settings.interval_hours * 3600000;
-    let response = public(Some(&policy), false, None);
+    let response = public(
+        Some(&policy),
+        false,
+        None,
+        state.config.limits.sweep_timeout_seconds,
+    );
     store::access(&state.store, true, move |s| {
         s.audit_detail(
             &origin,
@@ -349,6 +392,28 @@ async fn execute(
     .await?;
     Ok(response)
 }
+pub async fn cancel(state: &AppState, origin: &str, actor: &str) -> Result<Value> {
+    let tx = state.policy_cancel.lock().await.get(origin).cloned();
+    let Some(tx) = tx else {
+        return Err(AppError::new(409, "当前没有正在运行的媒体生命周期清理任务"));
+    };
+    let _ = tx.send(true);
+    let origin_owned = origin.to_owned();
+    let actor_owned = actor.to_owned();
+    store::access(&state.store, true, move |s| {
+        s.audit_detail(
+            &origin_owned,
+            &actor_owned,
+            "停止媒体生命周期清理",
+            &origin_owned,
+            "success",
+            "已发出中止信号，正在释放任务锁",
+        );
+        Ok(())
+    })
+    .await?;
+    Ok(json!({"ok": true}))
+}
 pub async fn spawn(state: AppState, origin: String, force: bool) -> Result<Value> {
     let Some((guard, policy)) = prepare(&state, &origin, force).await? else {
         return Ok(Value::Null);
@@ -363,7 +428,12 @@ pub async fn spawn(state: AppState, origin: String, force: bool) -> Result<Value
         .lock()
         .await
         .insert(origin.clone(), runtime.clone());
-    let response = public(Some(&policy), true, Some(&runtime));
+    let response = public(
+        Some(&policy),
+        true,
+        Some(&runtime),
+        state.config.limits.sweep_timeout_seconds,
+    );
     tokio::spawn(async move {
         let _ = execute(state, origin, policy, guard).await;
     });

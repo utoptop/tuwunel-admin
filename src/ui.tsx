@@ -4,7 +4,9 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  CheckCircle2,
   Copy,
+  Info,
   LoaderCircle,
   RefreshCw,
   X,
@@ -482,5 +484,49 @@ export function ActionDialog({
         </div>
       </form>
     </Modal>
+  );
+}
+export function ToastHost() {
+  const [items, setItems] = useState<
+    { id: number; message: string; tone: "info" | "success" | "error" }[]
+  >([]);
+  const seq = useRef(1);
+  useEffect(() => {
+    const onToast = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{
+          message: string;
+          tone?: "info" | "success" | "error";
+        }>
+      ).detail;
+      if (!detail?.message) return;
+      const id = seq.current++;
+      setItems((prev) => [
+        ...prev.slice(-3),
+        { id, message: detail.message, tone: detail.tone || "info" },
+      ]);
+      setTimeout(() => {
+        setItems((prev) => prev.filter((item) => item.id !== id));
+      }, 2800);
+    };
+    window.addEventListener("app-toast", onToast);
+    return () => window.removeEventListener("app-toast", onToast);
+  }, []);
+  if (!items.length) return null;
+  return (
+    <div className="toast-stack" aria-live="polite">
+      {items.map((item) => (
+        <div key={item.id} className={`toast-item ${item.tone}`}>
+          {item.tone === "success" ? (
+            <CheckCircle2 size={15} />
+          ) : item.tone === "error" ? (
+            <AlertCircle size={15} />
+          ) : (
+            <Info size={15} />
+          )}
+          <span>{item.message}</span>
+        </div>
+      ))}
+    </div>
   );
 }

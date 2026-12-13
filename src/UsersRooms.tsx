@@ -6,6 +6,7 @@ import { BridgeCleanup, BridgeJobs } from "./BridgeCleanup";
 import {
   ArrowUpRight,
   ChevronRight,
+  Copy,
   KeyRound,
   LockKeyhole,
   Plus,
@@ -18,6 +19,7 @@ import {
 import {
   admin,
   bytes,
+  copyText,
   fmtDate,
   openActivityDrawer,
   request,
@@ -496,7 +498,17 @@ function UserDetail({
             />
             <div>
               <h2>{u.displayname || id.split(":")[0].slice(1)}</h2>
-              <code>{id}</code>
+              <div className="copy-inline">
+                <code>{id}</code>
+                <button
+                  type="button"
+                  className="copy-mini"
+                  title="复制用户 ID"
+                  onClick={() => copyText(id, "用户 ID")}
+                >
+                  <Copy size={12} />
+                </button>
+              </div>
             </div>
             <Status user={u} />
           </div>
@@ -1326,7 +1338,17 @@ function RoomDetail({
           />
           <div>
             <h2>{room.name || "未命名房间"}</h2>
-            <code>{id}</code>
+            <div className="copy-inline">
+              <code>{id}</code>
+              <button
+                type="button"
+                className="copy-mini"
+                title="复制房间 ID"
+                onClick={() => copyText(id, "房间 ID")}
+              >
+                <Copy size={12} />
+              </button>
+            </div>
           </div>
           <div className="actions">
             {room.public !== undefined && (
