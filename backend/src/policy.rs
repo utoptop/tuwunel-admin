@@ -9,7 +9,18 @@ use axum::http::StatusCode;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::OwnedMutexGuard;
 
+fn default_true() -> bool {
+    true
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStatus {
+    pub started_at: u64,
+    pub stage: String,
+    pub counts: Value,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -19,6 +30,10 @@ pub struct Settings {
     pub interval_hours: u64,
     pub size_gt: u64,
     pub keep_profiles: bool,
+    #[serde(default = "default_true")]
+    pub clean_local: bool,
+    #[serde(default = "default_true")]
+    pub clean_remote: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -29,6 +44,8 @@ impl Default for Settings {
             interval_hours: 24,
             size_gt: 0,
             keep_profiles: true,
+            clean_local: true,
+            clean_remote: true,
         }
     }
 }
@@ -45,6 +62,12 @@ impl Settings {
             return Err(AppError::new(
                 400,
                 "策略参数超出范围：天数必须为正且截止时间晚于 1970 年，间隔为 1–8760 小时",
+            ));
+        }
+        if self.enabled && !self.clean_local && !self.clean_remote {
+            return Err(AppError::new(
+                400,
+                "请至少勾选「清理本地到期媒体」或「清理远程媒体缓存」之一",
             ));
         }
         Ok(())
@@ -67,7 +90,7 @@ pub struct Policy {
     #[serde(default)]
     pub last_result: Option<Value>,
 }
-pub fn public(policy: Option<&Policy>, running: bool) -> Value {
+pub fn public(policy: Option<&Policy>, running: bool, runtime: Option<&RuntimeStatus>) -> Value {
     let mut value = policy
         .map(|p| serde_json::to_value(p).unwrap())
         .unwrap_or_else(|| serde_json::to_value(Settings::default()).unwrap());
@@ -88,7 +111,19 @@ pub fn public(policy: Option<&Policy>, running: bool) -> Value {
         }),
     );
     object.insert("running".into(), json!(running));
+    if running && let Some(rt) = runtime {
+        object.insert("runningSince".into(), json!(rt.started_at));
+        object.insert("stage".into(), json!(rt.stage));
+        object.insert("liveCounts".into(), rt.counts.clone());
+    }
     value
+}
+async fn set_stage(state: &AppState, origin: &str, stage: &str, counts: &Value) {
+    let mut map = state.policy_runtime.lock().await;
+    if let Some(rt) = map.get_mut(origin) {
+        rt.stage = stage.to_owned();
+        rt.counts = counts.clone();
+    }
 }
 async fn persist_rotated_oauth(
     state: &AppState,
@@ -106,26 +141,38 @@ async fn persist_rotated_oauth(
     })
     .await
 }
-pub async fn run(state: AppState, origin: String, force: bool) -> Result<Value> {
-    let mutex = state.policy_lock(&origin).await;
-    let _guard = mutex
-        .try_lock()
-        .map_err(|_| AppError::new(409, "媒体清理正在执行或策略正在保存"))?;
-    let key = origin.clone();
+async fn prepare(
+    state: &AppState,
+    origin: &str,
+    force: bool,
+) -> Result<Option<(OwnedMutexGuard<()>, Policy)>> {
+    let mutex = state.policy_lock(origin).await;
+    let guard = mutex
+        .try_lock_owned()
+        .map_err(|_| AppError::new(409, "媒体清理正在后台执行或策略正在保存"))?;
+    let key = origin.to_owned();
     let policy = store::access(&state.store, false, move |s| {
         Ok(s.data.policies.get(&key).cloned())
     })
     .await?;
-    let Some(mut policy) = policy.filter(|p| p.settings.enabled) else {
+    let Some(policy) = policy.filter(|p| p.settings.enabled) else {
         return if force {
             Err(AppError::new(400, "请先保存并启用策略"))
         } else {
-            Ok(Value::Null)
+            Ok(None)
         };
     };
     if !force && now() < policy.next_run {
-        return Ok(Value::Null);
+        return Ok(None);
     }
+    Ok(Some((guard, policy)))
+}
+async fn execute(
+    state: AppState,
+    origin: String,
+    mut policy: Policy,
+    _guard: OwnedMutexGuard<()>,
+) -> Result<Value> {
     let started = now();
     let mut counts = json!({});
     let credential_type = if policy
@@ -137,6 +184,14 @@ pub async fn run(state: AppState, origin: String, force: bool) -> Result<Value> 
     } else {
         "token"
     };
+    state.policy_runtime.lock().await.insert(
+        origin.clone(),
+        RuntimeStatus {
+            started_at: started,
+            stage: "正在校验后台调度凭据…".into(),
+            counts: counts.clone(),
+        },
+    );
     let result: Result<()> = async {
         // Reapply current address policy for every run, including migrated jobs.
         let matrix = Matrix::new(&state.config, &origin)?;
@@ -176,39 +231,52 @@ pub async fn run(state: AppState, origin: String, force: bool) -> Result<Value> 
             }
             Err(err) => return Err(err),
         }
-        // Long-running storage sweeps (e.g., S3/R2 HEAD scans) can take several minutes.
-        let sweep_timeout = Some(state.config.limits.request_timeout_seconds.clamp(300, 600));
-        let cutoff = started.saturating_sub(policy.settings.local_days * 86400000);
-        let path = format!(
-            "/_synapse/admin/v1/media/delete?before_ts={cutoff}&size_gt={}&keep_profiles={}",
-            policy.settings.size_gt, policy.settings.keep_profiles
-        );
-        let local = matrix
-            .request_with_timeout(&token, Method::POST, &path, Some(&json!({})), sweep_timeout)
-            .await?;
-        counts["deleteOldMedia"] = local.get("total").cloned().unwrap_or(json!(0));
-        if let Some(oauth) = active_oauth.as_mut() {
-            let (fresh, rotated) = oauth.current_with_status(&state.config, &origin).await?;
-            if rotated {
-                policy.oauth_credential =
-                    Some(persist_rotated_oauth(&state, &origin, oauth).await?);
-            }
-            token = fresh;
+        // Long-running storage sweeps (e.g., S3/R2 sequential remote-cache scans) can take several minutes.
+        let sweep_timeout = Some(state.config.limits.request_timeout_seconds.clamp(600, 1800));
+        if policy.settings.clean_local {
+            set_stage(&state, &origin, "正在清理本地到期媒体…", &counts).await;
+            let cutoff = started.saturating_sub(policy.settings.local_days * 86400000);
+            let path = format!(
+                "/_synapse/admin/v1/media/delete?before_ts={cutoff}&size_gt={}&keep_profiles={}",
+                policy.settings.size_gt, policy.settings.keep_profiles
+            );
+            let local = matrix
+                .request_with_timeout(&token, Method::POST, &path, Some(&json!({})), sweep_timeout)
+                .await?;
+            counts["deleteOldMedia"] = local.get("total").cloned().unwrap_or(json!(0));
         }
-        let cutoff = started.saturating_sub(policy.settings.remote_days * 86400000);
-        let remote = matrix
-            .request_with_timeout(
-                &token,
-                Method::POST,
-                &format!("/_synapse/admin/v1/purge_media_cache?before_ts={cutoff}"),
-                Some(&json!({})),
-                sweep_timeout,
+        if policy.settings.clean_remote {
+            set_stage(
+                &state,
+                &origin,
+                "正在清理远程媒体缓存（对象存储逐条扫描可能耗时数分钟）…",
+                &counts,
             )
-            .await?;
-        counts["purgeRemote"] = remote.get("deleted").cloned().unwrap_or(json!(0));
+            .await;
+            if let Some(oauth) = active_oauth.as_mut() {
+                let (fresh, rotated) = oauth.current_with_status(&state.config, &origin).await?;
+                if rotated {
+                    policy.oauth_credential =
+                        Some(persist_rotated_oauth(&state, &origin, oauth).await?);
+                }
+                token = fresh;
+            }
+            let cutoff = started.saturating_sub(policy.settings.remote_days * 86400000);
+            let remote = matrix
+                .request_with_timeout(
+                    &token,
+                    Method::POST,
+                    &format!("/_synapse/admin/v1/purge_media_cache?before_ts={cutoff}"),
+                    Some(&json!({})),
+                    sweep_timeout,
+                )
+                .await?;
+            counts["purgeRemote"] = remote.get("deleted").cloned().unwrap_or(json!(0));
+        }
         Ok(())
     }
     .await;
+    state.policy_runtime.lock().await.remove(&origin);
     let ok = result.is_ok();
     let duration_ms = now().saturating_sub(started);
     policy.last_result = Some(match result {
@@ -218,17 +286,29 @@ pub async fn run(state: AppState, origin: String, force: bool) -> Result<Value> 
             "durationMs": duration_ms,
             "credentialType": credential_type
         }),
-        Err(e) => json!({
-            "ok": false,
-            "counts": counts,
-            "error": e.message,
-            "durationMs": duration_ms,
-            "credentialType": credential_type
-        }),
+        Err(e) => {
+            let error_msg = if e.status == StatusCode::GATEWAY_TIMEOUT
+                || e.message.to_lowercase().contains("timed out")
+            {
+                format!(
+                    "{}（提示：若媒体托管在 S3/R2 等对象存储，请确保反向代理与 Tuwunel 的管理接口超时足够长）",
+                    e.message
+                )
+            } else {
+                e.message
+            };
+            json!({
+                "ok": false,
+                "counts": counts,
+                "error": error_msg,
+                "durationMs": duration_ms,
+                "credentialType": credential_type
+            })
+        }
     });
     policy.last_run = Some(started);
     policy.next_run = now() + policy.settings.interval_hours * 3600000;
-    let response = public(Some(&policy), false);
+    let response = public(Some(&policy), false, None);
     store::access(&state.store, true, move |s| {
         s.audit(
             &origin,
@@ -242,6 +322,32 @@ pub async fn run(state: AppState, origin: String, force: bool) -> Result<Value> 
     })
     .await?;
     Ok(response)
+}
+pub async fn spawn(state: AppState, origin: String, force: bool) -> Result<Value> {
+    let Some((guard, policy)) = prepare(&state, &origin, force).await? else {
+        return Ok(Value::Null);
+    };
+    let runtime = RuntimeStatus {
+        started_at: now(),
+        stage: "已挂起至后台，正在启动清理任务…".into(),
+        counts: json!({}),
+    };
+    state
+        .policy_runtime
+        .lock()
+        .await
+        .insert(origin.clone(), runtime.clone());
+    let response = public(Some(&policy), true, Some(&runtime));
+    tokio::spawn(async move {
+        let _ = execute(state, origin, policy, guard).await;
+    });
+    Ok(response)
+}
+pub async fn run(state: AppState, origin: String, force: bool) -> Result<Value> {
+    let Some((guard, policy)) = prepare(&state, &origin, force).await? else {
+        return Ok(Value::Null);
+    };
+    execute(state, origin, policy, guard).await
 }
 pub fn start(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {

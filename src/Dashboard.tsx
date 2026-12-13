@@ -110,27 +110,34 @@ export default function Dashboard({
           },
           {
             name: "生命周期",
-            value: d?.policy?.data?.enabled
-              ? d?.policy?.data?.lastResult?.ok === false
-                ? "执行失败"
-                : "已启用"
-              : d?.policy?.data
-                ? "未启用"
-                : undefined,
+            value: d?.policy?.data?.running
+              ? "后台清理中"
+              : d?.policy?.data?.enabled
+                ? d?.policy?.data?.lastResult?.ok === false
+                  ? "执行失败"
+                  : "已启用"
+                : d?.policy?.data
+                  ? "未启用"
+                  : undefined,
             icon: Clock3,
-            tone: d?.policy?.data?.enabled
-              ? d?.policy?.data?.lastResult?.ok === false
-                ? "red"
-                : "green"
-              : "amber",
+            tone: d?.policy?.data?.running
+              ? "blue"
+              : d?.policy?.data?.enabled
+                ? d?.policy?.data?.lastResult?.ok === false
+                  ? "red"
+                  : "green"
+                : "amber",
             page: "media",
-            label: d?.policy?.data?.enabled
-              ? d?.policy?.data?.lastResult?.ok === false
-                ? "最近清理异常 · 点击排查或重新授权"
-                : `每 ${d.policy.data.intervalHours} 小时自动清理`
-              : "配置自动保留规则",
+            label: d?.policy?.data?.running
+              ? d.policy.data.stage || "清理任务正在后台运行"
+              : d?.policy?.data?.enabled
+                ? d?.policy?.data?.lastResult?.ok === false
+                  ? "最近清理异常 · 点击排查或重新授权"
+                  : `每 ${d.policy.data.intervalHours} 小时自动清理`
+                : "配置自动保留规则",
             alert: Boolean(
-              d?.policy?.data?.enabled &&
+              !d?.policy?.data?.running &&
+                d?.policy?.data?.enabled &&
                 d?.policy?.data?.lastResult?.ok === false,
             ),
             error: d?.policy?.error,

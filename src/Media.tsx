@@ -453,6 +453,8 @@ function Lifecycle({
   clearPolicyAuth: () => void;
 }) {
   const result = useLoad(() => request("/policy"));
+  const [live, setLive] = useState<Data | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const discovery = useLoad(
     () =>
       session?.homeserver
@@ -460,6 +462,34 @@ function Lifecycle({
         : Promise.resolve(null),
     [session?.homeserver],
   );
+  useEffect(() => {
+    if (result.data) setLive(result.data);
+  }, [result.data]);
+  const current = live || result.data;
+  useEffect(() => {
+    if (!current?.running) return;
+    let active = true;
+    const pollTimer = setInterval(async () => {
+      try {
+        const fresh = await request("/policy");
+        if (active) setLive(fresh);
+      } catch {
+        // Ignore transient poll errors while task continues in background
+      }
+    }, 3000);
+    const clockTimer = setInterval(() => {
+      if (active) setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      active = false;
+      clearInterval(pollTimer);
+      clearInterval(clockTimer);
+    };
+  }, [current?.running]);
+  const elapsedSeconds =
+    current?.running && current?.runningSince
+      ? Math.max(0, Math.floor((nowMs - current.runningSince) / 1000))
+      : 0;
   return (
     <>
       {policyAuth && POLICY_AUTH_MESSAGES[policyAuth] && (
@@ -471,15 +501,48 @@ function Lifecycle({
           {POLICY_AUTH_MESSAGES[policyAuth]}
         </div>
       )}
+      {current?.running && (
+        <div className="notice" role="status">
+          <div className="inline">
+            <LoaderCircle size={16} className="spin" />
+            <strong>媒体生命周期清理正在后台运行</strong>
+            <Badge tone="amber">已运行 {elapsedSeconds} 秒</Badge>
+          </div>
+          <p style={{ marginTop: 6 }}>
+            {current.stage || "正在执行后台媒体清理…"}
+            {current.liveCounts?.deleteOldMedia !== undefined
+              ? `（本地到期媒体已清理 ${current.liveCounts.deleteOldMedia} 个）`
+              : ""}
+          </p>
+          <small className="muted">
+            任务已挂起在后台异步执行，不占用前台操作；您可以自由切换页面或关闭浏览器，完成后自动更新运行状态。
+          </small>
+        </div>
+      )}
       <ErrorBox error={result.error} />
-      {result.loading ? (
+      {result.loading && !current ? (
         <Loading />
       ) : (
-        result.data && (
+        current && (
           <PolicyForm
-            key={JSON.stringify(result.data)}
-            value={result.data}
+            key={JSON.stringify([
+              current.enabled,
+              current.localDays,
+              current.remoteDays,
+              current.intervalHours,
+              current.sizeGt,
+              current.keepProfiles,
+              current.cleanLocal,
+              current.cleanRemote,
+              current.credentialType,
+              current.owner,
+            ])}
+            value={current}
             oauthSupported={Boolean(discovery.data?.oauth)}
+            onUpdate={(next) => {
+              clearPolicyAuth();
+              setLive(next);
+            }}
             reload={() => {
               clearPolicyAuth();
               result.reload();
@@ -494,15 +557,21 @@ function Lifecycle({
 function PolicyForm({
   value,
   oauthSupported,
+  onUpdate,
   reload,
   operate,
 }: {
   value: Data;
   oauthSupported: boolean;
+  onUpdate: (next: Data) => void;
   reload: () => void;
   operate: Operate;
 }) {
-  const [form, setForm] = useState(value),
+  const [form, setForm] = useState<Data>({
+      ...value,
+      cleanLocal: value.cleanLocal !== false,
+      cleanRemote: value.cleanRemote !== false,
+    }),
     [token, setToken] = useState(""),
     [authBusy, setAuthBusy] = useState(false),
     [authError, setAuthError] = useState("");
@@ -535,18 +604,22 @@ function PolicyForm({
         action={
           <Badge
             tone={
-              value.enabled
-                ? value.lastResult?.ok === false
-                  ? "red"
-                  : "green"
-                : ""
+              value.running
+                ? "amber"
+                : value.enabled
+                  ? value.lastResult?.ok === false
+                    ? "red"
+                    : "green"
+                  : ""
             }
           >
-            {value.enabled
-              ? value.lastResult?.ok === false
-                ? "最近执行失败"
-                : "已启用"
-              : "未启用"}
+            {value.running
+              ? "后台清理中"
+              : value.enabled
+                ? value.lastResult?.ok === false
+                  ? "最近执行失败"
+                  : "已启用"
+                : "未启用"}
           </Badge>
         }
       >
@@ -556,20 +629,25 @@ function PolicyForm({
             operate({
               title: "保存媒体生命周期策略",
               description: form.enabled
-                ? `启用自动删除：本地媒体保留 ${form.localDays} 天，远程缓存保留 ${form.remoteDays} 天，每 ${form.intervalHours} 小时执行。首次执行在一个间隔后。`
+                ? `启用自动删除：${form.cleanLocal ? `本地媒体保留 ${form.localDays} 天` : "不清理本地媒体"}，${form.cleanRemote ? `远程缓存保留 ${form.remoteDays} 天` : "不清理远程缓存"}，每 ${form.intervalHours} 小时执行。首次执行在一个间隔后。`
                 : "暂停自动媒体清理。",
               danger: form.enabled,
-              run: () =>
-                request("/policy", "PUT", {
+              run: async () => {
+                const saved = await request("/policy", "PUT", {
                   enabled: form.enabled,
                   localDays: form.localDays,
                   remoteDays: form.remoteDays,
                   intervalHours: form.intervalHours,
                   sizeGt: form.sizeGt,
                   keepProfiles: form.keepProfiles,
+                  cleanLocal: form.cleanLocal,
+                  cleanRemote: form.cleanRemote,
                   schedulerToken: token,
                   confirm: true,
-                }),
+                });
+                onUpdate(saved);
+                return saved;
+              },
               onDone: () => {
                 setToken("");
                 reload();
@@ -624,6 +702,22 @@ function PolicyForm({
                 </label>
               ))}
             </div>
+            <label className="field check-field">
+              <input
+                type="checkbox"
+                checked={form.cleanLocal}
+                onChange={(e) => set("cleanLocal", e.target.checked)}
+              />
+              <span>清理本地到期媒体（按上方本地保留天数与最小大小）</span>
+            </label>
+            <label className="field check-field">
+              <input
+                type="checkbox"
+                checked={form.cleanRemote}
+                onChange={(e) => set("cleanRemote", e.target.checked)}
+              />
+              <span>清理远程媒体缓存（对象存储逐条扫描可能耗时数分钟）</span>
+            </label>
             <label className="field check-field">
               <input
                 type="checkbox"
@@ -741,7 +835,7 @@ function PolicyForm({
             </div>
           </div>
           <div className="panel-foot">
-            <Button type="submit" kind="primary">
+            <Button type="submit" kind="primary" disabled={value.running}>
               <Save size={16} />
               保存策略
             </Button>
@@ -749,18 +843,28 @@ function PolicyForm({
               disabled={!value.enabled || value.running}
               onClick={() =>
                 operate({
-                  title: "立即执行已保存策略",
+                  title: "后台执行已保存策略",
                   description:
-                    "使用已保存的保留条件清理本地媒体与远程缓存，尚未保存的修改不会生效。",
+                    "任务将立即转入后台异步执行，不会阻塞当前界面操作；您可随时切换页面并在「运行状态」查看最终结果。",
                   danger: true,
-                  run: () => request("/policy/run", "POST", { confirm: true }),
-                  showResult: true,
-                  onDone: reload,
+                  submitLabel: "挂起至后台执行",
+                  run: async () => {
+                    const started = await request("/policy/run", "POST", {
+                      confirm: true,
+                      background: true,
+                    });
+                    onUpdate(started);
+                    return started;
+                  },
                 })
               }
             >
-              <Play size={15} />
-              立即执行
+              {value.running ? (
+                <LoaderCircle size={15} className="spin" />
+              ) : (
+                <Play size={15} />
+              )}
+              {value.running ? "后台清理中…" : "立即执行（后台）"}
             </Button>
           </div>
         </form>

@@ -632,13 +632,23 @@ test("policy OAuth credential authorizes independently, auto-refreshes on cleanu
   const run = await post(
     app,
     "/policy/run",
-    { confirm: true },
+    { confirm: true, background: true },
     { cookie, "x-csrf-token": csrf },
   );
   assert.equal(run.res.status, 200, JSON.stringify(run.data));
-  assert.equal(run.data.lastResult.ok, true);
-  assert.equal(run.data.lastResult.credentialType, "oauth");
-  assert.deepEqual(run.data.lastResult.counts, {
+  assert.equal(run.data.running, true);
+  let finished;
+  for (let i = 0; i < 60; i++) {
+    finished = await (
+      await fetch(app.base + "/api/policy", { headers: { cookie } })
+    ).json();
+    if (!finished.running && finished.lastResult) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(finished.running, false);
+  assert.equal(finished.lastResult.ok, true);
+  assert.equal(finished.lastResult.credentialType, "oauth");
+  assert.deepEqual(finished.lastResult.counts, {
     deleteOldMedia: 4,
     purgeRemote: 2,
   });

@@ -82,6 +82,7 @@ pub struct Inner {
     pub directory_lock: Mutex<()>,
     pub cleanup_plans: Mutex<HashMap<String, crate::bridges::Plan>>,
     pub room_cache: Mutex<HashMap<String, (u64, Value)>>,
+    pub policy_runtime: Mutex<HashMap<String, policy::RuntimeStatus>>,
     policy_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 pub type AppState = Arc<Inner>;
@@ -138,6 +139,7 @@ impl Inner {
             directory_lock: Mutex::new(()),
             cleanup_plans: Mutex::new(HashMap::new()),
             room_cache: Mutex::new(HashMap::new()),
+            policy_runtime: Mutex::new(HashMap::new()),
             policy_locks: Mutex::new(HashMap::new()),
         }))
     }
@@ -700,8 +702,13 @@ async fn get_policy(State(state): State<AppState>, headers: HeaderMap) -> Result
     let origin = s.matrix.origin;
     let mutex = state.policy_lock(&origin).await;
     let running = mutex.try_lock().is_err();
+    let runtime = state.policy_runtime.lock().await.get(&origin).cloned();
     let value = store::access(&state.store, false, move |store| {
-        Ok(policy::public(store.data.policies.get(&origin), running))
+        Ok(policy::public(
+            store.data.policies.get(&origin),
+            running,
+            runtime.as_ref(),
+        ))
     })
     .await?;
     Ok(Json(value))
@@ -770,7 +777,7 @@ async fn save_policy(
             last_run: old.and_then(|p| p.last_run),
             last_result: old.and_then(|p| p.last_result.clone()),
         };
-        let public = policy::public(Some(&policy), false);
+        let public = policy::public(Some(&policy), false, None);
         store.data.policies.insert(origin.clone(), policy);
         store.audit(
             &origin,
@@ -818,9 +825,9 @@ async fn revoke_policy_credential(
             policy.oauth_credential = None;
             policy.owner = None;
             policy.settings.enabled = false;
-            policy::public(Some(policy), false)
+            policy::public(Some(policy), false, None)
         } else {
-            policy::public(None, false)
+            policy::public(None, false, None)
         };
         store.audit(&origin, &s.user_id, "撤销媒体调度凭据", &origin, "success");
         Ok((public, old_oauth))
@@ -842,6 +849,9 @@ async fn run_policy(
     let (_, s) = auth(&state, &headers, true).await?;
     if input["confirm"] != true {
         return Err(AppError::new(400, "清理需要明确确认"));
+    }
+    if input["background"] == true {
+        return policy::spawn(state, s.matrix.origin, true).await.map(Json);
     }
     policy::run(state, s.matrix.origin, true).await.map(Json)
 }
