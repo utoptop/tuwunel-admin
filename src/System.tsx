@@ -1,17 +1,36 @@
 import { useEffect, useState } from "react";
 import {
+  AlertCircle,
+  ArrowRight,
   ArrowUpRight,
   CheckCircle2,
+  Clock3,
   Code2,
   Copy,
   Globe2,
+  HardDrive,
+  LoaderCircle,
+  Play,
   Plus,
   Search,
   Send,
+  StopCircle,
   Terminal,
   Trash2,
+  Users,
+  X,
 } from "lucide-react";
-import { admin, fmtDate, request, type Data, type Endpoint } from "./api";
+import {
+  admin,
+  fmtDate,
+  fmtDuration,
+  notifyAudit,
+  notifyTasks,
+  request,
+  type Data,
+  type Endpoint,
+} from "./api";
+import type { TasksOverview } from "./ActivityCenter";
 import {
   Badge,
   Button,
@@ -65,10 +84,13 @@ export function TokensPage({ operate }: { operate: Operate }) {
   return (
     <>
       <PageTitle
-        eyebrow="REGISTRATION"
         title="注册令牌"
-        description="控制新用户注册的次数与有效期。MAS 模式下此功能不可用。"
+        description="控制新用户注册的次数与有效期；配置文件令牌为只读，无法通过 API 删除。"
       >
+        <Refresh
+          onClick={() => result.reload()}
+          busy={result.refreshing}
+        />
         <Button
           kind="primary"
           onClick={() =>
@@ -90,28 +112,31 @@ export function TokensPage({ operate }: { operate: Operate }) {
                   true,
                 ),
               showResult: true,
-              onDone: result.reload,
+              onDone: () => result.reload(),
             })
           }
         >
-          <Plus size={16} />
+          <Plus size={15} />
           创建令牌
         </Button>
       </PageTitle>
-      <div className="notice token-notice">
-        配置文件令牌由 Tuwunel 的 registration_token / registration_token_file
-        管理，不能通过 API
-        修改或删除。需要次数或有效期限制时，请创建新令牌。上游未返回来源字段；收到明确的配置令牌拒绝后，面板会记住并标为只读。
-      </div>
-      <Panel title="令牌列表" action={<Refresh onClick={result.reload} />}>
+      <Panel>
         <ErrorBox error={result.error} />
-        {result.loading ? (
+        {result.loading && !result.data ? (
           <Loading />
         ) : !result.data?.registration_tokens?.length ? (
           <Empty text="暂无注册令牌" />
         ) : (
           <div className="table-scroll">
-            <table>
+            <table className="data-table tokens-table">
+              <colgroup>
+                <col className="col-primary" />
+                <col className="col-source" />
+                <col className="col-uses" />
+                <col className="col-pending" />
+                <col className="col-time" />
+                <col className="col-actions-wide" />
+              </colgroup>
               <thead>
                 <tr>
                   <th>令牌</th>
@@ -119,31 +144,35 @@ export function TokensPage({ operate }: { operate: Operate }) {
                   <th>已用 / 上限</th>
                   <th>待完成</th>
                   <th>有效期</th>
-                  <th>操作</th>
+                  <th className="col-right">操作</th>
                 </tr>
               </thead>
               <tbody>
                 {result.data.registration_tokens.map((t: Data) => (
                   <tr key={t.token}>
                     <td>
-                      <code>{t.token}</code>
+                      <code className="cell-code" title={t.token}>
+                        {t.token}
+                      </code>
                     </td>
                     <td>
                       <Badge tone={t.read_only ? "amber" : ""}>
                         {t.read_only
-                          ? "配置文件 · 只读"
+                          ? "配置只读"
                           : t.source === "database"
                             ? "数据库"
-                            : "API 未标明"}
+                            : "未标明"}
                       </Badge>
                     </td>
-                    <td>
+                    <td className="num nowrap">
                       {t.completed} / {t.uses_allowed ?? "不限"}
                     </td>
-                    <td>{t.pending}</td>
-                    <td>{t.expiry_time ? fmtDate(t.expiry_time) : "不过期"}</td>
-                    <td>
-                      <div className="actions">
+                    <td className="num nowrap">{t.pending}</td>
+                    <td className="num nowrap muted">
+                      {t.expiry_time ? fmtDate(t.expiry_time) : "不过期"}
+                    </td>
+                    <td className="col-right">
+                      <div className="actions end">
                         <Button
                           kind="text"
                           onClick={() => {
@@ -181,7 +210,7 @@ export function TokensPage({ operate }: { operate: Operate }) {
                                   throw e;
                                 }
                               },
-                              onDone: result.reload,
+                              onDone: () => result.reload(),
                             })
                           }
                         >
@@ -199,7 +228,7 @@ export function TokensPage({ operate }: { operate: Operate }) {
                             operate({
                               title: "删除注册令牌",
                               description:
-                                "使用此令牌的新注册将被拒绝。已注册账号不受影响。",
+                                "使用此令牌的新注册将被拒绝，已注册账号不受影响。",
                               danger: true,
                               run: async () => {
                                 try {
@@ -215,11 +244,11 @@ export function TokensPage({ operate }: { operate: Operate }) {
                                   throw e;
                                 }
                               },
-                              onDone: result.reload,
+                              onDone: () => result.reload(),
                             })
                           }
                         >
-                          <Trash2 size={14} />
+                          <Trash2 size={13} />
                         </Button>
                       </div>
                     </td>
@@ -230,9 +259,14 @@ export function TokensPage({ operate }: { operate: Operate }) {
           </div>
         )}
       </Panel>
+      <p className="footnote">
+        配置文件令牌由 Tuwunel 的 registration_token / registration_token_file
+        管理，需修改配置文件后生效；需要次数或有效期限制时请直接创建数据库令牌。
+      </p>
     </>
   );
 }
+
 export function FederationPage({ operate }: { operate: Operate }) {
   const [from, setFrom] = useState(0),
     [search, setSearch] = useState(""),
@@ -244,11 +278,13 @@ export function FederationPage({ operate }: { operate: Operate }) {
   return (
     <>
       <PageTitle
-        eyebrow="FEDERATION"
         title="联邦连接"
-        description="查看目标服务器的连接状态，管理退避与重试。"
+        description="查看目标联邦服务器的连接退避状态，并按需触发重试。"
       >
-        <Refresh onClick={result.reload} />
+        <Refresh
+          onClick={() => result.reload()}
+          busy={result.refreshing}
+        />
       </PageTitle>
       <Panel>
         <div className="toolbar">
@@ -260,51 +296,78 @@ export function FederationPage({ operate }: { operate: Operate }) {
               setFrom(0);
             }}
           >
-            <Search size={17} />
+            <Search size={15} />
             <input
               aria-label="搜索联邦目标"
               placeholder="搜索服务器域名…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
+            {search && (
+              <button
+                type="button"
+                className="search-clear"
+                aria-label="清空搜索"
+                onClick={() => {
+                  setSearch("");
+                  setQuery("");
+                  setFrom(0);
+                }}
+              >
+                <X size={14} />
+              </button>
+            )}
             <button type="submit">搜索</button>
           </form>
         </div>
         <ErrorBox error={result.error} />
-        {result.loading ? (
+        {result.loading && !result.data ? (
           <Loading />
         ) : !result.data?.destinations?.length ? (
           <Empty text="暂无联邦目标" />
         ) : (
           <div className="table-scroll">
-            <table>
+            <table className="data-table federation-table">
+              <colgroup>
+                <col className="col-primary" />
+                <col className="col-status" />
+                <col className="col-time" />
+                <col className="col-time" />
+                <col className="col-actions-wide" />
+              </colgroup>
               <thead>
                 <tr>
                   <th>目标服务器</th>
-                  <th>重试间隔</th>
+                  <th>重试退避</th>
                   <th>最后重试</th>
                   <th>失败开始</th>
-                  <th></th>
+                  <th className="col-right">操作</th>
                 </tr>
               </thead>
               <tbody>
                 {result.data.destinations.map((d: Data) => (
                   <tr key={d.destination}>
                     <td>
-                      <div className="inline">
-                        <Globe2 size={17} />
-                        <strong>{d.destination}</strong>
+                      <div className="inline nowrap">
+                        <Globe2 size={15} className="muted" />
+                        <strong className="truncate" title={d.destination}>
+                          {d.destination}
+                        </strong>
                       </div>
                     </td>
                     <td>
                       <Badge tone={d.retry_interval ? "amber" : "green"}>
-                        {d.retry_interval ? `${d.retry_interval} ms` : "无退避"}
+                        {d.retry_interval ? `${d.retry_interval} ms` : "正常"}
                       </Badge>
                     </td>
-                    <td>{fmtDate(d.retry_last_ts)}</td>
-                    <td>{fmtDate(d.failure_ts)}</td>
-                    <td>
-                      <div className="actions">
+                    <td className="num nowrap muted">
+                      {fmtDate(d.retry_last_ts)}
+                    </td>
+                    <td className="num nowrap muted">
+                      {fmtDate(d.failure_ts)}
+                    </td>
+                    <td className="col-right">
+                      <div className="actions end">
                         <Button
                           kind="text"
                           onClick={() =>
@@ -352,11 +415,11 @@ export function FederationPage({ operate }: { operate: Operate }) {
                                   {},
                                   true,
                                 ),
-                              onDone: result.reload,
+                              onDone: () => result.reload(),
                             })
                           }
                         >
-                          重试连接
+                          重试
                         </Button>
                       </div>
                     </td>
@@ -376,43 +439,439 @@ export function FederationPage({ operate }: { operate: Operate }) {
     </>
   );
 }
-export function TasksPage() {
-  const result = useLoad(() => admin("tasks"));
+
+export function TasksPage({
+  overview,
+  overviewError,
+  onReloadOverview,
+  navigate,
+  operate,
+}: {
+  overview: TasksOverview | null;
+  overviewError: string;
+  onReloadOverview: () => void;
+  navigate: (page: string, subtab?: string) => void;
+  operate: Operate;
+}) {
+  const upstream = useLoad(() => admin("tasks"));
+  const [actionError, setActionError] = useState("");
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
   useEffect(() => {
-    const running = result.data?.scheduled_tasks?.some(
+    const running = upstream.data?.scheduled_tasks?.some(
       (t: Data) => t.status !== "complete" && t.status !== "failed",
     );
     if (!running) return;
-    const timer = setTimeout(() => result.reload(), 3000);
+    const timer = setTimeout(() => upstream.reload(true), 3000);
     return () => clearTimeout(timer);
-  }, [result.data]);
+  }, [upstream.data]);
+
+  useEffect(() => {
+    if (!overview?.policy?.running) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [overview?.policy?.running]);
+
+  const policy = overview?.policy;
+  const mediaJobs = overview?.mediaJobs || [];
+  const bridgeJobs = overview?.bridgeJobs || [];
+  const scheduled = upstream.data?.scheduled_tasks || [];
+  const elapsedSec =
+    policy?.running && policy?.runningSince
+      ? Math.max(0, Math.floor((nowMs - policy.runningSince) / 1000))
+      : 0;
+
   return (
     <>
       <PageTitle
-        eyebrow="BACKGROUND OPERATIONS"
-        title="后台任务"
-        description="跟踪房间删除、历史清理与用户事件撤回的执行结果。"
+        title="任务中心"
+        description="统一管理媒体生命周期、用户媒体清理、桥接清理与 Tuwunel 原生后台任务。"
       >
-        <Refresh onClick={result.reload} />
+        <Refresh
+          onClick={() => {
+            onReloadOverview();
+            upstream.reload();
+          }}
+          busy={upstream.refreshing}
+        />
       </PageTitle>
-      <Panel>
-        <ErrorBox error={result.error} />
-        {result.loading ? (
+
+      <div className="summary-strip">
+        <div className="summary-pill">
+          <span>运行中任务</span>
+          <strong className="num">{overview?.activeCount ?? 0}</strong>
+        </div>
+        <div className="summary-pill">
+          <span>媒体生命周期</span>
+          <strong>
+            {policy?.running
+              ? `清理中 (${elapsedSec}s)`
+              : policy?.enabled
+                ? policy?.lastResult?.ok === false
+                  ? "上次失败"
+                  : "已启用"
+                : "未启用"}
+          </strong>
+        </div>
+        <div className="summary-pill">
+          <span>用户媒体任务</span>
+          <strong className="num">{mediaJobs.length}</strong>
+        </div>
+        <div className="summary-pill">
+          <span>桥接清理任务</span>
+          <strong className="num">{bridgeJobs.length}</strong>
+        </div>
+        <div className="summary-pill">
+          <span>Tuwunel 任务</span>
+          <strong className="num">{scheduled.length}</strong>
+        </div>
+      </div>
+
+      <ErrorBox error={overviewError || actionError} />
+
+      <Panel
+        title="媒体生命周期调度"
+        subtitle="由本管理系统后台异步执行，支持 OIDC 自动续期与独立停止"
+        action={
+          <div className="actions">
+            {policy?.enabled && !policy?.running && (
+              <Button
+                onClick={() =>
+                  operate({
+                    title: "后台执行媒体生命周期清理",
+                    description:
+                      "立即在后台异步运行已保存的媒体清理策略，不阻塞当前界面操作。",
+                    danger: true,
+                    submitLabel: "挂起至后台执行",
+                    run: async () => {
+                      const res = await request("/policy/run", "POST", {
+                        confirm: true,
+                        background: true,
+                      });
+                      notifyTasks();
+                      notifyAudit();
+                      onReloadOverview();
+                      return res;
+                    },
+                  })
+                }
+              >
+                <Play size={14} />
+                立即后台执行
+              </Button>
+            )}
+            <Button
+              kind="text"
+              onClick={() => navigate("media", "lifecycle")}
+            >
+              策略配置
+              <ArrowRight size={14} />
+            </Button>
+          </div>
+        }
+      >
+        <div className="panel-body">
+          {!policy ? (
+            <Loading />
+          ) : (
+            <div className="task-policy-row">
+              <span
+                className={`job-state-icon ${policy.running ? "running" : policy.lastResult?.ok === false ? "partial" : policy.enabled ? "complete" : ""}`}
+              >
+                {policy.running ? (
+                  <LoaderCircle size={18} className="spin" />
+                ) : policy.lastResult?.ok === false ? (
+                  <AlertCircle size={18} />
+                ) : (
+                  <Clock3 size={18} />
+                )}
+              </span>
+              <div className="task-policy-copy">
+                <div className="inline">
+                  <strong>
+                    {policy.running
+                      ? "正在后台执行媒体生命周期清理"
+                      : policy.enabled
+                        ? `自动清理已启用（每 ${policy.intervalHours} 小时）`
+                        : "媒体生命周期自动清理未启用"}
+                  </strong>
+                  <Badge
+                    tone={
+                      policy.running
+                        ? "amber"
+                        : policy.lastResult?.ok === false
+                          ? "red"
+                          : policy.enabled
+                            ? "green"
+                            : ""
+                    }
+                  >
+                    {policy.running
+                      ? `已运行 ${elapsedSec}s`
+                      : policy.lastResult?.ok === false
+                        ? "最近执行失败"
+                        : policy.enabled
+                          ? "正常"
+                          : "未启用"}
+                  </Badge>
+                </div>
+                <small>
+                  {policy.running
+                    ? `${policy.stage || "执行中…"}${policy.liveCounts?.deleteOldMedia !== undefined ? ` · 已清理本地媒体 ${policy.liveCounts.deleteOldMedia} 个` : ""}`
+                    : `上次执行：${fmtDate(policy.lastRun)} · 下次计划：${policy.enabled ? fmtDate(policy.nextRun) : "未启用"}`}
+                </small>
+                {!policy.running && policy.lastResult?.ok && (
+                  <small className="num">
+                    上次清理：本地 {policy.lastResult.counts?.deleteOldMedia ?? 0}{" "}
+                    个 · 远程缓存 {policy.lastResult.counts?.purgeRemote ?? 0}{" "}
+                    个 · 耗时 {fmtDuration(policy.lastResult.durationMs)}
+                  </small>
+                )}
+                {!policy.running && policy.lastResult?.error && (
+                  <ErrorBox error={policy.lastResult.error} />
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </Panel>
+
+      <div className="tasks-two-col">
+        <Panel
+          title="用户媒体批量清理"
+          subtitle="后台并发逐人清理，默认保留用户头像"
+          action={
+            <Button kind="text" onClick={() => navigate("media", "stats")}>
+              媒体页
+              <ArrowRight size={14} />
+            </Button>
+          }
+        >
+          {!mediaJobs.length ? (
+            <Empty text="暂无批量媒体清理任务" />
+          ) : (
+            <div className="job-list">
+              {mediaJobs.map((j) => {
+                const running = j.status === "running";
+                const done = (j.users || []).filter(
+                  (u: Data) => u.status === "complete",
+                ).length;
+                const deleted = (j.users || []).reduce(
+                  (n: number, u: Data) => n + (u.deleted || 0),
+                  0,
+                );
+                return (
+                  <details
+                    className="job-card"
+                    key={j.id}
+                    open={running || undefined}
+                  >
+                    <summary>
+                      <span className={`job-state-icon ${j.status}`}>
+                        {running ? (
+                          <LoaderCircle size={16} className="spin" />
+                        ) : j.status === "complete" ? (
+                          <CheckCircle2 size={16} />
+                        ) : (
+                          <HardDrive size={16} />
+                        )}
+                      </span>
+                      <div>
+                        <strong>
+                          已删除 {deleted.toLocaleString()} 个文件（{done}/
+                          {j.users?.length || 0} 人）
+                        </strong>
+                        <small>{fmtDate(j.created)}</small>
+                      </div>
+                      <Badge
+                        tone={
+                          running
+                            ? "amber"
+                            : j.status === "complete"
+                              ? "green"
+                              : "red"
+                        }
+                      >
+                        {
+                          ({
+                            running: "运行中",
+                            complete: "完成",
+                            partial: "部分失败",
+                            canceled: "已取消",
+                            interrupted: "已中断",
+                          } as Data)[j.status] || j.status
+                        }
+                      </Badge>
+                    </summary>
+                    <div className="job-results">
+                      {(j.users || []).map((u: Data) => (
+                        <div className="job-row" key={u.userId}>
+                          <code>{u.userId}</code>
+                          <span className="job-row-meta">
+                            已删 {u.deleted}
+                            {u.preserved > 0 ? ` · 保留头像 ${u.preserved}` : ""}
+                          </span>
+                          {u.error && <ErrorBox error={u.error} />}
+                        </div>
+                      ))}
+                    </div>
+                    {running && (
+                      <div className="job-actions">
+                        <Button
+                          kind="danger-soft"
+                          disabled={j.cancelRequested}
+                          onClick={async () => {
+                            setActionError("");
+                            try {
+                              await request("/media/jobs/cancel", "POST", {
+                                id: j.id,
+                              });
+                              notifyTasks();
+                              notifyAudit();
+                            } catch (e) {
+                              setActionError((e as Error).message);
+                            }
+                          }}
+                        >
+                          <StopCircle size={14} />
+                          {j.cancelRequested ? "正在停止…" : "停止后续清理"}
+                        </Button>
+                      </div>
+                    )}
+                  </details>
+                );
+              })}
+            </div>
+          )}
+        </Panel>
+
+        <Panel
+          title="桥接用户清理任务"
+          subtitle="逐个停用、擦除资料并核验设备与房间退出"
+          action={
+            <Button kind="text" onClick={() => navigate("users")}>
+              用户页
+              <ArrowRight size={14} />
+            </Button>
+          }
+        >
+          {!bridgeJobs.length ? (
+            <Empty text="暂无桥接用户清理任务" />
+          ) : (
+            <div className="job-list">
+              {bridgeJobs.map((j) => {
+                const running = j.status === "running";
+                const completed = (j.results || []).filter(
+                  (r: Data) => r.status === "complete",
+                ).length;
+                return (
+                  <details
+                    className="job-card"
+                    key={j.id}
+                    open={running || undefined}
+                  >
+                    <summary>
+                      <span className={`job-state-icon ${j.status}`}>
+                        {running ? (
+                          <LoaderCircle size={16} className="spin" />
+                        ) : j.status === "complete" ? (
+                          <CheckCircle2 size={16} />
+                        ) : (
+                          <Users size={16} />
+                        )}
+                      </span>
+                      <div>
+                        <strong>
+                          已处理 {j.processed} / {j.total}（擦除 {completed}）
+                        </strong>
+                        <small>{fmtDate(j.created)}</small>
+                      </div>
+                      <Badge
+                        tone={
+                          running
+                            ? "amber"
+                            : j.status === "complete"
+                              ? "green"
+                              : "red"
+                        }
+                      >
+                        {
+                          ({
+                            running: "清理中",
+                            complete: "完成",
+                            partial: "部分失败",
+                            canceled: "已取消",
+                            interrupted: "已中断",
+                          } as Data)[j.status] || j.status
+                        }
+                      </Badge>
+                    </summary>
+                    <div className="job-results">
+                      {(j.results || []).map((r: Data) => (
+                        <div className="job-row" key={r.user_id}>
+                          <code>{r.user_id}</code>
+                          <span className="job-row-meta">
+                            {r.status === "complete" ? "已擦除" : "未完成"} · 删{" "}
+                            {r.mediaDeleted} 媒体
+                          </span>
+                          {r.error && <ErrorBox error={r.error} />}
+                        </div>
+                      ))}
+                    </div>
+                    {running && (
+                      <div className="job-actions">
+                        <Button
+                          kind="danger-soft"
+                          disabled={j.cancelRequested}
+                          onClick={async () => {
+                            setActionError("");
+                            try {
+                              await request("/bridges/jobs/cancel", "POST", {
+                                id: j.id,
+                              });
+                              notifyTasks();
+                              notifyAudit();
+                            } catch (e) {
+                              setActionError((e as Error).message);
+                            }
+                          }}
+                        >
+                          <StopCircle size={14} />
+                          {j.cancelRequested ? "正在停止…" : "停止后续清理"}
+                        </Button>
+                      </div>
+                    )}
+                  </details>
+                );
+              })}
+            </div>
+          )}
+        </Panel>
+      </div>
+
+      <Panel
+        title="Tuwunel 原生后台任务"
+        subtitle="跟踪上游房间删除、历史清理与用户事件撤回结果"
+      >
+        <ErrorBox error={upstream.error} />
+        {upstream.loading && !upstream.data ? (
           <Loading />
-        ) : !result.data?.scheduled_tasks?.length ? (
-          <Empty text="暂无后台管理任务" />
+        ) : !scheduled.length ? (
+          <Empty text="当前服务器暂无原生后台管理任务" />
         ) : (
           <div className="task-list">
-            {result.data.scheduled_tasks.map((task: Data) => (
+            {scheduled.map((task: Data) => (
               <details key={task.id} className="task">
                 <summary>
                   <div>
-                    <Terminal size={18} />
+                    <Terminal size={16} />
                     <strong>{task.action}</strong>
                     <code>{task.id}</code>
                   </div>
                   <div>
-                    <span className="muted">{fmtDate(task.timestamp_ms)}</span>
+                    <span className="muted num">
+                      {fmtDate(task.timestamp_ms)}
+                    </span>
                     <Badge
                       tone={
                         task.status === "complete"
@@ -432,71 +891,163 @@ export function TasksPage() {
           </div>
         )}
       </Panel>
-      <p className="footnote">
-        此页是 Tuwunel 的后台任务；媒体生命周期计划的运行状态位于「媒体与存储 →
-        生命周期」。
-      </p>
     </>
   );
 }
+
 export function AuditPage() {
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(""),
+    [statusFilter, setStatusFilter] = useState<"all" | "success" | "failed">(
+      "all",
+    ),
+    [from, setFrom] = useState(0);
   const result = useLoad(() => request("/audit"));
-  const rows = result.data?.entries?.filter((e: Data) =>
-    `${e.actor} ${e.action} ${e.target}`
+  const entries: Data[] = result.data?.entries || [];
+  const successCount = entries.filter((e) => e.status === "success").length;
+  const failedCount = entries.filter((e) => e.status === "failed").length;
+
+  const filtered = entries.filter((e: Data) => {
+    if (statusFilter !== "all" && e.status !== statusFilter) return false;
+    if (!search.trim()) return true;
+    return `${e.actor} ${e.action} ${e.target || ""} ${e.detail || ""}`
       .toLowerCase()
-      .includes(search.toLowerCase()),
-  );
+      .includes(search.trim().toLowerCase());
+  });
+  const pageSize = 25;
+  const clampedFrom = from >= filtered.length ? 0 : from;
+  const rows = filtered.slice(clampedFrom, clampedFrom + pageSize);
+
   return (
     <>
       <PageTitle
-        eyebrow="ACTIVITY LOG"
-        title="操作审计"
-        description="追踪本管理系统发起的管理操作，最多保留最近 2,000 条。"
+        title="操作记录"
+        description="追踪本管理系统发起的所有管理操作与执行详情，最多保留最近 2,000 条。"
       >
-        <Refresh onClick={result.reload} />
+        <Refresh
+          onClick={() => result.reload()}
+          busy={result.refreshing}
+        />
       </PageTitle>
+
+      <div className="summary-strip">
+        <div className="summary-pill">
+          <span>全部记录</span>
+          <strong className="num">{entries.length.toLocaleString()}</strong>
+        </div>
+        <div className="summary-pill">
+          <span>成功</span>
+          <strong className="num ok-text">
+            {successCount.toLocaleString()}
+          </strong>
+        </div>
+        <div className="summary-pill">
+          <span>失败</span>
+          <strong className="num err-text">
+            {failedCount.toLocaleString()}
+          </strong>
+        </div>
+      </div>
+
       <Panel>
         <div className="toolbar">
           <div className="search">
-            <Search size={17} />
+            <Search size={15} />
             <input
               aria-label="搜索审计"
-              placeholder="搜索操作、账号或目标…"
+              placeholder="搜索操作、账号、目标或失败原因…"
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setFrom(0);
+              }}
             />
+            {search && (
+              <button
+                type="button"
+                className="search-clear"
+                aria-label="清空搜索"
+                onClick={() => {
+                  setSearch("");
+                  setFrom(0);
+                }}
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
+          <div className="directory-tabs compact" role="group" aria-label="结果筛选">
+            {(
+              [
+                ["all", "全部"],
+                ["success", "仅成功"],
+                ["failed", "仅失败"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                className={statusFilter === key ? "active" : ""}
+                onClick={() => {
+                  setStatusFilter(key);
+                  setFrom(0);
+                }}
+              >
+                {label}
+              </button>
+            ))}
           </div>
         </div>
         <ErrorBox error={result.error} />
-        {result.loading ? (
+        {result.loading && !result.data ? (
           <Loading />
-        ) : !rows?.length ? (
-          <Empty />
+        ) : !rows.length ? (
+          <Empty text="暂无匹配的操作记录" />
         ) : (
           <div className="table-scroll">
-            <table>
+            <table className="data-table audit-table">
+              <colgroup>
+                <col className="col-time" />
+                <col className="col-op" />
+                <col className="col-actor" />
+                <col className="col-primary" />
+                <col className="col-status-right" />
+              </colgroup>
               <thead>
                 <tr>
                   <th>时间</th>
                   <th>操作</th>
                   <th>执行者</th>
-                  <th>目标</th>
-                  <th>结果</th>
+                  <th>目标与执行详情</th>
+                  <th className="col-right">结果</th>
                 </tr>
               </thead>
               <tbody>
                 {rows.map((e: Data) => (
                   <tr key={e.id}>
-                    <td className="nowrap">{fmtDate(e.at)}</td>
+                    <td className="nowrap num muted">{fmtDate(e.at)}</td>
                     <td>
-                      <strong>{e.action}</strong>
+                      <strong className="truncate-cell" title={e.action}>
+                        {e.action}
+                      </strong>
                     </td>
                     <td>
-                      <code>{e.actor}</code>
+                      <code className="cell-code" title={e.actor}>
+                        {e.actor}
+                      </code>
                     </td>
-                    <td className="break">{e.target || "—"}</td>
                     <td>
+                      <div className="audit-target-cell">
+                        <span className="break">{e.target || "—"}</span>
+                        {e.detail && (
+                          <small
+                            className={`audit-detail-line ${e.status === "failed" ? "failed" : ""}`}
+                            title={e.detail}
+                          >
+                            {e.detail}
+                          </small>
+                        )}
+                      </div>
+                    </td>
+                    <td className="col-right">
                       <Badge tone={e.status === "success" ? "green" : "red"}>
                         {e.status === "success" ? "成功" : "失败"}
                       </Badge>
@@ -507,14 +1058,25 @@ export function AuditPage() {
             </table>
           </div>
         )}
+        <Pagination
+          from={clampedFrom}
+          next={
+            clampedFrom + pageSize < filtered.length
+              ? clampedFrom + pageSize
+              : null
+          }
+          total={filtered.length}
+          pageSize={pageSize}
+          onChange={setFrom}
+        />
       </Panel>
       <p className="footnote">
-        不记录密码、访问令牌或请求正文。不包含其他 Matrix
-        客户端或控制台发起的操作。
+        不记录密码、访问令牌或请求正文，也不包含其他 Matrix 客户端或控制台发起的操作。
       </p>
     </>
   );
 }
+
 export function ExplorerPage({ operate }: { operate: Operate }) {
   const result = useLoad<Endpoint[]>(() => request("/catalog"));
   const [selected, setSelected] = useState(""),
@@ -523,9 +1085,8 @@ export function ExplorerPage({ operate }: { operate: Operate }) {
   return (
     <>
       <PageTitle
-        eyebrow="ADMIN API EXPLORER"
         title="高级 API"
-        description="覆盖官方已实现的管理端点；按当前服务器版本返回实际结果。"
+        description="覆盖 Tuwunel 已实现的管理端点，所有写操作均需明确确认。"
       >
         <a
           className="btn"
@@ -534,17 +1095,17 @@ export function ExplorerPage({ operate }: { operate: Operate }) {
           rel="noreferrer"
         >
           官方文档
-          <ArrowUpRight size={15} />
+          <ArrowUpRight size={14} />
         </a>
       </PageTitle>
       <ErrorBox error={result.error} />
-      {result.loading ? (
+      {result.loading && !result.data ? (
         <Loading />
       ) : (
         <div className="explorer">
           <Panel>
             <div className="catalog-search">
-              <Search size={16} />
+              <Search size={15} />
               <input
                 aria-label="筛选 API"
                 placeholder="搜索操作或路径…"
@@ -587,7 +1148,7 @@ export function ExplorerPage({ operate }: { operate: Operate }) {
           ) : (
             <Panel>
               <div className="explorer-welcome">
-                <Code2 size={42} />
+                <Code2 size={38} />
                 <h2>选择一个管理操作</h2>
                 <p>
                   从左侧选择端点，填写路径参数、查询参数与 JSON
@@ -596,7 +1157,7 @@ export function ExplorerPage({ operate }: { operate: Operate }) {
                 <Badge tone="purple">{result.data?.length} 个操作</Badge>
                 <p>
                   未实现的隔离媒体、举报管理等 API
-                  不会被列为可用。旧版服务器可能不具备新版接口。
+                  不会被列为可用；旧版服务器可能不具备新版接口。
                 </p>
               </div>
             </Panel>
@@ -606,6 +1167,7 @@ export function ExplorerPage({ operate }: { operate: Operate }) {
     </>
   );
 }
+
 function EndpointForm({
   endpoint,
   operate,
@@ -651,7 +1213,7 @@ function EndpointForm({
             operate({
               title: endpoint.label,
               description:
-                "将向真实服务器执行此管理 API。请检查路径、参数与正文。操作可能无法撤销。",
+                "将向真实服务器执行此管理 API，请核对路径、参数与正文。操作可能无法撤销。",
               danger: true,
               run: execute,
             });

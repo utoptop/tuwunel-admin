@@ -205,15 +205,35 @@ impl Matrix {
         let data: Value = if bytes.is_empty() {
             json!({})
         } else {
-            serde_json::from_slice(&bytes)
-                .map_err(|_| AppError::new(502, "上游没有返回 JSON，请检查反向代理配置"))?
+            match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(_) if !status.is_success() => json!({}),
+                Err(_) => {
+                    return Err(AppError::new(502, "上游没有返回 JSON，请检查反向代理配置"));
+                }
+            }
         };
         if !status.is_success() {
-            let code = data["errcode"].as_str().unwrap_or("M_UNKNOWN");
-            let message = if status.as_u16() == 404 && code == "M_UNRECOGNIZED" {
-                "当前 Tuwunel 版本或认证模式不支持此 API（M_UNRECOGNIZED）"
+            let status_code = status.as_u16();
+            let code = data["errcode"].as_str().unwrap_or(match status_code {
+                408 => "M_REQUEST_TIMEOUT",
+                429 => "M_LIMIT_EXCEEDED",
+                504 => "M_GATEWAY_TIMEOUT",
+                _ => "M_UNKNOWN",
+            });
+            let message = if status_code == 404 && code == "M_UNRECOGNIZED" {
+                "当前 Tuwunel 版本或认证模式不支持此 API（M_UNRECOGNIZED）".to_owned()
+            } else if let Some(err_msg) = data["error"].as_str().filter(|s| !s.trim().is_empty()) {
+                err_msg.to_owned()
             } else {
-                data["error"].as_str().unwrap_or("Matrix 服务器拒绝了请求")
+                match status_code {
+                    408 => "Matrix 服务器处理请求超时（HTTP 408），请在 Tuwunel 的 [global.http] 调大 request_timeout 并重启服务".to_owned(),
+                    413 => "请求体超出 Matrix 服务器或反向代理限制（HTTP 413）".to_owned(),
+                    429 => "请求过于频繁，Matrix 服务器触发了限流（HTTP 429），请稍后重试".to_owned(),
+                    502 | 503 => format!("Matrix 服务器暂时不可用或网关异常（HTTP {status_code}）"),
+                    504 => "反向代理或上游网关响应超时（HTTP 504），请检查代理与服务器超时配置".to_owned(),
+                    _ => format!("Matrix 服务器返回错误（HTTP {status_code}）"),
+                }
             };
             return Err(AppError {
                 status,

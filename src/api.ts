@@ -19,7 +19,22 @@ let csrf = "";
 export function setSession(value: Session | null) {
   csrf = value?.csrf || "";
 }
-export async function request(path: string, method = "GET", body?: unknown) {
+export function notifyTasks() {
+  window.dispatchEvent(new Event("tasks-updated"));
+}
+export function notifyAudit() {
+  window.dispatchEvent(new Event("audit-updated"));
+}
+export function openActivityDrawer(tab: "tasks" | "audit" = "tasks") {
+  window.dispatchEvent(
+    new CustomEvent("open-activity-drawer", { detail: tab }),
+  );
+}
+export async function request(
+  path: string,
+  method = "GET",
+  body?: unknown,
+): Promise<any> {
   const response = await fetch("/api" + path, {
     method,
     credentials: "same-origin",
@@ -29,7 +44,21 @@ export async function request(path: string, method = "GET", body?: unknown) {
     },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  const data = await response.json();
+  const text = await response.text();
+  let data: any = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (!response.ok) {
+        throw Object.assign(
+          new Error(`服务器返回异常响应（HTTP ${response.status}），请检查反向代理或服务状态`),
+          { status: response.status },
+        );
+      }
+      throw new Error("服务器返回了非 JSON 响应");
+    }
+  }
   if (!response.ok) {
     if (
       response.status === 401 &&
@@ -39,7 +68,7 @@ export async function request(path: string, method = "GET", body?: unknown) {
     )
       window.dispatchEvent(new Event("session-expired"));
     throw Object.assign(
-      new Error(data.error || `请求失败 (${response.status})`),
+      new Error(data.error || `请求失败（HTTP ${response.status}）`),
       { status: response.status, code: data.errcode },
     );
   }
@@ -54,6 +83,15 @@ export const admin = (
 ) => request("/admin", "POST", { id, params, query, body, confirm });
 export const fmtDate = (value: any) =>
   value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
+export const fmtDuration = (ms?: number) => {
+  if (ms === undefined || ms === null || !Number.isFinite(ms)) return "—";
+  if (ms < 1000) return `${Math.max(0, Math.round(ms))} ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${m}m ${rem}s`;
+};
 export const bytes = (value: number) =>
   !value
     ? "0 B"

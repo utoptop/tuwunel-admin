@@ -1,0 +1,640 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  Clock3,
+  HardDrive,
+  History,
+  ListTodo,
+  LoaderCircle,
+  RefreshCw,
+  ShieldCheck,
+  StopCircle,
+  Users,
+  X,
+} from "lucide-react";
+import { fmtDate, fmtDuration, notifyTasks, request, type Data } from "./api";
+import { Badge, Button, Empty, ErrorBox, Loading } from "./ui";
+
+export type TasksOverview = {
+  activeCount: number;
+  policy: Data;
+  mediaJobs: Data[];
+  bridgeJobs: Data[];
+};
+
+export function useTasksOverview(enabled: boolean) {
+  const [overview, setOverview] = useState<TasksOverview | null>(null);
+  const [error, setError] = useState("");
+  const load = useCallback(async () => {
+    if (!enabled) return;
+    try {
+      const data = await request("/tasks/overview");
+      setOverview(data as TasksOverview);
+      setError("");
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }, [enabled]);
+
+  useEffect(() => {
+    if (!enabled) {
+      setOverview(null);
+      return;
+    }
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = async () => {
+      clearTimeout(timer);
+      try {
+        const data = (await request("/tasks/overview")) as TasksOverview;
+        if (!active) return;
+        setOverview(data);
+        setError("");
+        timer = setTimeout(tick, data.activeCount > 0 ? 3000 : 25000);
+      } catch (e) {
+        if (!active) return;
+        setError((e as Error).message);
+        timer = setTimeout(tick, 15000);
+      }
+    };
+    void tick();
+    const sync = () => {
+      void tick();
+    };
+    window.addEventListener("tasks-updated", sync);
+    window.addEventListener("media-jobs-updated", sync);
+    window.addEventListener("bridge-jobs-updated", sync);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      window.removeEventListener("tasks-updated", sync);
+      window.removeEventListener("media-jobs-updated", sync);
+      window.removeEventListener("bridge-jobs-updated", sync);
+    };
+  }, [enabled]);
+
+  return { overview, error, reload: load };
+}
+
+export function ActivityDrawer({
+  open,
+  tab,
+  onTabChange,
+  onClose,
+  overview,
+  overviewError,
+  onReloadOverview,
+  navigate,
+}: {
+  open: boolean;
+  tab: "tasks" | "audit";
+  onTabChange: (t: "tasks" | "audit") => void;
+  onClose: () => void;
+  overview: TasksOverview | null;
+  overviewError: string;
+  onReloadOverview: () => void;
+  navigate: (page: string, subtab?: string) => void;
+}) {
+  const [auditEntries, setAuditEntries] = useState<Data[]>([]);
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState("");
+  const [auditFilter, setAuditFilter] = useState<"all" | "success" | "failed">(
+    "all",
+  );
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [actionError, setActionError] = useState("");
+
+  const loadAudit = useCallback(async () => {
+    setAuditLoading(true);
+    setAuditError("");
+    try {
+      const res = await request("/audit");
+      setAuditEntries(res.entries || []);
+    } catch (e) {
+      setAuditError((e as Error).message);
+    } finally {
+      setAuditLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    if (tab === "audit") {
+      void loadAudit();
+    } else {
+      onReloadOverview();
+    }
+  }, [open, tab, loadAudit, onReloadOverview]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    const onAudit = () => {
+      if (tab === "audit") void loadAudit();
+    };
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("audit-updated", onAudit);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("audit-updated", onAudit);
+    };
+  }, [open, onClose, tab, loadAudit]);
+
+  useEffect(() => {
+    if (!open || !overview?.policy?.running) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [open, overview?.policy?.running]);
+
+  if (!open) return null;
+
+  const policy = overview?.policy;
+  const mediaJobs = overview?.mediaJobs || [];
+  const bridgeJobs = overview?.bridgeJobs || [];
+  const policyElapsed =
+    policy?.running && policy?.runningSince
+      ? Math.max(0, Math.floor((nowMs - policy.runningSince) / 1000))
+      : 0;
+
+  const filteredAudit = auditEntries
+    .filter((e) => auditFilter === "all" || e.status === auditFilter)
+    .slice(0, 40);
+
+  return (
+    <div
+      className="drawer-overlay"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <aside
+        className="activity-drawer"
+        role="dialog"
+        aria-modal="true"
+        aria-label="任务中心与操作记录"
+      >
+        <div className="drawer-head">
+          <div className="drawer-title">
+            <h2>{tab === "tasks" ? "后台任务中心" : "最近操作记录"}</h2>
+            {overview && overview.activeCount > 0 && (
+              <Badge tone="amber">{overview.activeCount} 项运行中</Badge>
+            )}
+          </div>
+          <div className="actions">
+            <Button
+              kind="icon"
+              title="刷新"
+              onClick={() =>
+                tab === "tasks" ? onReloadOverview() : void loadAudit()
+              }
+            >
+              <RefreshCw
+                size={15}
+                className={auditLoading ? "spin" : undefined}
+              />
+            </Button>
+            <Button kind="icon" title="关闭" onClick={onClose}>
+              <X size={18} />
+            </Button>
+          </div>
+        </div>
+
+        <div className="drawer-tabs-wrap">
+          <div className="drawer-tabs" role="tablist">
+            <button
+              role="tab"
+              aria-selected={tab === "tasks"}
+              className={tab === "tasks" ? "active" : ""}
+              onClick={() => onTabChange("tasks")}
+            >
+              <ListTodo size={14} />
+              后台任务
+              {overview && overview.activeCount > 0 && (
+                <span className="drawer-count">{overview.activeCount}</span>
+              )}
+            </button>
+            <button
+              role="tab"
+              aria-selected={tab === "audit"}
+              className={tab === "audit" ? "active" : ""}
+              onClick={() => onTabChange("audit")}
+            >
+              <History size={14} />
+              操作记录
+            </button>
+          </div>
+        </div>
+
+        <div className="drawer-body">
+          {tab === "tasks" ? (
+            <>
+              <ErrorBox error={overviewError || actionError} />
+              <div className="drawer-section">
+                <div className="drawer-section-head">
+                  <span>
+                    <Clock3 size={14} />
+                    媒体生命周期调度
+                  </span>
+                  <button
+                    className="drawer-link"
+                    onClick={() => {
+                      onClose();
+                      navigate("media", "lifecycle");
+                    }}
+                  >
+                    管理策略
+                    <ArrowRight size={12} />
+                  </button>
+                </div>
+                {policy ? (
+                  <div
+                    className={`drawer-task-card ${policy.running ? "running" : policy.lastResult?.ok === false ? "failed" : ""}`}
+                  >
+                    <div className="drawer-task-top">
+                      <span
+                        className={`job-state-icon ${policy.running ? "running" : policy.lastResult?.ok === false ? "partial" : policy.enabled ? "complete" : ""}`}
+                      >
+                        {policy.running ? (
+                          <LoaderCircle size={16} className="spin" />
+                        ) : policy.lastResult?.ok === false ? (
+                          <AlertCircle size={16} />
+                        ) : (
+                          <CheckCircle2 size={16} />
+                        )}
+                      </span>
+                      <div className="drawer-task-info">
+                        <strong>
+                          {policy.running
+                            ? "媒体生命周期清理运行中"
+                            : policy.enabled
+                              ? "媒体自动保留策略"
+                              : "媒体生命周期未启用"}
+                        </strong>
+                        <small>
+                          {policy.running
+                            ? policy.stage || "正在执行后台清理…"
+                            : policy.lastRun
+                              ? `上次执行：${fmtDate(policy.lastRun)}`
+                              : "尚未执行过清理任务"}
+                        </small>
+                      </div>
+                      <Badge
+                        tone={
+                          policy.running
+                            ? "amber"
+                            : policy.lastResult?.ok === false
+                              ? "red"
+                              : policy.enabled
+                                ? "green"
+                                : ""
+                        }
+                      >
+                        {policy.running
+                          ? `${policyElapsed}s`
+                          : policy.lastResult?.ok === false
+                            ? "上次失败"
+                            : policy.enabled
+                              ? "已启用"
+                              : "未启用"}
+                      </Badge>
+                    </div>
+                    {policy.running &&
+                      policy.liveCounts?.deleteOldMedia !== undefined && (
+                        <div className="drawer-task-meta">
+                          本地到期媒体已处理 {policy.liveCounts.deleteOldMedia}{" "}
+                          个
+                        </div>
+                      )}
+                    {!policy.running && policy.lastResult && (
+                      <div className="drawer-task-meta">
+                        {policy.lastResult.ok ? (
+                          <span>
+                            本地 {policy.lastResult.counts?.deleteOldMedia ?? 0}{" "}
+                            · 远程缓存{" "}
+                            {policy.lastResult.counts?.purgeRemote ?? 0} · 耗时{" "}
+                            {fmtDuration(policy.lastResult.durationMs)}
+                          </span>
+                        ) : (
+                          <span className="drawer-task-err">
+                            {policy.lastResult.error || "执行失败"}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <Loading />
+                )}
+              </div>
+
+              <div className="drawer-section">
+                <div className="drawer-section-head">
+                  <span>
+                    <HardDrive size={14} />
+                    用户媒体批量清理（{mediaJobs.length}）
+                  </span>
+                  <button
+                    className="drawer-link"
+                    onClick={() => {
+                      onClose();
+                      navigate("media", "stats");
+                    }}
+                  >
+                    媒体管理
+                    <ArrowRight size={12} />
+                  </button>
+                </div>
+                {mediaJobs.length === 0 ? (
+                  <p className="drawer-empty">暂无用户媒体批量清理记录</p>
+                ) : (
+                  mediaJobs.slice(0, 5).map((j) => {
+                    const running = j.status === "running";
+                    const done = (j.users || []).filter(
+                      (u: Data) => u.status === "complete",
+                    ).length;
+                    const deleted = (j.users || []).reduce(
+                      (n: number, u: Data) => n + (u.deleted || 0),
+                      0,
+                    );
+                    return (
+                      <div
+                        className={`drawer-task-card ${running ? "running" : ""}`}
+                        key={j.id}
+                      >
+                        <div className="drawer-task-top">
+                          <span className={`job-state-icon ${j.status}`}>
+                            {running ? (
+                              <LoaderCircle size={15} className="spin" />
+                            ) : j.status === "complete" ? (
+                              <CheckCircle2 size={15} />
+                            ) : (
+                              <AlertCircle size={15} />
+                            )}
+                          </span>
+                          <div className="drawer-task-info">
+                            <strong>
+                              删除 {deleted.toLocaleString()} 个文件（{done}/
+                              {j.users?.length || 0} 人）
+                            </strong>
+                            <small>{fmtDate(j.created)}</small>
+                          </div>
+                          {running ? (
+                            <Button
+                              kind="danger-soft"
+                              disabled={j.cancelRequested}
+                              onClick={async () => {
+                                setActionError("");
+                                try {
+                                  await request("/media/jobs/cancel", "POST", {
+                                    id: j.id,
+                                  });
+                                  notifyTasks();
+                                } catch (e) {
+                                  setActionError((e as Error).message);
+                                }
+                              }}
+                            >
+                              <StopCircle size={13} />
+                              {j.cancelRequested ? "停止中" : "停止"}
+                            </Button>
+                          ) : (
+                            <Badge
+                              tone={j.status === "complete" ? "green" : "red"}
+                            >
+                              {
+                                ({
+                                  complete: "完成",
+                                  partial: "部分失败",
+                                  canceled: "已取消",
+                                  interrupted: "已中断",
+                                } as Data)[j.status] || j.status
+                              }
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              <div className="drawer-section">
+                <div className="drawer-section-head">
+                  <span>
+                    <Users size={14} />
+                    桥接用户批量清理（{bridgeJobs.length}）
+                  </span>
+                  <button
+                    className="drawer-link"
+                    onClick={() => {
+                      onClose();
+                      navigate("users");
+                    }}
+                  >
+                    用户管理
+                    <ArrowRight size={12} />
+                  </button>
+                </div>
+                {bridgeJobs.length === 0 ? (
+                  <p className="drawer-empty">暂无桥接用户清理记录</p>
+                ) : (
+                  bridgeJobs.slice(0, 5).map((j) => {
+                    const running = j.status === "running";
+                    const completed = (j.results || []).filter(
+                      (r: Data) => r.status === "complete",
+                    ).length;
+                    return (
+                      <div
+                        className={`drawer-task-card ${running ? "running" : ""}`}
+                        key={j.id}
+                      >
+                        <div className="drawer-task-top">
+                          <span className={`job-state-icon ${j.status}`}>
+                            {running ? (
+                              <LoaderCircle size={15} className="spin" />
+                            ) : j.status === "complete" ? (
+                              <CheckCircle2 size={15} />
+                            ) : (
+                              <AlertCircle size={15} />
+                            )}
+                          </span>
+                          <div className="drawer-task-info">
+                            <strong>
+                              已处理 {j.processed} / {j.total}（擦除 {completed}
+                              ）
+                            </strong>
+                            <small>{fmtDate(j.created)}</small>
+                          </div>
+                          {running ? (
+                            <Button
+                              kind="danger-soft"
+                              disabled={j.cancelRequested}
+                              onClick={async () => {
+                                setActionError("");
+                                try {
+                                  await request("/bridges/jobs/cancel", "POST", {
+                                    id: j.id,
+                                  });
+                                  notifyTasks();
+                                } catch (e) {
+                                  setActionError((e as Error).message);
+                                }
+                              }}
+                            >
+                              <StopCircle size={13} />
+                              {j.cancelRequested ? "停止中" : "停止"}
+                            </Button>
+                          ) : (
+                            <Badge
+                              tone={j.status === "complete" ? "green" : "red"}
+                            >
+                              {
+                                ({
+                                  complete: "完成",
+                                  partial: "部分失败",
+                                  canceled: "已取消",
+                                  interrupted: "已中断",
+                                } as Data)[j.status] || j.status
+                              }
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="drawer-filter-row">
+                {(
+                  [
+                    ["all", "全部"],
+                    ["success", "成功"],
+                    ["failed", "失败"],
+                  ] as const
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    className={auditFilter === k ? "active" : ""}
+                    onClick={() => setAuditFilter(k)}
+                  >
+                    {label}
+                  </button>
+                ))}
+                <span className="drawer-filter-count num">
+                  显示最近 {filteredAudit.length} 条
+                </span>
+              </div>
+              <ErrorBox error={auditError} />
+              {auditLoading && !auditEntries.length ? (
+                <Loading />
+              ) : !filteredAudit.length ? (
+                <Empty text="暂无匹配的操作记录" />
+              ) : (
+                <div className="drawer-audit-list">
+                  {filteredAudit.map((e) => (
+                    <div className="drawer-audit-item" key={e.id}>
+                      <span
+                        className={`activity-icon ${e.status === "failed" ? "failed" : ""}`}
+                      >
+                        {e.status === "failed" ? (
+                          <AlertCircle size={15} />
+                        ) : (
+                          <ShieldCheck size={15} />
+                        )}
+                      </span>
+                      <div className="drawer-audit-content">
+                        <div className="drawer-audit-head">
+                          <strong>{e.action}</strong>
+                          <Badge tone={e.status === "success" ? "green" : "red"}>
+                            {e.status === "success" ? "成功" : "失败"}
+                          </Badge>
+                        </div>
+                        <div className="drawer-audit-meta">
+                          <code>{e.actor}</code>
+                          {e.target && (
+                            <span className="drawer-audit-target" title={e.target}>
+                              {e.target}
+                            </span>
+                          )}
+                        </div>
+                        {e.detail && (
+                          <p
+                            className={`drawer-audit-detail ${e.status === "failed" ? "failed" : ""}`}
+                          >
+                            {e.detail}
+                          </p>
+                        )}
+                        <time>{fmtDate(e.at)}</time>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="drawer-foot">
+          <Button
+            kind="text"
+            onClick={() => {
+              onClose();
+              navigate(tab === "tasks" ? "tasks" : "audit");
+            }}
+          >
+            {tab === "tasks" ? "打开完整后台任务中心" : "查看完整操作审计记录"}
+            <ArrowRight size={14} />
+          </Button>
+        </div>
+      </aside>
+    </div>
+  );
+}
+
+export function FloatingTaskPill({
+  overview,
+  drawerOpen,
+  onOpen,
+}: {
+  overview: TasksOverview | null;
+  drawerOpen: boolean;
+  onOpen: () => void;
+}) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const active = Boolean(overview && overview.activeCount > 0);
+  useEffect(() => {
+    if (!active || drawerOpen) return;
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [active, drawerOpen]);
+
+  if (!active || drawerOpen || !overview) return null;
+
+  const elapsed =
+    overview.policy?.running && overview.policy?.runningSince
+      ? Math.max(0, Math.floor((nowMs - overview.policy.runningSince) / 1000))
+      : null;
+
+  const summary = overview.policy?.running
+    ? `${overview.policy.stage || "媒体生命周期后台清理中"}${elapsed !== null ? ` · ${elapsed}s` : ""}`
+    : `${overview.activeCount} 项后台任务运行中`;
+
+  return (
+    <button
+      className="floating-task-pill"
+      onClick={onOpen}
+      title="点击打开任务窗口查看实时进度"
+    >
+      <LoaderCircle size={15} className="spin" />
+      <span className="floating-task-text">{summary}</span>
+      <span className="floating-task-cta">查看任务</span>
+    </button>
+  );
+}

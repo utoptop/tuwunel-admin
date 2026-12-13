@@ -1,5 +1,5 @@
 use crate::{
-    app::{AppState, Payload, Session, audit, auth},
+    app::{AppState, Payload, Session, audit_detail, auth},
     catalog::encode,
     error::{AppError, Result},
     matrix::normalize,
@@ -461,15 +461,26 @@ pub async fn cancel(
     Payload(input): Payload<Cancel>,
 ) -> Result<Json<Value>> {
     let (_, s) = auth(&state, &headers, true).await?;
+    let id_for_audit = input.id.clone();
+    let origin = s.matrix.origin.clone();
+    let actor = s.user_id.clone();
     store::access(&state.store, true, move |store| {
         let job = store
             .data
             .cleanup_jobs
             .get_mut(&input.id)
-            .filter(|j| j["homeserver"] == s.matrix.origin)
+            .filter(|j| j["homeserver"] == origin)
             .ok_or_else(|| AppError::new(404, "任务不存在"))?;
         if job["status"] == "running" {
             job["cancelRequested"] = json!(true);
+            store.audit_detail(
+                &origin,
+                &actor,
+                "停止桥接清理任务",
+                &id_for_audit,
+                "success",
+                "已请求停止后续桥接账号清理",
+            );
         }
         Ok(())
     })
@@ -755,7 +766,15 @@ async fn run(state: AppState, s: Session, headers: HeaderMap, key: String, ids: 
         } else {
             "failed"
         };
-        let _ = audit(&state, &s, "清理桥接用户与媒体", &id, status).await;
+        let detail = if row["status"] == "complete" {
+            format!(
+                "已擦除 · 删除 {} 个媒体",
+                row["mediaDeleted"].as_u64().unwrap_or(0)
+            )
+        } else {
+            row["error"].as_str().unwrap_or_default().to_owned()
+        };
+        let _ = audit_detail(&state, &s, "清理桥接用户与媒体", &id, status, &detail).await;
         let job = key.clone();
         let saved = store::access(&state.store, true, move |store| {
             let job = store

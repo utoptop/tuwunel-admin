@@ -279,43 +279,69 @@ async fn execute(
     state.policy_runtime.lock().await.remove(&origin);
     let ok = result.is_ok();
     let duration_ms = now().saturating_sub(started);
-    policy.last_result = Some(match result {
-        Ok(()) => json!({
-            "ok": true,
-            "counts": counts,
-            "durationMs": duration_ms,
-            "credentialType": credential_type
-        }),
+    let (last_result, audit_detail_text) = match result {
+        Ok(()) => {
+            let local_n = counts
+                .get("deleteOldMedia")
+                .and_then(Value::as_u64)
+                .map(|v| format!("本地 {v} 个"))
+                .unwrap_or_else(|| "本地跳过".into());
+            let remote_n = counts
+                .get("purgeRemote")
+                .and_then(Value::as_u64)
+                .map(|v| format!("远程缓存 {v} 个"))
+                .unwrap_or_else(|| "远程跳过".into());
+            let detail = format!(
+                "{local_n} · {remote_n} · 耗时 {:.1}s",
+                duration_ms as f64 / 1000.0
+            );
+            (
+                json!({
+                    "ok": true,
+                    "counts": counts,
+                    "durationMs": duration_ms,
+                    "credentialType": credential_type
+                }),
+                detail,
+            )
+        }
         Err(e) => {
-            let error_msg = if e.status == StatusCode::GATEWAY_TIMEOUT
-                || e.message.to_lowercase().contains("timed out")
-            {
+            let is_timeout = e.status == StatusCode::GATEWAY_TIMEOUT
+                || e.status == StatusCode::REQUEST_TIMEOUT
+                || e.message.to_lowercase().contains("timed out");
+            let error_msg = if is_timeout && !e.message.contains("request_timeout") {
                 format!(
-                    "{}（提示：若媒体托管在 S3/R2 等对象存储，请确保反向代理与 Tuwunel 的管理接口超时足够长）",
+                    "{}（提示：若媒体托管在 S3/R2 等对象存储，请确保反向代理与 Tuwunel 的 [global.http] request_timeout 足够长）",
                     e.message
                 )
             } else {
                 e.message
             };
-            json!({
-                "ok": false,
-                "counts": counts,
-                "error": error_msg,
-                "durationMs": duration_ms,
-                "credentialType": credential_type
-            })
+            let detail = format!("{}（耗时 {:.1}s）", error_msg, duration_ms as f64 / 1000.0);
+            (
+                json!({
+                    "ok": false,
+                    "counts": counts,
+                    "error": error_msg,
+                    "durationMs": duration_ms,
+                    "credentialType": credential_type
+                }),
+                detail,
+            )
         }
-    });
+    };
+    policy.last_result = Some(last_result);
     policy.last_run = Some(started);
     policy.next_run = now() + policy.settings.interval_hours * 3600000;
     let response = public(Some(&policy), false, None);
     store::access(&state.store, true, move |s| {
-        s.audit(
+        s.audit_detail(
             &origin,
             policy.owner.as_deref().unwrap_or("scheduler"),
             "媒体生命周期清理",
             &origin,
             if ok { "success" } else { "failed" },
+            &audit_detail_text,
         );
         s.data.policies.insert(origin, policy);
         Ok(())

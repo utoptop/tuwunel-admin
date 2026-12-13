@@ -334,7 +334,11 @@ export default function Observability() {
               </p>
               {Object.keys(s.configuration).length ? (
                 <div className="table-scroll">
-                  <table>
+                  <table className="data-table config-table">
+                    <colgroup>
+                      <col className="col-config-key" />
+                      <col className="col-primary" />
+                    </colgroup>
                     <thead>
                       <tr>
                         <th>配置项</th>
@@ -345,10 +349,10 @@ export default function Observability() {
                       {Object.entries(s.configuration).map(([k, v]) => (
                         <tr key={k}>
                           <td>
-                            <code>{k}</code>
+                            <code className="cell-code" title={k}>{k}</code>
                           </td>
                           <td>
-                            <code>{JSON.stringify(v)}</code>
+                            <code className="break">{JSON.stringify(v)}</code>
                           </td>
                         </tr>
                       ))}

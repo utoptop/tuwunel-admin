@@ -12,6 +12,7 @@ export function useInfinite(
 ) {
   const [data, setData] = useState<Data>(),
     [loading, setLoading] = useState(true),
+    [hasMore, setHasMore] = useState(false),
     [error, setError] = useState(""),
     [revision, setRevision] = useState(0);
   const generation = useRef(0),
@@ -25,8 +26,10 @@ export function useInfinite(
     busy.current = true;
     setLoading(true);
     setError("");
+    const shouldRefresh = from === 0 && force.current;
+    if (from === 0) force.current = false;
     try {
-      const page = await loader.current(from, from === 0 && force.current);
+      const page = await loader.current(from, shouldRefresh);
       if (epoch !== generation.current) return;
       const raw = page[nextKey],
         next = raw === undefined || raw === null ? null : Number(raw);
@@ -34,6 +37,7 @@ export function useInfinite(
         throw Error("服务器返回了重复的分页游标，请刷新后重试");
       if (!Array.isArray(page[rowsKey])) throw Error("列表响应格式无效");
       cursor.current = next;
+      setHasMore(next !== null);
       setData((old) => {
         const map = new Map(
           (from === 0 ? [] : old?.[rowsKey] || []).map((v: Data) => [
@@ -57,6 +61,7 @@ export function useInfinite(
     const epoch = ++generation.current;
     busy.current = false;
     cursor.current = 0;
+    setHasMore(false);
     setData(undefined);
     fetchPage(epoch, 0);
     return () => {
@@ -67,7 +72,7 @@ export function useInfinite(
     data,
     loading,
     error,
-    hasMore: cursor.current !== null,
+    hasMore,
     loadMore: () => {
       if (cursor.current !== null)
         void fetchPage(generation.current, cursor.current);
@@ -104,13 +109,13 @@ export function InfiniteEnd({
   }, [list.hasMore, list.loading, list.error, count]);
   return (
     <div ref={sentinel} className="infinite-end">
-      <span>
-        已加载 {count}
-        {total !== undefined ? ` / ${total}` : ""} 项
+      <span className="num">
+        已加载 {count.toLocaleString()}
+        {total !== undefined ? ` / ${total.toLocaleString()}` : ""} 项
       </span>
       {list.loading ? (
         <span>
-          <LoaderCircle className="spin" size={15} />
+          <LoaderCircle className="spin" size={14} />
           正在加载
         </span>
       ) : list.hasMore ? (

@@ -14,12 +14,26 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[] = []) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [tick, setTick] = useState(0);
+  const lastDeps = useRef<unknown[] | null>(null);
+  const silentRef = useRef(false);
   useEffect(() => {
     let active = true;
-    setLoading(true);
+    const depsChanged =
+      !lastDeps.current ||
+      lastDeps.current.length !== deps.length ||
+      deps.some((d, i) => !Object.is(d, lastDeps.current![i]));
+    lastDeps.current = deps;
+    const silent = silentRef.current && !depsChanged;
+    silentRef.current = false;
+    if (depsChanged) {
+      setLoading(true);
+      setData(undefined);
+    } else if (!silent) {
+      setRefreshing(true);
+    }
     setError("");
-    setData(undefined);
     fn()
       .then((v) => {
         if (active) setData(v);
@@ -28,13 +42,25 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[] = []) {
         if (active) setError(e.message);
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       });
     return () => {
       active = false;
     };
   }, [...deps, tick]);
-  return { data, error, loading, reload: () => setTick((v) => v + 1) };
+  return {
+    data,
+    error,
+    loading,
+    refreshing,
+    reload: (silent = false) => {
+      silentRef.current = silent;
+      setTick((v) => v + 1);
+    },
+  };
 }
 export function Button({
   children,
@@ -118,24 +144,22 @@ export function JsonView({ value }: { value: unknown }) {
   );
 }
 export function PageTitle({
-  eyebrow,
   title,
   description,
   children,
 }: {
-  eyebrow: string;
+  eyebrow?: string;
   title: string;
   description: string;
   children?: ReactNode;
 }) {
   return (
     <div className="page-title">
-      <div>
-        <div className="eyebrow">{eyebrow}</div>
+      <div className="page-title-copy">
         <h1>{title}</h1>
         <p>{description}</p>
       </div>
-      <div className="actions">{children}</div>
+      {children && <div className="actions">{children}</div>}
     </div>
   );
 }
@@ -165,10 +189,16 @@ export function Panel({
     </section>
   );
 }
-export function Refresh({ onClick }: { onClick: () => void }) {
+export function Refresh({
+  onClick,
+  busy = false,
+}: {
+  onClick: () => void;
+  busy?: boolean;
+}) {
   return (
-    <Button onClick={onClick}>
-      <RefreshCw size={15} />
+    <Button onClick={onClick} disabled={busy}>
+      <RefreshCw size={14} className={busy ? "spin" : ""} />
       刷新
     </Button>
   );
@@ -177,29 +207,36 @@ export function Pagination({
   from,
   next,
   total,
+  pageSize = 20,
   onChange,
 }: {
   from: number;
   next?: any;
   total?: number;
+  pageSize?: number;
   onChange: (n: number) => void;
 }) {
+  const page = Math.floor(from / pageSize) + 1;
+  const totalPages =
+    total !== undefined ? Math.max(1, Math.ceil(total / pageSize)) : undefined;
   return (
     <div className="pagination">
-      <span>
+      <span className="num">
         {total === undefined ? "分页结果" : `共 ${total.toLocaleString()} 项`} ·
-        每页 20 项
+        每页 {pageSize} 项
       </span>
       <div>
         <Button
           kind="icon"
           title="上一页"
           disabled={!from}
-          onClick={() => onChange(Math.max(0, from - 20))}
+          onClick={() => onChange(Math.max(0, from - pageSize))}
         >
           <ArrowLeft size={15} />
         </Button>
-        <span>{Math.floor(from / 20) + 1}</span>
+        <span className="num">
+          {totalPages ? `${page} / ${totalPages}` : page}
+        </span>
         <Button
           kind="icon"
           title="下一页"

@@ -1,13 +1,18 @@
 import {
+  Activity,
+  AlertCircle,
   ArrowRight,
   Boxes,
   Clock3,
   HardDrive,
   LayoutGrid,
+  ListTodo,
+  LoaderCircle,
   ShieldCheck,
   Users,
 } from "lucide-react";
 import { admin, bytes, fmtDate, request, type Data, type Session } from "./api";
+import type { TasksOverview } from "./ActivityCenter";
 import {
   Badge,
   Button,
@@ -19,12 +24,17 @@ import {
   Refresh,
   useLoad,
 } from "./ui";
+
 export default function Dashboard({
   session,
   navigate,
+  overview,
+  onOpenTasks,
 }: {
   session: Session;
-  navigate: (page: string) => void;
+  navigate: (page: string, subtab?: string) => void;
+  overview: TasksOverview | null;
+  onOpenTasks: () => void;
 }) {
   const result = useLoad(async () => {
     const keys = ["users", "rooms", "media", "version", "audit", "policy"];
@@ -46,39 +56,83 @@ export default function Dashboard({
     );
   });
   const d = result.data;
+  const policy = overview?.policy || d?.policy?.data;
+  const activeCount = overview?.activeCount || 0;
+
   return (
     <>
       <PageTitle
-        eyebrow="WORKSPACE / OVERVIEW"
         title="服务器概览"
-        description="掌握用户、房间与存储状态，处理日常管理事务。"
+        description="实时掌握成员、房间、存储与后台调度状态。"
       >
-        <Refresh onClick={result.reload} />
+        <Button onClick={() => navigate("monitor")}>
+          <Activity size={14} />
+          运行监测
+        </Button>
+        <Refresh
+          onClick={() => result.reload()}
+          busy={result.refreshing}
+        />
       </PageTitle>
+
       <div className="overview-connection">
         <div className="overview-server-icon">
-          <Boxes size={25} />
+          <Boxes size={22} />
         </div>
-        <div>
-          <span>当前连接</span>
-          <h2>{new URL(session.homeserver).host}</h2>
-          <p>{session.userId}</p>
-          <small className="server-version">
-            {d?.version?.data
-              ? `${d.version.data.server_name || "Tuwunel"} ${d.version.data.server_version}`
-              : d?.version?.error || "正在读取服务器版本…"}
-          </small>
+        <div className="overview-server-info">
+          <div className="overview-server-title">
+            <h2>{new URL(session.homeserver).host}</h2>
+            <Badge tone="green">
+              <ShieldCheck size={11} />
+              管理员已验证
+            </Badge>
+          </div>
+          <div className="overview-server-meta">
+            <code>{session.userId}</code>
+            <span className="sep">·</span>
+            <span>
+              {d?.version?.data
+                ? `${d.version.data.server_name || "Tuwunel"} ${d.version.data.server_version}`
+                : d?.version?.error || "正在读取版本…"}
+            </span>
+          </div>
         </div>
-        <Badge tone="green">
-          <ShieldCheck size={12} />
-          管理员已验证
-        </Badge>
-        <Button onClick={() => navigate("users")}>
-          管理用户
-          <ArrowRight size={15} />
-        </Button>
+        <div className="actions">
+          <Button onClick={onOpenTasks}>
+            {activeCount > 0 ? (
+              <LoaderCircle size={14} className="spin" />
+            ) : (
+              <ListTodo size={14} />
+            )}
+            {activeCount > 0 ? `${activeCount} 项任务运行中` : "任务窗口"}
+          </Button>
+          <Button kind="primary" onClick={() => navigate("users")}>
+            管理用户
+            <ArrowRight size={14} />
+          </Button>
+        </div>
       </div>
+
+      {activeCount > 0 && (
+        <div className="live-banner" role="status">
+          <LoaderCircle size={16} className="spin" />
+          <div className="live-banner-copy">
+            <strong>当前有 {activeCount} 项后台任务正在执行</strong>
+            <span>
+              {overview?.policy?.running
+                ? overview.policy.stage || "媒体生命周期正在后台清理…"
+                : "点击右侧打开任务窗口查看实时进度与日志"}
+            </span>
+          </div>
+          <Button kind="text" onClick={onOpenTasks}>
+            查看进度
+            <ArrowRight size={14} />
+          </Button>
+        </div>
+      )}
+
       <ErrorBox error={result.error} />
+
       <div className="stats-grid">
         {[
           {
@@ -87,7 +141,11 @@ export default function Dashboard({
             icon: Users,
             tone: "blue",
             page: "users",
-            label: "活跃、已停用与桥接账号",
+            subtab: undefined,
+            label:
+              d?.users?.data?.counts?.bridges !== undefined
+                ? `普通 ${d.users.data.counts.regular} · 桥接 ${d.users.data.counts.bridges}`
+                : "活跃、停用与桥接账号",
             error: d?.users?.error,
           },
           {
@@ -96,6 +154,7 @@ export default function Dashboard({
             icon: LayoutGrid,
             tone: "indigo",
             page: "rooms",
+            subtab: undefined,
             label: "服务器已知会话空间",
             error: d?.rooms?.error,
           },
@@ -105,40 +164,42 @@ export default function Dashboard({
             icon: HardDrive,
             tone: "teal",
             page: "media",
+            subtab: "stats",
             label: "有本地媒体占用的用户",
             error: d?.media?.error,
           },
           {
-            name: "生命周期",
-            value: d?.policy?.data?.running
+            name: "媒体生命周期",
+            value: policy?.running
               ? "后台清理中"
-              : d?.policy?.data?.enabled
-                ? d?.policy?.data?.lastResult?.ok === false
-                  ? "执行失败"
+              : policy?.enabled
+                ? policy?.lastResult?.ok === false
+                  ? "执行异常"
                   : "已启用"
-                : d?.policy?.data
+                : policy
                   ? "未启用"
                   : undefined,
             icon: Clock3,
-            tone: d?.policy?.data?.running
+            tone: policy?.running
               ? "blue"
-              : d?.policy?.data?.enabled
-                ? d?.policy?.data?.lastResult?.ok === false
+              : policy?.enabled
+                ? policy?.lastResult?.ok === false
                   ? "red"
                   : "green"
                 : "amber",
             page: "media",
-            label: d?.policy?.data?.running
-              ? d.policy.data.stage || "清理任务正在后台运行"
-              : d?.policy?.data?.enabled
-                ? d?.policy?.data?.lastResult?.ok === false
-                  ? "最近清理异常 · 点击排查或重新授权"
-                  : `每 ${d.policy.data.intervalHours} 小时自动清理`
+            subtab: "lifecycle",
+            label: policy?.running
+              ? policy.stage || "清理任务正在后台运行"
+              : policy?.enabled
+                ? policy?.lastResult?.ok === false
+                  ? "最近一次清理失败 · 点击排查"
+                  : `每 ${policy.intervalHours} 小时自动清理`
                 : "配置自动保留规则",
             alert: Boolean(
-              !d?.policy?.data?.running &&
-                d?.policy?.data?.enabled &&
-                d?.policy?.data?.lastResult?.ok === false,
+              !policy?.running &&
+                policy?.enabled &&
+                policy?.lastResult?.ok === false,
             ),
             error: d?.policy?.error,
           },
@@ -146,20 +207,15 @@ export default function Dashboard({
           <button
             className="stat-card"
             key={s.name}
-            onClick={() => {
-              if (s.name === "生命周期") {
-                sessionStorage.setItem("media_tab", "lifecycle");
-              }
-              navigate(s.page);
-            }}
+            onClick={() => navigate(s.page, s.subtab)}
           >
             <div className="stat-card-head">
               <span>{s.name}</span>
               <span className={`stat-icon ${s.tone}`}>
-                <s.icon size={17} />
+                <s.icon size={16} />
               </span>
             </div>
-            <strong>
+            <strong className="num">
               {s.value === undefined
                 ? "—"
                 : typeof s.value === "number"
@@ -167,41 +223,28 @@ export default function Dashboard({
                   : s.value}
             </strong>
             <small className={s.error || s.alert ? "error-text" : ""}>
-              {s.error ? "暂不可用 · 进入页面查看" : s.label}
+              <span className="truncate">
+                {s.error ? "暂不可用 · 点击查看" : s.label}
+              </span>
               <ArrowRight size={13} />
             </small>
           </button>
         ))}
       </div>
-      <div className="quick-actions">
-        {[
-          ["rooms", "房间管理", "浏览房间与成员", LayoutGrid],
-          ["media", "媒体与存储", "查看占用与保留策略", HardDrive],
-          ["monitor", "服务器监测", "运行指标、配置与注册来源", ShieldCheck],
-        ].map(([key, title, text, Icon]: any) => (
-          <button key={key} onClick={() => navigate(key)}>
-            <Icon size={20} />
-            <span>
-              <strong>{title}</strong>
-              <small>{text}</small>
-            </span>
-            <ArrowRight size={15} />
-          </button>
-        ))}
-      </div>
+
       <div className="dashboard-grid">
         <Panel
           title="媒体用量排行"
-          subtitle="存储用量最高的 8 位用户"
+          subtitle="存储占用最高的 8 位用户"
           action={
-            <Button kind="text" onClick={() => navigate("media")}>
+            <Button kind="text" onClick={() => navigate("media", "stats")}>
               查看全部
               <ArrowRight size={14} />
             </Button>
           }
         >
           <ErrorBox error={d?.media?.error} />
-          {result.loading ? (
+          {result.loading && !d ? (
             <Loading />
           ) : !d?.media?.data?.users?.length ? (
             <Empty text="暂无媒体占用记录" />
@@ -209,18 +252,20 @@ export default function Dashboard({
             <div className="usage-list">
               {d.media.data.users.map((u: Data, i: number) => (
                 <div className="usage-row" key={u.user_id}>
-                  <span className="rank">{String(i + 1).padStart(2, "0")}</span>
+                  <span className="rank num">
+                    {String(i + 1).padStart(2, "0")}
+                  </span>
                   <div>
                     <div className="usage-label">
-                      <strong>
+                      <strong title={u.user_id}>
                         {u.displayname || u.user_id.split(":")[0].slice(1)}
                       </strong>
-                      <span>{bytes(u.media_length)}</span>
+                      <span className="num">{bytes(u.media_length)}</span>
                     </div>
                     <div className="bar">
                       <span
                         style={{
-                          width: `${(u.media_length / Math.max(1, d.media.data.users[0].media_length)) * 100}%`,
+                          width: `${(u.media_length / Math.max(1, d.media.data?.users?.[0]?.media_length || 1)) * 100}%`,
                         }}
                       />
                     </div>
@@ -230,60 +275,61 @@ export default function Dashboard({
             </div>
           )}
         </Panel>
+
         <Panel
-          title="最近操作"
-          subtitle="本管理系统内的操作记录"
+          title="最近操作记录"
+          subtitle="最新 6 条管理审计动态"
           action={
             <Button kind="text" onClick={() => navigate("audit")}>
-              全部
+              全部记录
               <ArrowRight size={14} />
             </Button>
           }
         >
           <ErrorBox error={d?.audit?.error} />
-          {result.loading ? (
+          {result.loading && !d ? (
             <Loading />
           ) : !d?.audit?.data?.entries?.length ? (
             <Empty text="操作记录将在这里显示" />
           ) : (
             <div className="activity-list">
-              {d.audit.data.entries.slice(0, 5).map((e: Data) => (
+              {d.audit.data.entries.slice(0, 6).map((e: Data) => (
                 <div className="activity" key={e.id}>
                   <span
                     className={`activity-icon ${e.status === "failed" ? "failed" : ""}`}
                   >
-                    <ShieldCheck size={16} />
+                    {e.status === "failed" ? (
+                      <AlertCircle size={15} />
+                    ) : (
+                      <ShieldCheck size={15} />
+                    )}
                   </span>
-                  <div>
-                    <strong>{e.action}</strong>
-                    <small>{e.actor}</small>
+                  <div className="activity-body">
+                    <div className="activity-head">
+                      <strong>{e.action}</strong>
+                      <Badge tone={e.status === "failed" ? "red" : "green"}>
+                        {e.status === "failed" ? "失败" : "成功"}
+                      </Badge>
+                    </div>
+                    <small className="truncate">
+                      {e.actor}
+                      {e.target ? ` · ${e.target}` : ""}
+                    </small>
+                    {e.detail && (
+                      <p
+                        className={`activity-detail ${e.status === "failed" ? "failed" : ""}`}
+                        title={e.detail}
+                      >
+                        {e.detail}
+                      </p>
+                    )}
                     <time>{fmtDate(e.at)}</time>
                   </div>
-                  <span
-                    className={`dot ${e.status === "failed" ? "red" : ""}`}
-                  />
                 </div>
               ))}
             </div>
           )}
         </Panel>
-      </div>
-      <div className="server-strip">
-        <span className="server-icon">
-          <Boxes size={23} />
-        </span>
-        <div>
-          <strong>{d?.version?.data?.server_name || "Tuwunel"}</strong>
-          <small>
-            {d?.version?.data?.server_version ||
-              d?.version?.error ||
-              "正在读取服务器版本"}
-          </small>
-        </div>
-        <div className="strip-right">
-          <Badge tone="purple">Matrix Admin API</Badge>
-          <span>管理系统 v1.5.0</span>
-        </div>
       </div>
     </>
   );

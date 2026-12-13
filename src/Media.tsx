@@ -10,7 +10,18 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import { admin, bytes, fmtDate, request, type Data, type Session } from "./api";
+import {
+  admin,
+  bytes,
+  fmtDate,
+  fmtDuration,
+  notifyAudit,
+  notifyTasks,
+  openActivityDrawer,
+  request,
+  type Data,
+  type Session,
+} from "./api";
 import Avatar from "./Avatar";
 import {
   Badge,
@@ -56,6 +67,17 @@ export function MediaPage({
       history.replaceState(null, "", "/#media");
     }
   }, [initialPolicyAuth]);
+  useEffect(() => {
+    const onTab = (e: Event) => {
+      const target = (e as CustomEvent<string>).detail;
+      if (target && ["stats", "lifecycle", "tools"].includes(target)) {
+        setTab(target);
+        sessionStorage.removeItem("media_tab");
+      }
+    };
+    window.addEventListener("media-tab", onTab);
+    return () => window.removeEventListener("media-tab", onTab);
+  }, []);
   const stats = useInfinite(
     (from) =>
       admin(
@@ -75,24 +97,28 @@ export function MediaPage({
   return (
     <>
       <PageTitle
-        eyebrow="STORAGE & RETENTION"
         title="媒体与存储"
-        description="了解媒体占用，配置保留周期，让存储持续保持有序。"
+        description="按用户查看媒体占用、配置自动保留生命周期，以及按需清理本地与远程缓存。"
       >
-        <Button
-          kind="danger-soft"
-          disabled={!selected.length}
-          onClick={() => setCleanup(selected)}
-        >
-          <Trash2 size={15} />
-          清理所选（{selected.length}）
-        </Button>
-        <Refresh
-          onClick={() => {
-            setSelected([]);
-            stats.reload();
-          }}
-        />
+        {tab === "stats" && (
+          <>
+            <Button
+              kind="danger-soft"
+              disabled={!selected.length}
+              onClick={() => setCleanup(selected)}
+            >
+              <Trash2 size={14} />
+              清理所选（{selected.length}）
+            </Button>
+            <Refresh
+              onClick={() => {
+                setSelected([]);
+                stats.reload();
+              }}
+              busy={stats.loading && Boolean(stats.data)}
+            />
+          </>
+        )}
       </PageTitle>
       <div className="tabs page-tabs">
         {[
@@ -109,36 +135,6 @@ export function MediaPage({
           </button>
         ))}
       </div>
-      <div className="storage-overview">
-        <div>
-          <span className="storage-overview-icon">
-            <HardDrive size={26} />
-          </span>
-          <div>
-            <span>已加载用户的媒体占用</span>
-            <strong>
-              {bytes(
-                (stats.data?.users || []).reduce(
-                  (n: number, u: Data) => n + u.media_length,
-                  0,
-                ),
-              )}
-            </strong>
-          </div>
-        </div>
-        <p>
-          集中管理存储，按需保留。
-          <br />
-          <span>勾选多位用户批量清理，默认自动保留当前头像。</span>
-        </p>
-      </div>
-      <MediaJobs
-        onRetry={setCleanup}
-        onComplete={() => {
-          setSelected([]);
-          stats.reload();
-        }}
-      />
       {cleanup && (
         <MediaCleanup
           users={cleanup}
@@ -146,105 +142,154 @@ export function MediaPage({
           onStarted={() => {
             setCleanup(null);
             setSelected([]);
+            openActivityDrawer("tasks");
           }}
         />
       )}
       {tab === "stats" ? (
-        <Panel
-          title="用户媒体用量"
-          subtitle="按存储大小降序排列 · 统计来自服务器实际存储"
-        >
-          <ErrorBox error={stats.error} />
-          {stats.loading && !stats.data ? (
-            <Loading />
-          ) : !stats.data?.users?.length ? (
-            <Empty text="暂无媒体上传记录" />
-          ) : (
-            <div className="table-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    <th>
-                      <input
-                        type="checkbox"
-                        aria-label="选择已加载媒体用户"
-                        checked={
-                          Boolean(stats.data?.users.length) &&
-                          stats.data!.users.every((u: Data) =>
-                            selected.some((s) => s.user_id === u.user_id),
-                          )
-                        }
-                        onChange={(e) =>
-                          setSelected(e.target.checked ? stats.data!.users : [])
-                        }
-                      />
-                    </th>
-                    <th>用户</th>
-                    <th>文件数</th>
-                    <th>存储用量</th>
-                    <th>相对占用（已加载）</th>
-                    <th></th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {stats.data.users.map((u: Data) => (
-                    <tr key={u.user_id}>
-                      <td>
+        <>
+          <div className="storage-overview">
+            <div>
+              <span className="storage-overview-icon">
+                <HardDrive size={22} />
+              </span>
+              <div>
+                <span>已加载用户的媒体占用</span>
+                <strong className="num">
+                  {bytes(
+                    (stats.data?.users || []).reduce(
+                      (n: number, u: Data) => n + u.media_length,
+                      0,
+                    ),
+                  )}
+                </strong>
+              </div>
+            </div>
+            <p>
+              勾选多位用户可发起后台批量清理，默认自动保留每位用户的当前头像。
+            </p>
+          </div>
+          <MediaJobs
+            onRetry={setCleanup}
+            onComplete={() => {
+              setSelected([]);
+              stats.reload();
+            }}
+          />
+          <Panel
+            title="用户媒体用量"
+            subtitle="按存储大小降序排列 · 统计来自服务器实际存储"
+          >
+            <ErrorBox error={stats.error} />
+            {stats.loading && !stats.data ? (
+              <Loading />
+            ) : !stats.data?.users?.length ? (
+              <Empty text="暂无媒体上传记录" />
+            ) : (
+              <div className="table-scroll">
+                <table className="data-table media-table">
+                  <colgroup>
+                    <col className="col-check" />
+                    <col className="col-primary" />
+                    <col className="col-files" />
+                    <col className="col-size" />
+                    <col className="col-bar" />
+                    <col className="col-action" />
+                  </colgroup>
+                  <thead>
+                    <tr>
+                      <th className="col-center">
                         <input
                           type="checkbox"
-                          aria-label={`选择媒体用户 ${u.user_id}`}
-                          checked={selected.some(
-                            (s) => s.user_id === u.user_id,
-                          )}
+                          aria-label="选择已加载媒体用户"
+                          checked={
+                            Boolean(stats.data?.users.length) &&
+                            stats.data!.users.every((u: Data) =>
+                              selected.some((s) => s.user_id === u.user_id),
+                            )
+                          }
                           onChange={(e) =>
-                            setSelected((v) =>
-                              e.target.checked
-                                ? [...v, u]
-                                : v.filter((x) => x.user_id !== u.user_id),
+                            setSelected(
+                              e.target.checked ? stats.data!.users : [],
                             )
                           }
                         />
-                      </td>
-                      <td>
-                        <strong>
-                          {u.displayname || u.user_id.split(":")[0].slice(1)}
-                        </strong>
-                        <small>{u.user_id}</small>
-                      </td>
-                      <td>{u.media_count}</td>
-                      <td>
-                        <strong>{bytes(u.media_length)}</strong>
-                      </td>
-                      <td>
-                        <div className="bar">
-                          <span
-                            style={{
-                              width: `${(u.media_length / Math.max(1, stats.data?.users[0]?.media_length)) * 100}%`,
-                            }}
-                          />
-                        </div>
-                      </td>
-                      <td>
-                        <Button
-                          kind="danger-soft"
-                          onClick={() => setCleanup([u])}
-                        >
-                          <Trash2 size={14} />
-                          清理
-                        </Button>
-                      </td>
+                      </th>
+                      <th>用户</th>
+                      <th>文件数</th>
+                      <th>存储用量</th>
+                      <th>相对占比</th>
+                      <th className="col-right">操作</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-          <InfiniteEnd
-            list={stats}
-            count={stats.data?.users?.length || 0}
-            total={stats.data?.total}
-          />
-        </Panel>
+                  </thead>
+                  <tbody>
+                    {stats.data.users.map((u: Data) => {
+                      const display =
+                        u.displayname || u.user_id.split(":")[0].slice(1);
+                      return (
+                        <tr key={u.user_id}>
+                          <td className="col-center">
+                            <input
+                              type="checkbox"
+                              aria-label={`选择媒体用户 ${u.user_id}`}
+                              checked={selected.some(
+                                (s) => s.user_id === u.user_id,
+                              )}
+                              onChange={(e) =>
+                                setSelected((v) =>
+                                  e.target.checked
+                                    ? [...v, u]
+                                    : v.filter((x) => x.user_id !== u.user_id),
+                                )
+                              }
+                            />
+                          </td>
+                          <td>
+                            <div className="identity static">
+                              <span className="identity-text">
+                                <strong title={display}>{display}</strong>
+                                <small title={u.user_id}>{u.user_id}</small>
+                              </span>
+                            </div>
+                          </td>
+                          <td className="num nowrap">
+                            {u.media_count.toLocaleString()}
+                          </td>
+                          <td className="num nowrap">
+                            <strong>{bytes(u.media_length)}</strong>
+                          </td>
+                          <td>
+                            <div className="bar">
+                              <span
+                                style={{
+                                  width: `${(u.media_length / Math.max(1, stats.data?.users[0]?.media_length)) * 100}%`,
+                                }}
+                              />
+                            </div>
+                          </td>
+                          <td className="col-right">
+                            <Button
+                              kind="danger-soft"
+                              onClick={() => setCleanup([u])}
+                            >
+                              <Trash2 size={13} />
+                              清理
+                            </Button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+            <InfiniteEnd
+              list={stats}
+              count={stats.data?.users?.length || 0}
+              total={stats.data?.total}
+            />
+          </Panel>
+        </>
       ) : tab === "lifecycle" ? (
         <Lifecycle
           operate={operate}
@@ -372,12 +417,15 @@ export function MediaPage({
                         },
                       ],
                       run: (v) => {
+                        const ts = new Date(v.before).getTime();
+                        if (!Number.isFinite(ts))
+                          throw new Error("请选择有效的截止时间");
                         if (v.size < 0) throw new Error("文件大小不能为负数");
                         return admin(
                           "deleteOldMedia",
                           {},
                           {
-                            before_ts: new Date(v.before).getTime(),
+                            before_ts: ts,
                             size_gt: Math.round(v.size * 1048576),
                             keep_profiles: v.keep_profiles,
                           },
@@ -410,14 +458,18 @@ export function MediaPage({
                           required: true,
                         },
                       ],
-                      run: (v) =>
-                        admin(
+                      run: (v) => {
+                        const ts = new Date(v.before).getTime();
+                        if (!Number.isFinite(ts))
+                          throw new Error("请选择有效的截止时间");
+                        return admin(
                           "purgeRemote",
                           {},
-                          { before_ts: new Date(v.before).getTime() },
+                          { before_ts: ts },
                           {},
                           true,
-                        ),
+                        );
+                      },
                       showResult: true,
                     })
                   }
@@ -502,21 +554,22 @@ function Lifecycle({
         </div>
       )}
       {current?.running && (
-        <div className="notice" role="status">
-          <div className="inline">
-            <LoaderCircle size={16} className="spin" />
-            <strong>媒体生命周期清理正在后台运行</strong>
-            <Badge tone="amber">已运行 {elapsedSeconds} 秒</Badge>
+        <div className="live-banner" role="status">
+          <LoaderCircle size={16} className="spin" />
+          <div className="live-banner-copy">
+            <strong>
+              媒体生命周期清理正在后台运行 · 已运行 {elapsedSeconds} 秒
+            </strong>
+            <span>
+              {current.stage || "正在执行后台媒体清理…"}
+              {current.liveCounts?.deleteOldMedia !== undefined
+                ? `（本地到期媒体已清理 ${current.liveCounts.deleteOldMedia} 个）`
+                : ""}
+            </span>
           </div>
-          <p style={{ marginTop: 6 }}>
-            {current.stage || "正在执行后台媒体清理…"}
-            {current.liveCounts?.deleteOldMedia !== undefined
-              ? `（本地到期媒体已清理 ${current.liveCounts.deleteOldMedia} 个）`
-              : ""}
-          </p>
-          <small className="muted">
-            任务已挂起在后台异步执行，不占用前台操作；您可以自由切换页面或关闭浏览器，完成后自动更新运行状态。
-          </small>
+          <Button kind="text" onClick={() => openActivityDrawer("tasks")}>
+            在任务窗口查看
+          </Button>
         </div>
       )}
       <ErrorBox error={result.error} />
@@ -699,9 +752,38 @@ function PolicyForm({
                       )
                     }
                   />
+                  {key === "sizeGt" && (
+                    <div className="preset-row">
+                      <small className="num">
+                        {Number(form.sizeGt) > 0
+                          ? `约 ${bytes(Number(form.sizeGt))}`
+                          : "不限大小（清理全部到期文件）"}
+                      </small>
+                      <div className="preset-chips">
+                        {[
+                          [0, "不限"],
+                          [1048576, "1 MB"],
+                          [10485760, "10 MB"],
+                          [52428800, "50 MB"],
+                        ].map(([v, text]) => (
+                          <button
+                            type="button"
+                            key={String(v)}
+                            className={Number(form.sizeGt) === v ? "active" : ""}
+                            onClick={() => set("sizeGt", v)}
+                          >
+                            {text}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </label>
               ))}
             </div>
+            {form.enabled && !form.cleanLocal && !form.cleanRemote && (
+              <ErrorBox error="启用自动清理时，请至少勾选「清理本地到期媒体」或「清理远程媒体缓存」之一。" />
+            )}
             <label className="field check-field">
               <input
                 type="checkbox"
@@ -835,8 +917,15 @@ function PolicyForm({
             </div>
           </div>
           <div className="panel-foot">
-            <Button type="submit" kind="primary" disabled={value.running}>
-              <Save size={16} />
+            <Button
+              type="submit"
+              kind="primary"
+              disabled={
+                value.running ||
+                (form.enabled && !form.cleanLocal && !form.cleanRemote)
+              }
+            >
+              <Save size={15} />
               保存策略
             </Button>
             <Button
@@ -845,7 +934,7 @@ function PolicyForm({
                 operate({
                   title: "后台执行已保存策略",
                   description:
-                    "任务将立即转入后台异步执行，不会阻塞当前界面操作；您可随时切换页面并在「运行状态」查看最终结果。",
+                    "任务将立即转入后台异步执行，不会阻塞当前界面操作；您可随时切换页面并在「任务窗口」查看最终结果。",
                   danger: true,
                   submitLabel: "挂起至后台执行",
                   run: async () => {
@@ -854,6 +943,8 @@ function PolicyForm({
                       background: true,
                     });
                     onUpdate(started);
+                    notifyTasks();
+                    notifyAudit();
                     return started;
                   },
                 })
@@ -913,8 +1004,8 @@ function PolicyForm({
                     {value.lastResult.ok ? "成功" : "失败 / 部分完成"}
                   </Badge>
                   {typeof value.lastResult.durationMs === "number" && (
-                    <small className="muted">
-                      耗时 {(value.lastResult.durationMs / 1000).toFixed(1)}s
+                    <small className="muted num">
+                      耗时 {fmtDuration(value.lastResult.durationMs)}
                     </small>
                   )}
                 </div>

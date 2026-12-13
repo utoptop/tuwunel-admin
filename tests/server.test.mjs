@@ -10,6 +10,7 @@ async function fake(t) {
   const calls = [];
   let isAdmin = true,
     failRemote = false,
+    timeoutRemote = false,
     redirect = false;
   const server = http.createServer(async (req, res) => {
     let text = "";
@@ -49,10 +50,15 @@ async function fake(t) {
     )
       return send({ name: "@admin:test", admin: isAdmin });
     if (url.pathname.endsWith("/media/delete")) return send({ total: 3 });
-    if (url.pathname.endsWith("/purge_media_cache"))
+    if (url.pathname.endsWith("/purge_media_cache")) {
+      if (timeoutRemote) {
+        res.writeHead(408);
+        return res.end();
+      }
       return failRemote
         ? send({ error: "Remote failed" }, 503)
         : send({ deleted: 2 });
+    }
     if (url.pathname.endsWith("/accountdata"))
       return send({ errcode: "M_UNRECOGNIZED" }, 404);
     return send({
@@ -74,6 +80,7 @@ async function fake(t) {
     calls,
     setAdmin: (v) => (isAdmin = v),
     setRemoteFailure: (v) => (failRemote = v),
+    setRemoteTimeout: (v) => (timeoutRemote = v),
     setRedirect: (v) => (redirect = v),
   };
 }
@@ -526,4 +533,30 @@ test("upstream timeout returns 504 with clear timeout error instead of generic n
   const data = await res.json();
   assert.equal(res.status, 504, JSON.stringify(data));
   assert.match(data.error, /超时/);
+});
+test("upstream empty HTTP 408 reports explicit timeout guidance and records audit detail", async (t) => {
+  const f = await fixture(t);
+  f.upstream.setRemoteTimeout(true);
+  await f.call("/login", "POST", { accessToken: "test" });
+  const r = await f.call("/admin", "POST", {
+    id: "purgeRemote",
+    query: { before_ts: 1700000000000 },
+    body: {},
+    confirm: true,
+  });
+  assert.equal(r.status, 408);
+  assert.equal(r.data.errcode, "M_REQUEST_TIMEOUT");
+  assert.match(r.data.error, /HTTP 408/);
+  assert.match(r.data.error, /request_timeout/);
+  const audit = (await f.call("/audit")).data;
+  assert.equal(audit.entries[0].status, "failed");
+  assert.match(audit.entries[0].detail || "", /HTTP 408/);
+  assert.match(audit.entries[0].target || "", /before_ts=1700000000000/);
+
+  const overview = await f.call("/tasks/overview");
+  assert.equal(overview.status, 200);
+  assert.equal(overview.data.activeCount, 0);
+  assert.ok(Array.isArray(overview.data.mediaJobs));
+  assert.ok(Array.isArray(overview.data.bridgeJobs));
+  assert.equal(typeof overview.data.policy.enabled, "boolean");
 });

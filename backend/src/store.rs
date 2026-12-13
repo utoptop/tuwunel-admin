@@ -227,7 +227,32 @@ impl Store {
         String::from_utf8(plain).map_err(|_| AppError::new(500, "无效的计划凭据"))
     }
     pub fn audit(&mut self, origin: &str, actor: &str, action: &str, target: &str, status: &str) {
-        self.data.audit.insert(0,json!({"id":random_hex(8),"at":chrono::Utc::now().to_rfc3339(),"homeserver":origin,"actor":actor,"action":action,"target":target,"status":status}));
+        self.audit_detail(origin, actor, action, target, status, "");
+    }
+    pub fn audit_detail(
+        &mut self,
+        origin: &str,
+        actor: &str,
+        action: &str,
+        target: &str,
+        status: &str,
+        detail: &str,
+    ) {
+        let mut entry = json!({
+            "id": random_hex(8),
+            "at": chrono::Utc::now().to_rfc3339(),
+            "homeserver": origin,
+            "actor": actor,
+            "action": action,
+            "target": target,
+            "status": status
+        });
+        let trimmed = detail.trim();
+        if !trimmed.is_empty() {
+            let short: String = trimmed.chars().take(320).collect();
+            entry["detail"] = json!(short);
+        }
+        self.data.audit.insert(0, entry);
         self.data.audit.truncate(2000);
     }
 }

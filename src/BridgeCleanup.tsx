@@ -7,7 +7,7 @@ import {
   Trash2,
 } from "lucide-react";
 import Avatar from "./Avatar";
-import { request, fmtDate, type Data, type Session } from "./api";
+import { request, fmtDate, notifyAudit, notifyTasks, type Data, type Session } from "./api";
 import {
   Badge,
   Button,
@@ -123,6 +123,8 @@ export function BridgeCleanup({
                 confirm: confirmation,
               });
               window.dispatchEvent(new Event("bridge-jobs-updated"));
+              notifyTasks();
+              notifyAudit();
               onStarted();
             } catch (e) {
               setError((e as Error).message);
@@ -255,6 +257,8 @@ export function BridgeJobs({
                         id: job.id,
                       });
                       window.dispatchEvent(new Event("bridge-jobs-updated"));
+                      notifyTasks();
+                      notifyAudit();
                     }}
                   >
                     <StopCircle size={15} />

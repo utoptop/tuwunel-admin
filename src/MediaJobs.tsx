@@ -8,7 +8,7 @@ import {
   StopCircle,
   Trash2,
 } from "lucide-react";
-import { request, bytes, fmtDate, type Data } from "./api";
+import { request, bytes, fmtDate, notifyAudit, notifyTasks, type Data } from "./api";
 import { Badge, Button, ErrorBox, Modal, Panel } from "./ui";
 
 export function MediaCleanup({
@@ -126,6 +126,8 @@ export function MediaCleanup({
                 keepAvatar,
               });
               window.dispatchEvent(new Event("media-jobs-updated"));
+              notifyTasks();
+              notifyAudit();
               onStarted();
             } catch (e) {
               setError((e as Error).message);
@@ -297,6 +299,8 @@ export function MediaJobs({
                           id: j.id,
                         });
                         window.dispatchEvent(new Event("media-jobs-updated"));
+                        notifyTasks();
+                        notifyAudit();
                       } catch (e) {
                         setError((e as Error).message);
                       }

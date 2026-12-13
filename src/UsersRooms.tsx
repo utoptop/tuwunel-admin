@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Avatar from "./Avatar";
 import { MediaCleanup } from "./MediaJobs";
 import { useInfinite, InfiniteEnd } from "./infinite";
@@ -12,10 +12,18 @@ import {
   Search,
   ShieldCheck,
   Trash2,
-  Users,
+  Unlock,
   X,
 } from "lucide-react";
-import { admin, request, fmtDate, bytes, type Data, type Session } from "./api";
+import {
+  admin,
+  bytes,
+  fmtDate,
+  openActivityDrawer,
+  request,
+  type Data,
+  type Session,
+} from "./api";
 import {
   Badge,
   Button,
@@ -137,75 +145,44 @@ export function UsersPage({
   return (
     <>
       <PageTitle
-        eyebrow="IDENTITY & ACCESS"
         title="用户管理"
-        description="管理成员资料、访问权限和登录设备。"
+        description="管理成员资料、访问权限、桥接账号与登录设备（已擦除账号自动隐藏）。"
       >
         <Button kind="primary" onClick={create}>
-          <Plus size={17} />
+          <Plus size={16} />
           创建用户
         </Button>
       </PageTitle>
-      <div className="directory-tabs" role="group" aria-label="用户分类">
-        {[
-          ["regular", "普通用户", result.data?.counts?.regular],
-          ["bridges", "桥接用户", result.data?.counts?.bridges],
-          ["all", "全部账号", result.data?.counts?.all],
-        ].map(([key, label, count]) => (
-          <button
-            key={key}
-            className={
-              group === key || (key === "bridges" && isBridge) ? "active" : ""
-            }
-            onClick={() => switchGroup(key)}
-          >
-            {label}
-            <span>{count ?? "—"}</span>
-          </button>
-        ))}
-      </div>
-      {isBridge && (
-        <div className="bridge-tools">
-          <div>
-            <strong>批量清理桥接用户</strong>
-            <p>
-              按 Signal UUID、Telegram / WhatsApp / Discord / Meta / Google Messages 数字 ID 或部署规则识别。清理完成后已删除账号不再在系统中显示，请先停止对应桥接服务再执行清理。
-            </p>
+      <Panel>
+        <div className="panel-toolbar-head">
+          <div className="directory-tabs compact" role="group" aria-label="用户分类">
+            {[
+              ["regular", "普通用户", result.data?.counts?.regular],
+              ["bridges", "桥接用户", result.data?.counts?.bridges],
+              ["all", "全部账号", result.data?.counts?.all],
+            ].map(([key, label, count]) => (
+              <button
+                key={key}
+                className={
+                  group === key || (key === "bridges" && isBridge)
+                    ? "active"
+                    : ""
+                }
+                onClick={() => switchGroup(key)}
+              >
+                {label}
+                <span>{count ?? "—"}</span>
+              </button>
+            ))}
           </div>
           <div className="actions">
-            <Button
-              disabled={!checked.length}
-              onClick={() => setCleanup({ ids: checked })}
-            >
-              预览清理所选（{checked.length}）
-            </Button>
-            <Button
-              kind="danger-soft"
-              disabled={!result.data?.total}
-              onClick={() => setCleanup({ all: true, filter: directoryFilter })}
-            >
-              预览清理全部桥接
-            </Button>
+            <Badge>
+              {result.data?.total === undefined
+                ? "正在读取"
+                : `共 ${result.data.total.toLocaleString()} 位`}
+            </Badge>
+            <Refresh onClick={reload} busy={result.loading && Boolean(result.data)} />
           </div>
-        </div>
-      )}
-      <Panel>
-        <div className="table-heading">
-          <div>
-            <h2>
-              {group === "regular"
-                ? "成员目录"
-                : group === "all"
-                  ? "全部账号"
-                  : "桥接成员"}
-            </h2>
-            <p>当前服务器上的用户与访问权限（已删除账号自动隐藏）</p>
-          </div>
-          <Badge>
-            {result.data?.total === undefined
-              ? "正在读取"
-              : `${result.data.total} 位用户`}
-          </Badge>
         </div>
         <div className="toolbar">
           <form
@@ -216,7 +193,7 @@ export function UsersPage({
               setChecked([]);
             }}
           >
-            <Search size={16} />
+            <Search size={15} />
             <input
               aria-label="搜索用户"
               placeholder="搜索用户名或显示名称…"
@@ -239,7 +216,7 @@ export function UsersPage({
             )}
             <button type="submit">搜索</button>
           </form>
-          {!isBridge && (
+          {!isBridge ? (
             <select
               aria-label="用户筛选"
               value={filter}
@@ -252,23 +229,47 @@ export function UsersPage({
               <option value="active">正常活跃用户</option>
               <option value="admin">仅管理员</option>
             </select>
+          ) : (
+            <>
+              <select
+                aria-label="桥接类型"
+                value={group}
+                onChange={(e) => switchGroup(e.target.value)}
+              >
+                <option value="bridges">全部桥接类型</option>
+                {Object.entries(bridgeGroups).map(([name, count]) => (
+                  <option key={name} value={name}>
+                    {name}（{String(count)}）
+                  </option>
+                ))}
+              </select>
+              <div className="toolbar-spacer" />
+              <div className="actions">
+                <Button
+                  disabled={!checked.length}
+                  onClick={() => setCleanup({ ids: checked })}
+                >
+                  预览清理所选（{checked.length}）
+                </Button>
+                <Button
+                  kind="danger-soft"
+                  disabled={!result.data?.total}
+                  onClick={() =>
+                    setCleanup({ all: true, filter: directoryFilter })
+                  }
+                >
+                  <Trash2 size={14} />
+                  清理全部桥接
+                </Button>
+              </div>
+            </>
           )}
-          {isBridge && (
-            <select
-              aria-label="桥接类型"
-              value={group}
-              onChange={(e) => switchGroup(e.target.value)}
-            >
-              <option value="bridges">全部桥接类型</option>
-              {Object.entries(bridgeGroups).map(([name, count]) => (
-                <option key={name} value={name}>
-                  {name}（{String(count)}）
-                </option>
-              ))}
-            </select>
-          )}
-          <Refresh onClick={reload} />
         </div>
+        {isBridge && (
+          <div className="panel-subnote">
+            自动识别 Signal / Telegram / WhatsApp / Discord / Meta / Google Messages 等桥接账号；批量清理前请先停止对应桥接服务。
+          </div>
+        )}
         <ErrorBox error={result.error} />
         {result.loading && !result.data ? (
           <Loading />
@@ -276,11 +277,19 @@ export function UsersPage({
           <Empty text="暂无匹配的用户" />
         ) : (
           <div className="table-scroll">
-            <table>
+            <table className="data-table users-table">
+              <colgroup>
+                {isBridge && <col className="col-check" />}
+                <col className="col-primary" />
+                <col className="col-role" />
+                <col className="col-status" />
+                <col className="col-time" />
+                <col className="col-action" />
+              </colgroup>
               <thead>
                 <tr>
-                  <th>
-                    {!["regular", "all"].includes(group) && (
+                  {isBridge && (
+                    <th className="col-center">
                       <input
                         type="checkbox"
                         aria-label="选择已加载桥接用户"
@@ -302,21 +311,23 @@ export function UsersPage({
                           )
                         }
                       />
-                    )}{" "}
-                    用户
-                  </th>
+                    </th>
+                  )}
+                  <th>用户</th>
                   <th>角色</th>
                   <th>状态</th>
                   <th>最近在线</th>
-                  <th></th>
+                  <th className="col-right">操作</th>
                 </tr>
               </thead>
               <tbody>
-                {result.data.users.map((u: Data) => (
-                  <tr key={u.name}>
-                    <td>
-                      <div className="user-select-row">
-                        {!["regular", "all"].includes(group) && (
+                {result.data.users.map((u: Data) => {
+                  const display =
+                    u.displayname || u.name.split(":")[0].slice(1);
+                  return (
+                    <tr key={u.name}>
+                      {isBridge && (
+                        <td className="col-center">
                           <input
                             type="checkbox"
                             aria-label={`选择 ${u.name}`}
@@ -330,46 +341,48 @@ export function UsersPage({
                               )
                             }
                           />
-                        )}
+                        </td>
+                      )}
+                      <td>
                         <button
                           className="identity"
                           onClick={() => setSelected(u.name)}
                         >
                           <Avatar
-                            name={u.displayname || u.name}
+                            name={display}
                             mxc={u.avatar_url}
                             homeserver={session.homeserver}
                           />
-                          <span>
-                            <strong>
-                              {u.displayname || u.name.split(":")[0].slice(1)}
-                            </strong>
-                            <small>{u.name}</small>
+                          <span className="identity-text">
+                            <strong title={display}>{display}</strong>
+                            <small title={u.name}>{u.name}</small>
                           </span>
                         </button>
-                      </div>
-                    </td>
-                    <td>
-                      <Badge tone={u.admin ? "purple" : ""}>
-                        {u.admin
-                          ? "管理员"
-                          : u.bridge
-                            ? u.bridge.name
-                            : "普通用户"}
-                      </Badge>
-                    </td>
-                    <td>
-                      <Status user={u} />
-                    </td>
-                    <td className="muted">{fmtDate(u.last_seen_ts)}</td>
-                    <td>
-                      <Button kind="text" onClick={() => setSelected(u.name)}>
-                        管理
-                        <ChevronRight size={15} />
-                      </Button>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td>
+                        <Badge tone={u.admin ? "purple" : ""}>
+                          {u.admin
+                            ? "管理员"
+                            : u.bridge
+                              ? u.bridge.name
+                              : "普通用户"}
+                        </Badge>
+                      </td>
+                      <td>
+                        <Status user={u} />
+                      </td>
+                      <td className="muted num nowrap">
+                        {fmtDate(u.last_seen_ts)}
+                      </td>
+                      <td className="col-right">
+                        <Button kind="text" onClick={() => setSelected(u.name)}>
+                          管理
+                          <ChevronRight size={14} />
+                        </Button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -392,21 +405,21 @@ export function UsersPage({
           onStarted={() => {
             setCleanup(null);
             reload();
+            openActivityDrawer("tasks");
           }}
         />
       )}
       <p className="footnote">
-        用户 ID 保留在 Matrix
-        网络中。停用并擦除不会物理删除账号标识或其他服务器上的副本。
+        用户 ID 保留在 Matrix 网络中；停用并擦除不会物理删除账号标识或其他服务器上的副本。
       </p>
       {selected && (
         <UserDetail
           id={selected}
           session={session}
           operate={operate}
-          onClose={() => {
+          onClose={(changed) => {
             setSelected("");
-            reload();
+            if (changed) reload();
           }}
         />
       )}
@@ -423,11 +436,12 @@ function UserDetail({
   id: string;
   session: Session;
   operate: Operate;
-  onClose: () => void;
+  onClose: (changed?: boolean) => void;
 }) {
   const [tab, setTab] = useState("profile"),
     [from, setFrom] = useState(0),
     [mediaCleanup, setMediaCleanup] = useState(false);
+  const mutated = useRef(false);
   const detail = useLoad(() => admin("user", { user_id: id }), [id]);
   const tabs = [
     ["profile", "基本信息"],
@@ -464,11 +478,14 @@ function UserDetail({
       description: id,
       danger,
       run: () => admin(endpoint, { user_id: id }, {}, body, true),
-      onDone: detail.reload,
+      onDone: () => {
+        mutated.current = true;
+        detail.reload();
+      },
     });
   return (
     <>
-      <Modal title="用户详情" wide onClose={onClose}>
+      <Modal title="用户详情" wide onClose={() => onClose(mutated.current)}>
         <div className="modal-body">
           <div className="detail-heading">
             <Avatar
@@ -561,7 +578,10 @@ function UserDetail({
                         ],
                         run: (v) =>
                           admin("saveUser", { user_id: id }, {}, v, true),
-                        onDone: detail.reload,
+                        onDone: () => {
+                          mutated.current = true;
+                          detail.reload();
+                        },
                       })
                     }
                   >
@@ -644,7 +664,10 @@ function UserDetail({
                               { ...v, deactivated: false },
                               true,
                             ),
-                          onDone: detail.reload,
+                          onDone: () => {
+                            mutated.current = true;
+                            detail.reload();
+                          },
                         })
                       }
                     >
@@ -748,7 +771,10 @@ function UserDetail({
                             { erase: true },
                             true,
                           ),
-                        onDone: detail.reload,
+                        onDone: () => {
+                          mutated.current = true;
+                          detail.reload();
+                        },
                       })
                     }
                   >
@@ -1045,7 +1071,7 @@ function UserDetail({
           )}
         </div>
         <div className="modal-foot">
-          <Button onClick={onClose}>关闭</Button>
+          <Button onClick={() => onClose(mutated.current)}>关闭</Button>
         </div>
       </Modal>
       {mediaCleanup && (
@@ -1060,8 +1086,7 @@ function UserDetail({
           onClose={() => setMediaCleanup(false)}
           onStarted={() => {
             setMediaCleanup(false);
-            onClose();
-            location.hash = "media";
+            openActivityDrawer("tasks");
           }}
         />
       )}
@@ -1089,11 +1114,13 @@ export function RoomsPage({
   return (
     <>
       <PageTitle
-        eyebrow="CONVERSATIONS"
         title="房间管理"
-        description="查看房间成员、状态与媒体，维护服务器上的会话空间。"
+        description="查看房间成员、可见性、加密状态与媒体资源，维护会话空间。"
       >
-        <Refresh onClick={result.reload} />
+        <Refresh
+          onClick={result.reload}
+          busy={result.loading && Boolean(result.data)}
+        />
       </PageTitle>
       <Panel>
         <div className="toolbar">
@@ -1104,10 +1131,10 @@ export function RoomsPage({
               setQuery(search);
             }}
           >
-            <Search size={17} />
+            <Search size={15} />
             <input
               aria-label="搜索房间"
-              placeholder="搜索名称、别名或完整房间 ID…"
+              placeholder="搜索房间名称、别名或完整房间 ID…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -1126,75 +1153,95 @@ export function RoomsPage({
             )}
             <button type="submit">搜索</button>
           </form>
-          <Badge>连续滚动 · 按名称排序</Badge>
+          <div className="toolbar-spacer" />
+          <Badge>
+            {result.data?.total_rooms === undefined
+              ? "按名称排序"
+              : `共 ${result.data.total_rooms.toLocaleString()} 个房间`}
+          </Badge>
         </div>
         <ErrorBox error={result.error} />
         {result.loading && !result.data ? (
           <Loading />
         ) : !result.data?.rooms?.length ? (
-          <Empty />
+          <Empty text="暂无匹配的房间" />
         ) : (
           <div className="table-scroll">
-            <table>
+            <table className="data-table rooms-table">
+              <colgroup>
+                <col className="col-primary" />
+                <col className="col-members" />
+                <col className="col-vis" />
+                <col className="col-enc" />
+                <col className="col-action" />
+              </colgroup>
               <thead>
                 <tr>
                   <th>房间</th>
                   <th>成员 / 本地</th>
                   <th>可见性</th>
-                  <th>加密</th>
-                  <th></th>
+                  <th>加密状态</th>
+                  <th className="col-right">操作</th>
                 </tr>
               </thead>
               <tbody>
-                {result.data.rooms.map((r: Data) => (
-                  <tr key={r.room_id}>
-                    <td>
-                      <button
-                        className="identity"
-                        onClick={() => setSelected(r.room_id)}
-                      >
-                        <Avatar
-                          name={r.name || "房间"}
-                          mxc={r.avatar}
-                          homeserver={session.homeserver}
-                        />
-                        <span>
-                          <strong>{r.name || "未命名房间"}</strong>
-                          <small>{r.room_id}</small>
-                          {r.canonical_alias && (
-                            <small>{r.canonical_alias}</small>
-                          )}
-                        </span>
-                      </button>
-                    </td>
-                    <td>
-                      {r.joined_members}{" "}
-                      <span className="muted">/ {r.joined_local_members}</span>
-                    </td>
-                    <td>
-                      <Badge>{r.public ? "公开" : "私密"}</Badge>
-                    </td>
-                    <td>
-                      {r.encryption ? (
-                        <Badge tone="green">
-                          <LockKeyhole size={11} />
-                          已加密
+                {result.data.rooms.map((r: Data) => {
+                  const roomTitle = r.name || "未命名房间";
+                  const subtitle = r.canonical_alias
+                    ? `${r.canonical_alias} · ${r.room_id}`
+                    : r.room_id;
+                  return (
+                    <tr key={r.room_id}>
+                      <td>
+                        <button
+                          className="identity"
+                          onClick={() => setSelected(r.room_id)}
+                        >
+                          <Avatar
+                            name={roomTitle}
+                            mxc={r.avatar}
+                            homeserver={session.homeserver}
+                          />
+                          <span className="identity-text">
+                            <strong title={roomTitle}>{roomTitle}</strong>
+                            <small title={subtitle}>{subtitle}</small>
+                          </span>
+                        </button>
+                      </td>
+                      <td className="num nowrap">
+                        <strong>{r.joined_members}</strong>{" "}
+                        <span className="muted">/ {r.joined_local_members}</span>
+                      </td>
+                      <td>
+                        <Badge tone={r.public ? "indigo" : ""}>
+                          {r.public ? "公开" : "私密"}
                         </Badge>
-                      ) : (
-                        <span className="muted">未加密</span>
-                      )}
-                    </td>
-                    <td>
-                      <Button
-                        kind="text"
-                        onClick={() => setSelected(r.room_id)}
-                      >
-                        查看
-                        <ArrowUpRight size={15} />
-                      </Button>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td>
+                        {r.encryption ? (
+                          <Badge tone="green">
+                            <LockKeyhole size={11} />
+                            已加密
+                          </Badge>
+                        ) : (
+                          <Badge tone="muted">
+                            <Unlock size={11} />
+                            未加密
+                          </Badge>
+                        )}
+                      </td>
+                      <td className="col-right">
+                        <Button
+                          kind="text"
+                          onClick={() => setSelected(r.room_id)}
+                        >
+                          查看
+                          <ArrowUpRight size={14} />
+                        </Button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1206,16 +1253,16 @@ export function RoomsPage({
         />
       </Panel>
       <p className="footnote">
-        端到端加密由客户端持有密钥。管理系统不能解密房间消息。
+        端到端加密由客户端持有密钥，管理系统不能解密房间消息。
       </p>
       {selected && (
         <RoomDetail
           id={selected}
           session={session}
           operate={operate}
-          onClose={() => {
+          onClose={(changed) => {
             setSelected("");
-            result.reload();
+            if (changed) result.reload();
           }}
         />
       )}
@@ -1231,19 +1278,24 @@ function RoomDetail({
   id: string;
   session: Session;
   operate: Operate;
-  onClose: () => void;
+  onClose: (changed?: boolean) => void;
 }) {
   const [tab, setTab] = useState("room"),
     [cursor, setCursor] = useState("");
+  const mutated = useRef(false);
+  const overview = useLoad(() => admin("room", { room_id: id }), [id]);
   const data = useLoad(
     () =>
-      admin(
-        tab,
-        { room_id: id },
-        tab === "roomMessages" ? { dir: "b", limit: 20, from: cursor } : {},
-      ),
+      tab === "room"
+        ? Promise.resolve(null)
+        : admin(
+            tab,
+            { room_id: id },
+            tab === "roomMessages" ? { dir: "b", limit: 20, from: cursor } : {},
+          ),
     [id, tab, cursor],
   );
+  const room = overview.data || {};
   const action = (
     title: string,
     endpoint: string,
@@ -1256,15 +1308,45 @@ function RoomDetail({
       danger,
       run: () => admin(endpoint, { room_id: id }, {}, body, true),
       showResult: true,
-      onDone: data.reload,
+      onDone: () => {
+        mutated.current = true;
+        overview.reload();
+        if (tab !== "room") data.reload();
+      },
     });
   return (
-    <Modal title="房间详情" wide onClose={onClose}>
+    <Modal title="房间详情" wide onClose={() => onClose(mutated.current)}>
       <div className="modal-body">
-        <code className="break">{id}</code>
+        <div className="detail-heading">
+          <Avatar
+            name={room.name || "房间"}
+            mxc={room.avatar}
+            homeserver={session.homeserver}
+            large
+          />
+          <div>
+            <h2>{room.name || "未命名房间"}</h2>
+            <code>{id}</code>
+          </div>
+          <div className="actions">
+            {room.public !== undefined && (
+              <Badge tone={room.public ? "indigo" : ""}>
+                {room.public ? "公开" : "私密"}
+              </Badge>
+            )}
+            {room.encryption ? (
+              <Badge tone="green">
+                <LockKeyhole size={11} />
+                已加密
+              </Badge>
+            ) : (
+              room.name !== undefined && <Badge tone="muted">未加密</Badge>
+            )}
+          </div>
+        </div>
         <div className="tabs">
           {[
-            ["room", "概览"],
+            ["room", "概览与操作"],
             ["roomMembers", "成员"],
             ["roomState", "状态"],
             ["roomMessages", "事件"],
@@ -1283,57 +1365,179 @@ function RoomDetail({
             </button>
           ))}
         </div>
-        <ErrorBox error={data.error} />
-        {data.loading ? (
+        <ErrorBox error={overview.error || data.error} />
+        {tab === "room" ? (
+          overview.loading && !overview.data ? (
+            <Loading />
+          ) : (
+            <>
+              <div className="detail-grid">
+                <div>
+                  <small>房间名称</small>
+                  <strong>{room.name || "未命名房间"}</strong>
+                </div>
+                <div>
+                  <small>主别名</small>
+                  <strong>{room.canonical_alias || "无"}</strong>
+                </div>
+                <div>
+                  <small>创建者</small>
+                  <strong>{room.creator || "—"}</strong>
+                </div>
+                <div>
+                  <small>房间版本</small>
+                  <strong>{room.version || "—"}</strong>
+                </div>
+                <div>
+                  <small>成员 / 本地成员</small>
+                  <strong className="num">
+                    {room.joined_members ?? "—"} /{" "}
+                    {room.joined_local_members ?? "—"}
+                  </strong>
+                </div>
+                <div>
+                  <small>端到端加密</small>
+                  <strong>{room.encryption || "未加密"}</strong>
+                </div>
+                <div>
+                  <small>可见性与联邦</small>
+                  <strong>
+                    {room.public ? "公开房间" : "私密房间"} ·{" "}
+                    {room.federatable === false ? "禁止联邦" : "允许联邦"}
+                  </strong>
+                </div>
+                <div>
+                  <small>历史可见性</small>
+                  <strong>{room.history_visibility || "—"}</strong>
+                </div>
+              </div>
+              <h3>房间操作</h3>
+              <div className="action-grid">
+                <Button
+                  onClick={() =>
+                    operate({
+                      title: "将用户加入房间",
+                      fields: [
+                        {
+                          key: "user_id",
+                          label: "本地用户 Matrix ID",
+                          required: true,
+                        },
+                      ],
+                      run: (v) =>
+                        admin("joinRoom", { room_id_or_alias: id }, {}, v, true),
+                      showResult: true,
+                      onDone: () => {
+                        mutated.current = true;
+                        overview.reload();
+                      },
+                    })
+                  }
+                >
+                  加入成员
+                </Button>
+                <Button
+                  onClick={() =>
+                    operate({
+                      title: "授予房间管理员权限",
+                      fields: [
+                        {
+                          key: "user_id",
+                          label: "用户 Matrix ID",
+                          required: true,
+                        },
+                      ],
+                      run: (v) =>
+                        admin("makeRoomAdmin", { room_id: id }, {}, v, true),
+                      showResult: true,
+                    })
+                  }
+                >
+                  设置管理员
+                </Button>
+                <Button
+                  onClick={() =>
+                    action("封禁房间", "blockRoom", { block: true }, true)
+                  }
+                >
+                  封禁房间
+                </Button>
+                <Button
+                  onClick={() =>
+                    action("解除房间封禁", "blockRoom", { block: false })
+                  }
+                >
+                  解除封禁
+                </Button>
+                <Button
+                  kind="danger-soft"
+                  onClick={() =>
+                    operate({
+                      title: "清理房间历史",
+                      description:
+                        "删除指定时间之前的历史，结果以后台任务状态为准。",
+                      danger: true,
+                      fields: [
+                        {
+                          key: "before",
+                          label: "截止时间",
+                          type: "datetime-local",
+                          required: true,
+                        },
+                        {
+                          key: "delete_local_events",
+                          label: "同时删除本地事件",
+                          type: "checkbox",
+                        },
+                      ],
+                      run: (v) => {
+                        const ts = new Date(v.before).getTime();
+                        if (!Number.isFinite(ts))
+                          throw new Error("请选择有效的截止时间");
+                        return admin(
+                          "purgeHistory",
+                          { room_id: id },
+                          {},
+                          {
+                            purge_up_to_ts: ts,
+                            delete_local_events: v.delete_local_events,
+                          },
+                          true,
+                        );
+                      },
+                      showResult: true,
+                    })
+                  }
+                >
+                  清理历史
+                </Button>
+                <Button
+                  kind="danger-soft"
+                  onClick={() =>
+                    action(
+                      "删除房间（后台任务）",
+                      "deleteRoomAsync",
+                      { block: true, purge: true },
+                      true,
+                    )
+                  }
+                >
+                  <Trash2 size={15} />
+                  删除房间
+                </Button>
+              </div>
+              <p className="footnote">
+                异步操作返回任务 ID 后，可在「任务中心」查看最终执行结果。
+              </p>
+              <details className="raw">
+                <summary>查看原始房间 JSON</summary>
+                <JsonView value={room} />
+              </details>
+            </>
+          )
+        ) : data.loading ? (
           <Loading />
-        ) : !data.data ? null : tab === "room" ? (
-          <>
-            <div className="detail-grid">
-              <div>
-                <small>房间名称</small>
-                <strong>{data.data.name || "未命名房间"}</strong>
-              </div>
-              <div>
-                <small>主别名</small>
-                <strong>{data.data.canonical_alias || "无"}</strong>
-              </div>
-              <div>
-                <small>创建者</small>
-                <strong>{data.data.creator || "—"}</strong>
-              </div>
-              <div>
-                <small>房间版本</small>
-                <strong>{data.data.version || "—"}</strong>
-              </div>
-              <div>
-                <small>成员 / 本地成员</small>
-                <strong>
-                  {data.data.joined_members ?? "—"} /{" "}
-                  {data.data.joined_local_members ?? "—"}
-                </strong>
-              </div>
-              <div>
-                <small>端到端加密</small>
-                <strong>{data.data.encryption || "未加密"}</strong>
-              </div>
-              <div>
-                <small>可见性与联邦</small>
-                <strong>
-                  {data.data.public ? "公开房间" : "私密房间"} ·{" "}
-                  {data.data.federatable === false ? "禁止联邦" : "允许联邦"}
-                </strong>
-              </div>
-              <div>
-                <small>历史可见性</small>
-                <strong>{data.data.history_visibility || "—"}</strong>
-              </div>
-            </div>
-            <details className="raw">
-              <summary>查看原始房间 JSON</summary>
-              <JsonView value={data.data} />
-            </details>
-          </>
-        ) : tab === "roomMembers" ? (
+        ) : !data.data ? null : tab === "roomMembers" ? (
           <>
             {Array.isArray(data.data.members) && data.data.members.length > 0 ? (
               <div className="cleanup-targets">
@@ -1497,118 +1701,15 @@ function RoomDetail({
         {tab === "roomMessages" &&
           data.data?.end &&
           data.data?.chunk?.length > 0 && (
-            <Button onClick={() => setCursor(data.data.end)}>
-              加载更早事件
-            </Button>
+            <div className="section-actions" style={{ marginTop: 12 }}>
+              <Button onClick={() => setCursor(data.data?.end || "")}>
+                加载更早事件
+              </Button>
+            </div>
           )}
-        <h3>房间操作</h3>
-        <div className="action-grid">
-          <Button
-            onClick={() =>
-              operate({
-                title: "将用户加入房间",
-                fields: [
-                  {
-                    key: "user_id",
-                    label: "本地用户 Matrix ID",
-                    required: true,
-                  },
-                ],
-                run: (v) =>
-                  admin("joinRoom", { room_id_or_alias: id }, {}, v, true),
-                showResult: true,
-              })
-            }
-          >
-            加入成员
-          </Button>
-          <Button
-            onClick={() =>
-              operate({
-                title: "授予房间管理员权限",
-                fields: [
-                  { key: "user_id", label: "用户 Matrix ID", required: true },
-                ],
-                run: (v) =>
-                  admin("makeRoomAdmin", { room_id: id }, {}, v, true),
-                showResult: true,
-              })
-            }
-          >
-            设置管理员
-          </Button>
-          <Button
-            onClick={() =>
-              action("封禁房间", "blockRoom", { block: true }, true)
-            }
-          >
-            封禁房间
-          </Button>
-          <Button
-            onClick={() =>
-              action("解除房间封禁", "blockRoom", { block: false })
-            }
-          >
-            解除封禁
-          </Button>
-          <Button
-            kind="danger-soft"
-            onClick={() =>
-              operate({
-                title: "清理房间历史",
-                description: "删除指定时间之前的历史，结果以后台任务状态为准。",
-                danger: true,
-                fields: [
-                  {
-                    key: "before",
-                    label: "截止时间",
-                    type: "datetime-local",
-                    required: true,
-                  },
-                  {
-                    key: "delete_local_events",
-                    label: "同时删除本地事件",
-                    type: "checkbox",
-                  },
-                ],
-                run: (v) =>
-                  admin(
-                    "purgeHistory",
-                    { room_id: id },
-                    {},
-                    {
-                      purge_up_to_ts: new Date(v.before).getTime(),
-                      delete_local_events: v.delete_local_events,
-                    },
-                    true,
-                  ),
-                showResult: true,
-              })
-            }
-          >
-            清理历史
-          </Button>
-          <Button
-            kind="danger-soft"
-            onClick={() =>
-              action(
-                "删除房间（后台任务）",
-                "deleteRoomAsync",
-                { block: true, purge: true },
-                true,
-              )
-            }
-          >
-            <Trash2 size={15} />
-            删除房间
-          </Button>
-        </div>
-        <p className="footnote">
-          异步操作返回任务 ID 后，请在「后台任务」查看最终结果。
-        </p>
       </div>
       <div className="modal-foot">
-        <Button onClick={onClose}>关闭</Button>
+        <Button onClick={() => onClose(mutated.current)}>关闭</Button>
       </div>
     </Modal>
   );

@@ -49,15 +49,26 @@ pub async fn cancel(
     Payload(input): Payload<Cancel>,
 ) -> Result<Json<Value>> {
     let (_, s) = auth(&state, &headers, true).await?;
+    let id_for_audit = input.id.clone();
+    let origin = s.matrix.origin.clone();
+    let actor = s.user_id.clone();
     store::access(&state.store, true, move |store| {
         let job = store
             .data
             .media_jobs
             .get_mut(&input.id)
-            .filter(|j| j["homeserver"] == s.matrix.origin)
+            .filter(|j| j["homeserver"] == origin)
             .ok_or_else(|| AppError::new(404, "任务不存在"))?;
         if job["status"] == "running" {
             job["cancelRequested"] = json!(true);
+            store.audit_detail(
+                &origin,
+                &actor,
+                "停止用户媒体清理任务",
+                &id_for_audit,
+                "success",
+                "已请求停止后续媒体清理",
+            );
         }
         Ok(())
     })
@@ -408,12 +419,17 @@ async fn run(
                     )
                     .await;
                 }
-                let _ = crate::app::audit(
+                let detail = match &result {
+                    Ok(_) => String::new(),
+                    Err(e) => e.message.clone(),
+                };
+                let _ = crate::app::audit_detail(
                     &state,
                     &s,
                     "清理用户全部媒体",
                     &id,
                     if result.is_ok() { "success" } else { "failed" },
+                    &detail,
                 )
                 .await;
             });

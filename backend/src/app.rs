@@ -325,22 +325,24 @@ pub async fn auth(
     }
     Ok((id, session))
 }
-pub(crate) async fn audit(
+pub(crate) async fn audit_detail(
     state: &AppState,
     s: &Session,
     action: &str,
     target: &str,
     status: &str,
+    detail: &str,
 ) -> Result<()> {
-    let (origin, user, action, target, status) = (
+    let (origin, user, action, target, status, detail) = (
         s.matrix.origin.clone(),
         s.user_id.clone(),
         action.to_owned(),
         target.to_owned(),
         status.to_owned(),
+        detail.to_owned(),
     );
     store::access(&state.store, true, move |store| {
-        store.audit(&origin, &user, &action, &target, &status);
+        store.audit_detail(&origin, &user, &action, &target, &status, &detail);
         Ok(())
     })
     .await
@@ -381,6 +383,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/catalog", get(get_catalog))
         .route("/api/admin", post(admin))
         .route("/api/audit", get(get_audit))
+        .route("/api/tasks/overview", get(tasks_overview))
         .route("/api/policy", get(get_policy).put(save_policy))
         .route("/api/policy/auth/start", post(authentication::start_policy))
         .route(
@@ -642,7 +645,7 @@ async fn admin(
         .ok_or_else(|| AppError::new(400, "未允许的管理 API"))?;
     let (method, path, body) = catalog::build(endpoint, &input)?;
     let mutating = method != Method::GET;
-    let target = input
+    let mut target = input
         .params
         .as_object()
         .unwrap()
@@ -654,13 +657,47 @@ async fn admin(
         })
         .filter_map(|(_, v)| v.as_str())
         .collect::<Vec<_>>()
-        .join(" · ")
-        .chars()
-        .take(512)
-        .collect::<String>();
+        .join(" · ");
+    if target.is_empty() {
+        if let Some(u) = input
+            .body
+            .as_object()
+            .and_then(|o| o.get("user_id").or_else(|| o.get("room_id")))
+            .and_then(Value::as_str)
+        {
+            target = u.to_owned();
+        } else if let Some(q) = input.query.as_object() {
+            target = q
+                .iter()
+                .filter(|(k, v)| {
+                    !v.is_null()
+                        && !["token", "password", "secret", "authorization"]
+                            .iter()
+                            .any(|s| k.to_lowercase().contains(s))
+                })
+                .map(|(k, v)| match v {
+                    Value::String(s) => format!("{k}={s}"),
+                    _ => format!("{k}={v}"),
+                })
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" · ");
+        }
+    }
+    let target: String = target.chars().take(512).collect();
+    let long_timeout = matches!(
+        input.id.as_str(),
+        "deleteOldMedia"
+            | "purgeRemote"
+            | "deleteUserMedia"
+            | "deactivate"
+            | "purgeHistory"
+            | "redactUser"
+    )
+    .then(|| state.config.limits.request_timeout_seconds.clamp(600, 1800));
     let result = s
         .matrix
-        .request(&s.token, method, &path, body.as_ref())
+        .request_with_timeout(&s.token, method, &path, body.as_ref(), long_timeout)
         .await;
     let result = crate::workspace::token_result(&state, &s, &input, result).await?;
     if mutating {
@@ -671,16 +708,72 @@ async fn admin(
             .lock()
             .await
             .retain(|k, _| !k.starts_with(&prefix));
-        audit(
+        let detail = match &result {
+            Ok(_) => String::new(),
+            Err(e) => e.message.clone(),
+        };
+        audit_detail(
             &state,
             &s,
             &endpoint.label,
             &target,
             if result.is_ok() { "success" } else { "failed" },
+            &detail,
         )
         .await?;
     }
     result.map(Json)
+}
+async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, false).await?;
+    let origin = s.matrix.origin;
+    let mutex = state.policy_lock(&origin).await;
+    let policy_running = mutex.try_lock().is_err();
+    let runtime = state.policy_runtime.lock().await.get(&origin).cloned();
+    let payload = store::access(&state.store, false, move |store| {
+        let policy = policy::public(
+            store.data.policies.get(&origin),
+            policy_running,
+            runtime.as_ref(),
+        );
+        let mut media_jobs = store
+            .data
+            .media_jobs
+            .values()
+            .filter(|v| v["homeserver"] == origin)
+            .cloned()
+            .collect::<Vec<_>>();
+        media_jobs.sort_by_key(|v| std::cmp::Reverse(v["created"].as_u64().unwrap_or(0)));
+        let media_running = media_jobs
+            .iter()
+            .filter(|j| j["status"] == "running")
+            .count();
+        media_jobs.truncate(10);
+
+        let mut bridge_jobs = store
+            .data
+            .cleanup_jobs
+            .values()
+            .filter(|v| v["homeserver"] == origin)
+            .cloned()
+            .collect::<Vec<_>>();
+        bridge_jobs.sort_by_key(|v| std::cmp::Reverse(v["created"].as_u64().unwrap_or(0)));
+        let bridge_running = bridge_jobs
+            .iter()
+            .filter(|j| j["status"] == "running")
+            .count();
+        bridge_jobs.truncate(10);
+
+        let active_count = usize::from(policy_running) + media_running + bridge_running;
+        Ok(json!({
+            "activeCount": active_count,
+            "policy": policy,
+            "mediaJobs": media_jobs,
+            "bridgeJobs": bridge_jobs
+        }))
+    })
+    .await?;
+    Ok(Json(payload))
 }
 async fn get_audit(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
     let (_, s) = auth(&state, &headers, false).await?;
