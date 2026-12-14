@@ -1,17 +1,20 @@
-//! Read-only Linux observer and explicitly scoped server snapshots.
+//! Linux observer, HTTP concurrency telemetry, and opt-in SIGUSR1 server hot-reload.
 use crate::{
-    app::{AppState, auth},
+    app::{AppState, Payload, audit_detail, auth},
     error::{AppError, Result},
-    store::now,
+    store::{now, random_hex},
 };
 use axum::{Json, extract::State, http::HeaderMap};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
+    net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Clone, Default, Deserialize)]
@@ -24,6 +27,27 @@ pub struct Sources {
 pub struct Source {
     pub homeserver: String,
     pub snapshot_file: PathBuf,
+    #[serde(default)]
+    pub allow_reload: bool,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReloadResult {
+    pub id: String,
+    pub ok: bool,
+    pub at: u64,
+    pub pid: u32,
+    pub actor: String,
+    pub message: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReloadRequest {
+    id: String,
+    homeserver: String,
+    server_name: String,
+    actor: String,
+    requested_at: u64,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Metrics {
@@ -47,6 +71,20 @@ pub struct Metrics {
     pub disk_available_bytes: Option<u64>,
     #[serde(default)]
     pub disk_total_bytes: Option<u64>,
+    #[serde(default)]
+    pub active_http_requests: Option<u64>,
+    #[serde(default)]
+    pub queued_http_requests: Option<u64>,
+    #[serde(default)]
+    pub max_http_requests: Option<u64>,
+    #[serde(default)]
+    pub http_requests_per_second: Option<f64>,
+    #[serde(default)]
+    pub http_avg_response_ms: Option<u64>,
+    #[serde(default)]
+    pub inbound_connections: Option<u64>,
+    #[serde(default)]
+    pub http_source: Option<String>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct IpCount {
@@ -84,6 +122,10 @@ pub struct Snapshot {
     pub configuration: BTreeMap<String, Value>,
     pub registrations: Registrations,
     pub diagnostics: Vec<String>,
+    #[serde(default)]
+    pub reload_enabled: bool,
+    #[serde(default)]
+    pub last_reload: Option<ReloadResult>,
 }
 const SAFE_KEYS: &[&str] = &[
     "server_name",
@@ -236,9 +278,148 @@ pub async fn read(State(state): State<AppState>, headers: HeaderMap) -> Result<J
     snapshot.registrations.ips.truncate(2000);
     snapshot.registrations.accounts.truncate(10000);
     let age = now().saturating_sub(snapshot.generated_at);
-    Ok(Json(
-        json!({"available":true,"stale":age>30000||snapshot.generated_at>now()+10000,"ageSeconds":age/1000,"snapshot":snapshot}),
-    ))
+    let stale = age > 30000 || snapshot.generated_at > now() + 10000;
+    let reload_available = source.allow_reload && snapshot.reload_enabled && !stale;
+    Ok(Json(json!({
+        "available": true,
+        "stale": stale,
+        "ageSeconds": age / 1000,
+        "reloadAvailable": reload_available,
+        "reloadConfigured": source.allow_reload,
+        "snapshot": snapshot
+    })))
+}
+pub fn control_paths(snapshot_file: &Path) -> (PathBuf, PathBuf) {
+    let dir = snapshot_file.parent().unwrap_or(Path::new("."));
+    let stem = snapshot_file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("server");
+    (
+        dir.join(format!("{stem}.reload.req.json")),
+        dir.join(format!("{stem}.reload.res.json")),
+    )
+}
+pub async fn reload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Payload(input): Payload<Value>,
+) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, true).await?;
+    if input["confirm"] != true {
+        return Err(AppError::new(400, "热重载服务器配置需要明确确认"));
+    }
+    let Some(source) = state
+        .config
+        .observability
+        .sources
+        .iter()
+        .find(|c| c.homeserver == s.matrix.origin)
+        .cloned()
+    else {
+        return Err(AppError::new(404, "当前服务器尚未配置监测采集器"));
+    };
+    if !source.allow_reload {
+        return Err(AppError::new(
+            403,
+            "当前服务器未启用配置热重载；请在 config.toml 的 [[observability.sources]] 与 observer.toml 中开启 allow_reload = true",
+        ));
+    }
+    let snap_path = source.snapshot_file.clone();
+    let snap_bytes = tokio::task::spawn_blocking(move || read_bounded(&snap_path, 8 * 1024 * 1024))
+        .await
+        .map_err(AppError::internal)?
+        .map_err(|_| AppError::new(502, "无法读取采集快照，请检查采集器运行状态"))?;
+    let snapshot: Snapshot =
+        serde_json::from_slice(&snap_bytes).map_err(|_| AppError::new(502, "采集快照格式无效"))?;
+    if snapshot.schema != 1
+        || snapshot.homeserver != s.matrix.origin
+        || Some(snapshot.server_name.as_str()) != s.user_id.split_once(':').map(|v| v.1)
+    {
+        return Err(AppError::new(502, "采集快照的服务器身份与当前登录不一致"));
+    }
+    if !snapshot.reload_enabled {
+        return Err(AppError::new(
+            403,
+            "采集器侧未启用热重载；请在 observer.toml 中设置 allow_reload = true 并重启采集器",
+        ));
+    }
+    let age = now().saturating_sub(snapshot.generated_at);
+    if age > 30000 {
+        return Err(AppError::new(
+            503,
+            "采集器快照已过期，请先确认 tuwunel-observer 正常运行",
+        ));
+    }
+    let req_id = random_hex(12);
+    let req = ReloadRequest {
+        id: req_id.clone(),
+        homeserver: s.matrix.origin.clone(),
+        server_name: snapshot.server_name.clone(),
+        actor: s.user_id.clone(),
+        requested_at: now(),
+    };
+    let (req_path, res_path) = control_paths(&source.snapshot_file);
+    let write_path = req_path.clone();
+    let req_payload = serde_json::to_vec(&req).map_err(AppError::internal)?;
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let tmp = write_path.with_extension("tmp");
+        std::fs::write(&tmp, &req_payload)?;
+        std::fs::rename(&tmp, &write_path)?;
+        Ok(())
+    })
+    .await
+    .map_err(AppError::internal)?
+    .map_err(|_| {
+        AppError::new(
+            500,
+            "无法写入热重载指令，请确认 tuwunel-admin 对共享 observability 目录具有写权限",
+        )
+    })?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let mut matched: Option<ReloadResult> = None;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let check_path = res_path.clone();
+        let bytes = tokio::task::spawn_blocking(move || read_bounded(&check_path, 64 * 1024))
+            .await
+            .map_err(AppError::internal)?;
+        if let Ok(bytes) = bytes
+            && let Ok(res) = serde_json::from_slice::<ReloadResult>(&bytes)
+            && res.id == req_id
+        {
+            matched = Some(res);
+            break;
+        }
+    }
+    let Some(res) = matched else {
+        let _ = std::fs::remove_file(&req_path);
+        let msg = "等待采集器响应热重载超时，请检查 tuwunel-observer 日志与权限";
+        let _ = audit_detail(
+            &state,
+            &s,
+            "热重载服务器配置 (SIGUSR1)",
+            &s.matrix.origin,
+            "failed",
+            msg,
+        )
+        .await;
+        return Err(AppError::new(504, msg));
+    };
+    let _ = audit_detail(
+        &state,
+        &s,
+        "热重载服务器配置 (SIGUSR1)",
+        &s.matrix.origin,
+        if res.ok { "success" } else { "failed" },
+        &res.message,
+    )
+    .await;
+    if !res.ok {
+        return Err(AppError::new(400, res.message));
+    }
+    Ok(Json(json!({"ok": true, "result": res})))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -258,6 +439,14 @@ pub struct ObserverConfig {
     pub registration_log: Option<PathBuf>,
     #[serde(default = "default_interval")]
     pub interval_seconds: u64,
+    #[serde(default)]
+    pub allow_reload: bool,
+    #[serde(default)]
+    pub haproxy_stats_url: Option<String>,
+    #[serde(default)]
+    pub haproxy_stats_auth: Option<String>,
+    #[serde(default)]
+    pub haproxy_backends: Vec<String>,
 }
 fn default_proc() -> PathBuf {
     "/proc".into()
@@ -280,6 +469,359 @@ pub struct Counters {
     write: Option<u64>,
     rx: Option<u64>,
     tx: Option<u64>,
+    http_total: Option<u64>,
+}
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HaproxyStats {
+    pub active: u64,
+    pub queued: u64,
+    pub max: u64,
+    pub rate: u64,
+    pub avg_response_ms: Option<u64>,
+    pub total_responses: u64,
+}
+fn decode_chunked(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let end = raw[i..].windows(2).position(|w| w == b"\r\n")?;
+        let line = std::str::from_utf8(&raw[i..i + end]).ok()?;
+        let size_str = line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_str, 16).ok()?;
+        i += end + 2;
+        if size == 0 {
+            break;
+        }
+        if i + size > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[i..i + size]);
+        i += size;
+        if raw.get(i..i + 2) == Some(b"\r\n") {
+            i += 2;
+        }
+    }
+    Some(out)
+}
+fn fetch_http_csv(url_str: &str, auth: Option<&str>) -> std::result::Result<String, String> {
+    let parsed = url::Url::parse(url_str).map_err(|_| "HAProxy 统计地址格式无效".to_owned())?;
+    if parsed.scheme() != "http" {
+        return Err(
+            "HAProxy 统计采集仅支持内网 HTTP 地址（如 http://127.0.0.1:8888/;csv;norefresh）"
+                .into(),
+        );
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "HAProxy 统计地址缺少主机名".to_owned())?;
+    let port = parsed.port().unwrap_or(80);
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| "无法解析 HAProxy 统计地址".to_owned())?
+        .next()
+        .ok_or_else(|| "无法解析 HAProxy 统计地址".to_owned())?;
+    let timeout = Duration::from_secs(2);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|_| "无法连接 HAProxy 统计端口".to_owned())?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut path = parsed.path().to_owned();
+    if path.is_empty() {
+        path.push('/');
+    }
+    if let Some(q) = parsed.query() {
+        path.push('?');
+        path.push_str(q);
+    }
+    let host_header = if port == 80 {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: tuwunel-observer\r\nConnection: close\r\n"
+    );
+    if let Some(cred) = auth.filter(|v| !v.is_empty()) {
+        req.push_str("Authorization: Basic ");
+        req.push_str(&STANDARD.encode(cred.as_bytes()));
+        req.push_str("\r\n");
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|_| "发送 HAProxy 统计请求失败".to_owned())?;
+    let mut buf = Vec::new();
+    stream
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| "读取 HAProxy 统计响应失败".to_owned())?;
+    if buf.len() > 1024 * 1024 {
+        return Err("HAProxy 统计响应过大".into());
+    }
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "HAProxy 统计响应格式无效".to_owned())?;
+    let headers = String::from_utf8_lossy(&buf[..split]);
+    let status_line = headers.lines().next().unwrap_or_default();
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(0);
+    if code != 200 {
+        return Err(format!("HAProxy 统计接口返回 HTTP {code}"));
+    }
+    let chunked = headers.lines().any(|l| {
+        l.to_ascii_lowercase().starts_with("transfer-encoding:")
+            && l.to_ascii_lowercase().contains("chunked")
+    });
+    let body = &buf[split + 4..];
+    let decoded = if chunked {
+        decode_chunked(body).ok_or_else(|| "HAProxy 统计分块响应无效".to_owned())?
+    } else {
+        body.to_vec()
+    };
+    Ok(String::from_utf8_lossy(&decoded).into_owned())
+}
+pub fn parse_haproxy_csv(
+    csv: &str,
+    backends: &[String],
+) -> std::result::Result<HaproxyStats, String> {
+    let mut lines = csv.lines();
+    let header_line = lines
+        .find(|l| l.starts_with("# ") || l.starts_with('#'))
+        .ok_or_else(|| "HAProxy CSV 缺少表头".to_owned())?;
+    let cols: HashMap<&str, usize> = header_line
+        .trim_start_matches('#')
+        .trim()
+        .split(',')
+        .enumerate()
+        .map(|(i, k)| (k.trim(), i))
+        .collect();
+    let idx = |name: &str| cols.get(name).copied();
+    let (Some(px_i), Some(sv_i), Some(scur_i)) = (idx("pxname"), idx("svname"), idx("scur")) else {
+        return Err("HAProxy CSV 缺少关键列".into());
+    };
+    let get_u64 = |parts: &[&str], key: &str| -> u64 {
+        idx(key)
+            .and_then(|i| parts.get(i))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let mut out = HaproxyStats::default();
+    let mut matched = 0usize;
+    let mut rtime_weighted: u64 = 0;
+    let mut rtime_weight: u64 = 0;
+    let mut rtime_max: u64 = 0;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        let px = parts.get(px_i).copied().unwrap_or_default();
+        let sv = parts.get(sv_i).copied().unwrap_or_default();
+        if sv != "BACKEND" {
+            continue;
+        }
+        if !backends.is_empty() && !backends.iter().any(|b| b == px) {
+            continue;
+        }
+        matched += 1;
+        let scur = parts
+            .get(scur_i)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let qcur = get_u64(&parts, "qcur");
+        let smax = get_u64(&parts, "smax");
+        let rate = get_u64(&parts, "rate");
+        let rtime = get_u64(&parts, "rtime");
+        let total = get_u64(&parts, "hrsp_1xx")
+            + get_u64(&parts, "hrsp_2xx")
+            + get_u64(&parts, "hrsp_3xx")
+            + get_u64(&parts, "hrsp_4xx")
+            + get_u64(&parts, "hrsp_5xx")
+            + get_u64(&parts, "hrsp_other");
+        out.active += scur;
+        out.queued += qcur;
+        out.max += smax;
+        out.rate += rate;
+        out.total_responses += total;
+        if rtime > 0 {
+            rtime_max = rtime_max.max(rtime);
+            let weight = scur.max(rate).max(1);
+            rtime_weighted += rtime.saturating_mul(weight);
+            rtime_weight += weight;
+        }
+    }
+    if matched == 0 {
+        return Err("HAProxy 统计中未匹配到配置的后端名称".into());
+    }
+    if rtime_weight > 0 {
+        out.avg_response_ms = Some(rtime_weighted / rtime_weight);
+    } else if rtime_max > 0 {
+        out.avg_response_ms = Some(rtime_max);
+    }
+    Ok(out)
+}
+pub fn sample_proc_inbound(proc_pid_dir: &Path) -> Option<u64> {
+    let entries = std::fs::read_dir(proc_pid_dir.join("fd")).ok()?;
+    let mut own_inodes = HashSet::new();
+    for entry in entries.flatten() {
+        if let Ok(target) = std::fs::read_link(entry.path())
+            && let Some(text) = target.to_str()
+            && let Some(rest) = text
+                .strip_prefix("socket:[")
+                .and_then(|s| s.strip_suffix(']'))
+            && let Ok(inode) = rest.parse::<u64>()
+        {
+            own_inodes.insert(inode);
+        }
+    }
+    if own_inodes.is_empty() {
+        return Some(0);
+    }
+    let mut inbound = 0u64;
+    if let Ok(unix_text) = std::fs::read_to_string(proc_pid_dir.join("net/unix")) {
+        let mut listen_paths = HashSet::new();
+        let mut connected = Vec::new();
+        for line in unix_text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 7 {
+                continue;
+            }
+            let Ok(inode) = cols[6].parse::<u64>() else {
+                continue;
+            };
+            if !own_inodes.contains(&inode) {
+                continue;
+            }
+            let path = cols.get(7).copied().unwrap_or_default();
+            if path.is_empty() {
+                continue;
+            }
+            let flags = cols[3];
+            let state = cols[5];
+            if state == "01" || flags == "00010000" {
+                listen_paths.insert(path);
+            } else if state == "03" {
+                connected.push(path);
+            }
+        }
+        inbound += connected
+            .into_iter()
+            .filter(|p| listen_paths.contains(p))
+            .count() as u64;
+    }
+    for tcp_file in ["net/tcp", "net/tcp6"] {
+        let Ok(text) = std::fs::read_to_string(proc_pid_dir.join(tcp_file)) else {
+            continue;
+        };
+        let mut listen_ports = HashSet::new();
+        let mut established = Vec::new();
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 {
+                continue;
+            }
+            let Ok(inode) = cols[9].parse::<u64>() else {
+                continue;
+            };
+            if !own_inodes.contains(&inode) {
+                continue;
+            }
+            let Some((_, port)) = cols[1].split_once(':') else {
+                continue;
+            };
+            match cols[3] {
+                "0A" => {
+                    listen_ports.insert(port);
+                }
+                "01" => {
+                    established.push(port);
+                }
+                _ => {}
+            }
+        }
+        inbound += established
+            .into_iter()
+            .filter(|p| listen_ports.contains(p))
+            .count() as u64;
+    }
+    Some(inbound)
+}
+pub fn take_and_execute_reload(config: &ObserverConfig) -> Option<ReloadResult> {
+    if !config.allow_reload {
+        return None;
+    }
+    let (req_path, _) = control_paths(&config.output_file);
+    let raw = std::fs::read(&req_path).ok()?;
+    let _ = std::fs::remove_file(&req_path);
+    let req: ReloadRequest = serde_json::from_slice(&raw).ok()?;
+    let mut result = ReloadResult {
+        id: req.id.clone(),
+        ok: false,
+        at: now(),
+        pid: config.pid,
+        actor: req.actor.clone(),
+        message: String::new(),
+    };
+    if req.homeserver != config.homeserver || req.server_name != config.server_name {
+        result.message = "热重载请求目标与当前采集器服务器不匹配，已拒绝".into();
+    } else if now().saturating_sub(req.requested_at) > 30_000 {
+        result.message = "热重载请求已过期，请重新发起".into();
+    } else {
+        let comm_path = config.proc_root.join(config.pid.to_string()).join("comm");
+        let comm = std::fs::read_to_string(&comm_path).ok();
+        if comm.as_deref().map(str::trim) != Some(config.process_name.as_str()) {
+            result.message = format!(
+                "目标 PID {} 不是预期进程 {}，已拒绝发送热重载信号",
+                config.pid, config.process_name
+            );
+        } else if let Some(cfg_path) = &config.tuwunel_config
+            && std::fs::read_to_string(cfg_path)
+                .ok()
+                .and_then(|t| toml::from_str::<toml::Value>(&t).ok())
+                .is_none()
+        {
+            result.message = "Tuwunel 配置文件无法读取或 TOML 语法无效，已中止热重载".into();
+        } else {
+            #[cfg(unix)]
+            {
+                let rc = unsafe { libc::kill(config.pid as libc::pid_t, libc::SIGUSR1) };
+                if rc == 0 {
+                    result.ok = true;
+                    result.message = format!(
+                        "已向 {} (PID {}) 发送 SIGUSR1 热重载信号并刷新配置快照",
+                        config.process_name, config.pid
+                    );
+                } else {
+                    let err = std::io::Error::last_os_error();
+                    result.message = format!("发送 SIGUSR1 热重载信号失败：{err}");
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                result.message = "当前平台不支持 POSIX SIGUSR1 信号热重载".into();
+            }
+        }
+    }
+    Some(result)
+}
+pub fn commit_reload_result(config: &ObserverConfig, result: &ReloadResult) {
+    let (_, res_path) = control_paths(&config.output_file);
+    if let Ok(encoded) = serde_json::to_vec(result) {
+        let tmp = res_path.with_extension("tmp");
+        if std::fs::write(&tmp, &encoded).is_ok() {
+            let _ = std::fs::rename(&tmp, &res_path);
+        }
+    }
+}
+pub fn process_reload_request(config: &ObserverConfig) -> Option<ReloadResult> {
+    let result = take_and_execute_reload(config)?;
+    commit_reload_result(config, &result);
+    Some(result)
 }
 fn fields(text: &str) -> BTreeMap<&str, u64> {
     text.lines()
@@ -391,6 +933,37 @@ pub fn sample(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
+    let inbound_connections = sample_proc_inbound(&path);
+    let mut active_http_requests = inbound_connections;
+    let mut queued_http_requests = None;
+    let mut max_http_requests = None;
+    let mut http_requests_per_second = None;
+    let mut http_avg_response_ms = None;
+    let mut http_source = inbound_connections.map(|_| "proc_socket".to_owned());
+
+    if let Some(stats_url) = config
+        .haproxy_stats_url
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        match fetch_http_csv(stats_url, config.haproxy_stats_auth.as_deref())
+            .and_then(|csv| parse_haproxy_csv(&csv, &config.haproxy_backends))
+        {
+            Ok(hp) => {
+                active_http_requests = Some(hp.active);
+                queued_http_requests = Some(hp.queued);
+                max_http_requests = Some(hp.max);
+                http_avg_response_ms = hp.avg_response_ms;
+                http_source = Some("haproxy".to_owned());
+                c.http_total = Some(hp.total_responses);
+                http_requests_per_second = Some(hp.rate as f64);
+            }
+            Err(e) => {
+                diagnostics.push(format!("HAProxy 并发指标回退至进程套接字：{e}"));
+            }
+        }
+    }
+
     let mut m = Metrics {
         at: c.at,
         pid: config.pid,
@@ -406,6 +979,13 @@ pub fn sample(
         max_fds,
         disk_available_bytes: fs2::available_space(disk_dir).ok(),
         disk_total_bytes: fs2::total_space(disk_dir).ok(),
+        active_http_requests,
+        queued_http_requests,
+        max_http_requests,
+        http_requests_per_second,
+        http_avg_response_ms,
+        inbound_connections,
+        http_source,
         ..Default::default()
     };
     if let Some(p) = previous.filter(|p| p.start == c.start && p.at < c.at) {
@@ -416,6 +996,9 @@ pub fn sample(
         m.write_bytes_per_second = rate(c.write, p.write, seconds);
         m.received_bytes_per_second = rate(c.rx, p.rx, seconds);
         m.sent_bytes_per_second = rate(c.tx, p.tx, seconds);
+        if let Some(delta_rps) = rate(c.http_total, p.http_total, seconds) {
+            m.http_requests_per_second = Some(delta_rps);
+        }
     }
     Ok((m, c, diagnostics))
 }
@@ -539,6 +1122,7 @@ pub fn collect(
     previous: Option<&Counters>,
     history: &mut Vec<Metrics>,
     ticks: f64,
+    last_reload: Option<&ReloadResult>,
 ) -> (Snapshot, Option<Counters>) {
     let mut s = Snapshot {
         schema: 1,
@@ -550,6 +1134,8 @@ pub fn collect(
         configuration: BTreeMap::new(),
         registrations: Registrations::default(),
         diagnostics: Vec::new(),
+        reload_enabled: config.allow_reload,
+        last_reload: last_reload.cloned(),
     };
     let counters = match sample(config, previous, ticks) {
         Ok((m, c, diag)) => {
@@ -664,6 +1250,10 @@ mod tests {
             interval_seconds: 5,
             tuwunel_config: None,
             registration_log: None,
+            allow_reload: false,
+            haproxy_stats_url: None,
+            haproxy_stats_auth: None,
+            haproxy_backends: Vec::new(),
         };
         let (m, c, _) = sample(&config, None, 100.).unwrap();
         assert_eq!(m.rss_bytes, Some(2097152));
@@ -679,6 +1269,7 @@ mod tests {
             write: Some(900),
             rx: Some(1000),
             tx: Some(7000),
+            http_total: None,
         };
         let (m, _, _) = sample(&config, Some(&previous), 100.).unwrap();
         assert!((m.cpu_percent.unwrap() - 100.).abs() < 3.);
@@ -696,5 +1287,66 @@ mod tests {
         );
         std::fs::write(proc.join("comm"), "another-process").unwrap();
         assert!(sample(&config, None, 100.).is_err());
+    }
+    #[test]
+    fn parse_haproxy_csv_extracts_concurrency_and_rates() {
+        let csv = "# pxname,svname,qcur,qmax,scur,smax,slim,stot,bin,bout,dreq,dresp,ereq,econ,eresp,wretr,wredis,status,weight,act,bck,chkfail,chkdown,lastchg,downtime,qlimit,pid,iid,sid,throttle,lbtot,tracked,type,rate,rate_lim,rate_max,check_status,check_code,check_duration,hrsp_1xx,hrsp_2xx,hrsp_3xx,hrsp_4xx,hrsp_5xx,hrsp_other,hanafail,req_rate,req_rate_max,req_tot,cli_abrt,srv_abrt,comp_in,comp_out,comp_byp,comp_rsp,lastsess,last_chk,last_agt,qtime,ctime,rtime,ttime\n\
+bk_matrix_client,s1,0,0,2,10,12000,100,0,0,0,0,0,0,0,0,0,UP,1,1,0,0,0,10,0,,1,2,1,,0,,2,1,0,5,L4OK,,1,0,90,0,5,1,0,,0,0,0,0,0,0,0,0,0,0,,,0,0,20,20\n\
+bk_matrix_client,BACKEND,1,2,4,37,12000,100,0,0,0,0,0,0,0,0,0,UP,1,1,0,0,0,10,0,,1,2,0,,0,,1,3,0,5,,,,0,37155,10,12241,244,0,,0,0,0,0,0,0,0,0,0,0,,,0,0,120,125\n\
+bk_matrix_federation,BACKEND,0,0,2,8,2048,100,0,0,0,0,0,0,0,0,0,UP,1,1,0,0,0,10,0,,1,3,0,,0,,1,2,0,5,,,,0,63566,0,1311,72,0,,0,0,0,0,0,0,0,0,0,0,,,0,0,30,35\n\
+bk_other,BACKEND,5,5,99,99,100,100,0,0,0,0,0,0,0,0,0,UP,1,1,0,0,0,10,0,,1,4,0,,0,,1,50,0,50,,,,0,999,0,0,0,0,,0,0,0,0,0,0,0,0,0,0,,,0,0,999,999\n";
+        let stats = parse_haproxy_csv(
+            csv,
+            &["bk_matrix_client".into(), "bk_matrix_federation".into()],
+        )
+        .unwrap();
+        assert_eq!(stats.active, 6);
+        assert_eq!(stats.queued, 1);
+        assert_eq!(stats.max, 45);
+        assert_eq!(stats.rate, 5);
+        assert_eq!(
+            stats.total_responses,
+            37155 + 10 + 12241 + 244 + 63566 + 1311 + 72
+        );
+        assert_eq!(stats.avg_response_ms, Some((120 * 4 + 30 * 2) / 6));
+    }
+    #[test]
+    fn reload_request_rejects_invalid_toml_before_signaling() {
+        let dir = tempfile::tempdir().unwrap();
+        let proc = dir.path().join("123");
+        std::fs::create_dir_all(&proc).unwrap();
+        std::fs::write(proc.join("comm"), "tuwunel\n").unwrap();
+        let bad_toml = dir.path().join("tuwunel.toml");
+        std::fs::write(&bad_toml, "[global\nbroken =").unwrap();
+        let out_file = dir.path().join("server.json");
+        let config = ObserverConfig {
+            homeserver: "https://test".into(),
+            server_name: "test".into(),
+            pid: 123,
+            proc_root: dir.path().into(),
+            process_name: "tuwunel".into(),
+            output_file: out_file.clone(),
+            interval_seconds: 5,
+            tuwunel_config: Some(bad_toml),
+            registration_log: None,
+            allow_reload: true,
+            haproxy_stats_url: None,
+            haproxy_stats_auth: None,
+            haproxy_backends: Vec::new(),
+        };
+        let (req_path, res_path) = control_paths(&out_file);
+        let req = ReloadRequest {
+            id: "abc".into(),
+            homeserver: "https://test".into(),
+            server_name: "test".into(),
+            actor: "@admin:test".into(),
+            requested_at: now(),
+        };
+        std::fs::write(&req_path, serde_json::to_vec(&req).unwrap()).unwrap();
+        let res = process_reload_request(&config).unwrap();
+        assert!(!res.ok);
+        assert!(res.message.contains("TOML"));
+        assert!(res_path.exists());
+        assert!(!req_path.exists());
     }
 }

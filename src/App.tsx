@@ -307,7 +307,7 @@ export default function App() {
           ) : page === "media" ? (
             <MediaPage session={session} operate={setOperation} />
           ) : page === "monitor" ? (
-            <Observability />
+            <Observability operate={setOperation} />
           ) : page === "tokens" ? (
             <TokensPage operate={setOperation} />
           ) : page === "federation" ? (

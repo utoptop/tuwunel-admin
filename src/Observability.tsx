@@ -3,18 +3,23 @@ import {
   Activity,
   ArrowDownLeft,
   ArrowUpRight,
+  CheckCircle2,
   Clock3,
   Cpu,
+  ExternalLink,
+  Gauge,
   HardDrive,
   MemoryStick,
   Network,
+  RotateCw,
   Search,
   Settings2,
   ShieldCheck,
-  ExternalLink,
   X,
+  XCircle,
+  Zap,
 } from "lucide-react";
-import { request, bytes, fmtDate, type Data } from "./api";
+import { request, bytes, fmtDate, toast, type Data } from "./api";
 import {
   Badge,
   Button,
@@ -24,6 +29,7 @@ import {
   PageTitle,
   Panel,
   Refresh,
+  type Operation,
 } from "./ui";
 function Trend({ history, field }: { history: Data[]; field: string }) {
   const values = history
@@ -69,7 +75,11 @@ function Trend({ history, field }: { history: Data[]; field: string }) {
     </svg>
   );
 }
-export default function Observability() {
+export default function Observability({
+  operate,
+}: {
+  operate: (operation: Operation) => void;
+}) {
   const [data, setData] = useState<Data>(),
     [error, setError] = useState(""),
     [tab, setTab] = useState("metrics"),
@@ -111,6 +121,8 @@ export default function Observability() {
     history = s?.history || [],
     r = s?.registrations;
   const rate = (v: number) => bytes(Math.round(v)) + "/s";
+  const fmtReqRate = (v: number) =>
+    v >= 10 ? `${v.toFixed(1)} req/s` : `${v.toFixed(2)} req/s`;
   const fmtUptime = (sec?: number | null) => {
     if (sec === undefined || sec === null) return "—";
     const d = Math.floor(sec / 86400);
@@ -118,13 +130,123 @@ export default function Observability() {
     const min = Math.floor((sec % 3600) / 60);
     return d > 0 ? `${d} 天 ${h} 小时` : h > 0 ? `${h} 小时 ${min} 分` : `${min} 分钟`;
   };
+  const isHaproxy = m?.http_source === "haproxy";
+  const isProcSocket = m?.http_source === "proc_socket";
+  const reloadDisabledHint = !data?.available
+    ? "请先接入采集器"
+    : data.stale
+      ? "采集器快照已过期，请先检查 tuwunel-observer 是否正常运行"
+      : !data.reloadConfigured
+        ? "未启用热重载：请在 config.toml 的 [[observability.sources]] 与 observer.toml 中开启 allow_reload = true"
+        : !s?.reload_enabled
+          ? "采集器侧未启用热重载：请在 observer.toml 中开启 allow_reload = true 并重启采集器"
+          : "";
+  const triggerReload = () =>
+    operate({
+      title: "热重载服务器配置 (SIGUSR1)",
+      description:
+        "向 Tuwunel 进程发送 SIGUSR1 信号，热重载所有支持热更新的配置项（如 OIDC、登录与注册策略、日志级别、限流与缓存参数等），不会中断现有客户端与联邦连接。重载前会自动校验 TOML 语法；修改 server_name、监听端口、媒体存储后端或 http.request_timeout 等仍需重启容器。",
+      submitLabel: "立即热重载",
+      run: () => request("/observability/reload", "POST", { confirm: true }),
+      onDone: () => {
+        toast("服务器配置热重载完成，快照已刷新", "success");
+        void load();
+      },
+    });
+  const metricCards = [
+    [
+      "HTTP 活跃请求并发",
+      "active_http_requests",
+      Zap,
+      (v: number) => v.toLocaleString(),
+      isHaproxy
+        ? `排队 ${m?.queued_http_requests ?? 0} · 历史峰值 ${m?.max_http_requests ?? "—"} · HAProxy 精确`
+        : isProcSocket
+          ? "Tuwunel 监听套接字入站连接"
+          : "等待并发指标采样",
+    ],
+    isHaproxy
+      ? [
+          "HTTP 请求速率",
+          "http_requests_per_second",
+          Gauge,
+          fmtReqRate,
+          m?.http_avg_response_ms !== undefined && m?.http_avg_response_ms !== null
+            ? `HAProxy 后端 · 平均响应 ${m.http_avg_response_ms} ms`
+            : "HAProxy 后端平均每秒请求数",
+        ]
+      : [
+          "已建立 TCP 连接",
+          "tcp_connections",
+          Network,
+          (v: number) => v.toLocaleString(),
+          "目标网络命名空间 ESTABLISHED",
+        ],
+    [
+      "常驻内存",
+      "rss_bytes",
+      MemoryStick,
+      (v: number) => bytes(v),
+      "Tuwunel 进程 RSS",
+    ],
+    [
+      "CPU 使用率",
+      "cpu_percent",
+      Cpu,
+      (v: number) => v.toFixed(1) + "%",
+      "100% 等于使用一个 CPU 核心",
+    ],
+    [
+      "网络接收",
+      "received_bytes_per_second",
+      ArrowDownLeft,
+      rate,
+      "目标网络命名空间 · 不含 loopback",
+    ],
+    [
+      "网络发送",
+      "sent_bytes_per_second",
+      ArrowUpRight,
+      rate,
+      "目标网络命名空间 · 不含 loopback",
+    ],
+    [
+      "磁盘读取",
+      "read_bytes_per_second",
+      HardDrive,
+      rate,
+      "进程实际磁盘读取字节",
+    ],
+    [
+      "磁盘写入",
+      "write_bytes_per_second",
+      HardDrive,
+      rate,
+      "进程实际磁盘写入字节",
+    ],
+  ];
   return (
     <>
       <PageTitle
         eyebrow="OPERATIONS"
         title="服务器监测"
-        description="查看 Tuwunel 的运行状态、部署配置与注册来源。"
+        description="查看 Tuwunel 的运行状态、HTTP 实时并发、部署配置与热重载控制。"
       >
+        {data?.available && (
+          <Button
+            kind={data.reloadAvailable ? "primary" : ""}
+            disabled={!data.reloadAvailable}
+            title={
+              data.reloadAvailable
+                ? "向 Tuwunel 发送 SIGUSR1 热重载配置"
+                : reloadDisabledHint
+            }
+            onClick={triggerReload}
+          >
+            <RotateCw size={14} />
+            热重载配置
+          </Button>
+        )}
         <Refresh onClick={load} />
       </PageTitle>
       <div className="tabs page-tabs">
@@ -166,8 +288,8 @@ export default function Observability() {
               </div>
               <div>
                 <span>03</span>
-                <strong>接入注册审计</strong>
-                <small>可选；从接入后的日志识别注册来源</small>
+                <strong>接入并发与热重载</strong>
+                <small>可选接入 HAProxy 统计与 SIGUSR1 热重载</small>
               </div>
             </div>
             <a
@@ -188,6 +310,12 @@ export default function Observability() {
               <span className={`dot ${data.stale ? "offline" : ""}`} />
               {data.stale ? "快照已过期" : "采集器已连接"}
               <Badge>{s.server_name}</Badge>
+              {isHaproxy ? (
+                <Badge tone="indigo">HAProxy 并发源</Badge>
+              ) : isProcSocket ? (
+                <Badge>进程套接字并发</Badge>
+              ) : null}
+              {data.reloadAvailable && <Badge tone="green">支持热重载</Badge>}
             </span>
             <small>
               采集于 {fmtDate(s.generated_at)} · {data.ageSeconds} 秒前
@@ -206,50 +334,7 @@ export default function Observability() {
           {tab === "metrics" ? (
             <>
               <div className="metrics-grid">
-                {[
-                  [
-                    "常驻内存",
-                    "rss_bytes",
-                    MemoryStick,
-                    (v: number) => bytes(v),
-                    "Tuwunel 进程 RSS",
-                  ],
-                  [
-                    "CPU 使用率",
-                    "cpu_percent",
-                    Cpu,
-                    (v: number) => v.toFixed(1) + "%",
-                    "100% 等于使用一个 CPU 核心",
-                  ],
-                  [
-                    "网络接收",
-                    "received_bytes_per_second",
-                    ArrowDownLeft,
-                    rate,
-                    "目标网络命名空间 · 不含 loopback",
-                  ],
-                  [
-                    "网络发送",
-                    "sent_bytes_per_second",
-                    ArrowUpRight,
-                    rate,
-                    "目标网络命名空间 · 不含 loopback",
-                  ],
-                  [
-                    "磁盘读取",
-                    "read_bytes_per_second",
-                    HardDrive,
-                    rate,
-                    "进程实际磁盘读取字节",
-                  ],
-                  [
-                    "磁盘写入",
-                    "write_bytes_per_second",
-                    HardDrive,
-                    rate,
-                    "进程实际磁盘写入字节",
-                  ],
-                ].map(([name, field, Icon, format, note]: any) => (
+                {metricCards.map(([name, field, Icon, format, note]: any) => (
                   <div className="metric-card" key={field}>
                     <div>
                       <span>{name}</span>
@@ -266,7 +351,50 @@ export default function Observability() {
                 ))}
               </div>
               <div className="concurrency-grid">
-                <Panel title="线程与连接" subtitle="实时进程与网络观测">
+                <Panel title="并发、线程与连接" subtitle="实时请求并发、进程与网络观测">
+                  <div className="runtime-row">
+                    <Zap size={19} />
+                    <span>
+                      HTTP 活跃请求并发
+                      {isHaproxy && (
+                        <small className="runtime-sub">
+                          排队 {m?.queued_http_requests ?? 0} · 峰值{" "}
+                          {m?.max_http_requests ?? "—"}
+                        </small>
+                      )}
+                    </span>
+                    <div className="runtime-val">
+                      <Badge tone={isHaproxy ? "green" : ""}>
+                        {isHaproxy
+                          ? "HAProxy 精确"
+                          : isProcSocket
+                            ? "进程套接字"
+                            : "等待采集"}
+                      </Badge>
+                      <strong>
+                        {m?.active_http_requests !== undefined &&
+                        m?.active_http_requests !== null
+                          ? m.active_http_requests.toLocaleString()
+                          : "—"}
+                      </strong>
+                    </div>
+                  </div>
+                  {m?.inbound_connections !== undefined &&
+                    m?.inbound_connections !== null && (
+                      <div className="runtime-row">
+                        <Activity size={19} />
+                        <span>Tuwunel 入站套接字连接</span>
+                        <strong>{m.inbound_connections.toLocaleString()}</strong>
+                      </div>
+                    )}
+                  {m?.http_avg_response_ms !== undefined &&
+                    m?.http_avg_response_ms !== null && (
+                      <div className="runtime-row">
+                        <Gauge size={19} />
+                        <span>HTTP 平均响应耗时</span>
+                        <strong>{m.http_avg_response_ms} ms</strong>
+                      </div>
+                    )}
                   <div className="runtime-row">
                     <Clock3 size={19} />
                     <span>进程运行时长</span>
@@ -305,32 +433,75 @@ export default function Observability() {
                         : "—"}
                     </strong>
                   </div>
-                  <div className="runtime-row">
-                    <Activity size={19} />
-                    <span>HTTP 活跃请求并发</span>
-                    <Badge>上游未提供</Badge>
-                  </div>
                 </Panel>
-                <Panel title="采样说明">
+                <Panel title="采样与热重载说明">
                   <div className="panel-body">
+                    {s.last_reload && (
+                      <div
+                        className={`reload-status ${s.last_reload.ok ? "ok" : "err"}`}
+                      >
+                        <div className="reload-status-head">
+                          <span className="inline">
+                            {s.last_reload.ok ? (
+                              <CheckCircle2 size={16} />
+                            ) : (
+                              <XCircle size={16} />
+                            )}
+                            <strong>最近一次热重载</strong>
+                          </span>
+                          <Badge tone={s.last_reload.ok ? "green" : "red"}>
+                            {s.last_reload.ok ? "成功" : "失败"}
+                          </Badge>
+                        </div>
+                        <p>{s.last_reload.message}</p>
+                        <small>
+                          {fmtDate(s.last_reload.at)} · 操作人{" "}
+                          {s.last_reload.actor} · PID {s.last_reload.pid}
+                        </small>
+                      </div>
+                    )}
                     <p>
-                      每 5 秒更新页面，保留采集器最近 120
+                      每 5 秒自动更新页面，保留采集器最近 120
                       个样本。首次采样、进程重启或计数器重置时，速率暂时显示为「—」。
                     </p>
                     <p>
-                      带宽为网络收发速率；线程数和 TCP 连接数不等于 HTTP
-                      请求并发。并发相关配置可在「服务器配置」中查看。
+                      {isHaproxy
+                        ? "当前已接入 HAProxy 实时统计，精确展示在途 HTTP 请求并发、队列深度、峰值并发、吞吐速率与后端平均响应耗时，同时保留 Tuwunel 进程入站监听套接字计数。"
+                        : "当前通过 Tuwunel 进程的 /proc 监听套接字（Unix / TCP）统计入站活跃连接；在 observer.toml 配置 haproxy_stats_url 后可升级为 HAProxy 精确在途请求并发、排队数与响应延迟。"}
+                    </p>
+                    <p>
+                      热重载通过向目标 Tuwunel 进程发送{" "}
+                      <code>SIGUSR1</code> 实现，执行前会自动校验{" "}
+                      <code>tuwunel.toml</code> TOML 语法并核验进程名，完成后立即刷新配置快照并记入操作审计。
                     </p>
                     <p className="muted">
-                      网络数据属于目标网络命名空间；使用 host
-                      网络时包含该命名空间的其他进程流量。
+                      网络收发属于目标网络命名空间；使用 host
+                      网络时包含同命名空间的其他进程流量。
                     </p>
                   </div>
                 </Panel>
               </div>
             </>
           ) : tab === "configuration" ? (
-            <Panel title="部署配置快照" subtitle="已配置的非敏感字段 · 只读">
+            <Panel
+              title="部署配置快照"
+              subtitle="已配置的非敏感字段 · 修改 tuwunel.toml 后可一键热重载"
+              action={
+                <Button
+                  kind={data.reloadAvailable ? "primary" : ""}
+                  disabled={!data.reloadAvailable}
+                  title={
+                    data.reloadAvailable
+                      ? "校验 TOML 语法并向 Tuwunel 发送 SIGUSR1 热重载"
+                      : reloadDisabledHint
+                  }
+                  onClick={triggerReload}
+                >
+                  <RotateCw size={14} />
+                  热重载配置
+                </Button>
+              }
+            >
               <div className="toolbar">
                 <div className="search">
                   <Search size={15} />

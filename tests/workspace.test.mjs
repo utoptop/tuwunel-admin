@@ -709,6 +709,128 @@ test("observability matches logged-in origin and Matrix server name and strips u
   await writeFile(file, JSON.stringify(snapshot));
   assert.equal((await f.call("/observability")).status, 502);
   assert.equal((await f.client()("/observability")).status, 401);
+  // Default allow_reload = false must reject reload attempts.
+  assert.equal(
+    (await f.call("/observability/reload", "POST", { confirm: true })).status,
+    403,
+  );
+});
+
+test("observability exposes HTTP concurrency telemetry and opt-in SIGUSR1 hot reload with audit", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "tuwunel-reload-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "server.json");
+  const reqFile = join(dir, "server.reload.req.json");
+  const resFile = join(dir, "server.reload.res.json");
+  const f = await fixture(
+    t,
+    (origin) =>
+      `[[observability.sources]]\nhomeserver=${JSON.stringify(origin)}\nsnapshot_file=${JSON.stringify(file)}\nallow_reload=true`,
+  );
+  const snapshot = {
+    schema: 1,
+    homeserver: f.origin,
+    server_name: "test",
+    generated_at: Date.now(),
+    reload_enabled: true,
+    metrics: {
+      at: Date.now(),
+      pid: 1,
+      rss_bytes: 128 * 1024 * 1024,
+      threads: 12,
+      cpu_percent: 4.5,
+      read_bytes_per_second: 0,
+      write_bytes_per_second: 0,
+      received_bytes_per_second: 1024,
+      sent_bytes_per_second: 2048,
+      tcp_connections: 18,
+      active_http_requests: 7,
+      queued_http_requests: 1,
+      max_http_requests: 42,
+      http_requests_per_second: 12.5,
+      http_avg_response_ms: 19,
+      inbound_connections: 8,
+      http_source: "haproxy",
+    },
+    history: [],
+    configuration: { server_name: "test" },
+    registrations: {
+      available: false,
+      truncated: false,
+      since: null,
+      invalid_lines: 0,
+      ips: [],
+      accounts: [],
+    },
+    diagnostics: [],
+  };
+  await writeFile(file, JSON.stringify(snapshot));
+
+  const obs = await f.call("/observability");
+  assert.equal(obs.status, 200);
+  assert.equal(obs.data.reloadAvailable, true);
+  assert.equal(obs.data.reloadConfigured, true);
+  assert.equal(obs.data.snapshot.metrics.active_http_requests, 7);
+  assert.equal(obs.data.snapshot.metrics.queued_http_requests, 1);
+  assert.equal(obs.data.snapshot.metrics.max_http_requests, 42);
+  assert.equal(obs.data.snapshot.metrics.http_requests_per_second, 12.5);
+  assert.equal(obs.data.snapshot.metrics.http_avg_response_ms, 19);
+  assert.equal(obs.data.snapshot.metrics.inbound_connections, 8);
+  assert.equal(obs.data.snapshot.metrics.http_source, "haproxy");
+
+  // Unconfirmed or unauthenticated reload must be rejected.
+  assert.equal((await f.call("/observability/reload", "POST", {})).status, 400);
+  assert.equal(
+    (await f.client()("/observability/reload", "POST", { confirm: true }))
+      .status,
+    401,
+  );
+
+  // Simulate tuwunel-observer polling and responding to server.reload.req.json.
+  let seenReq = null;
+  const responder = (async () => {
+    for (let i = 0; i < 100; i++) {
+      try {
+        seenReq = JSON.parse(await readFile(reqFile, "utf8"));
+        await writeFile(
+          resFile,
+          JSON.stringify({
+            id: seenReq.id,
+            ok: true,
+            at: Date.now(),
+            pid: 1,
+            actor: seenReq.actor,
+            message: "已向 tuwunel (PID 1) 发送 SIGUSR1 热重载信号并刷新配置快照",
+          }),
+        );
+        return;
+      } catch {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+  })();
+
+  const reloaded = await f.call("/observability/reload", "POST", {
+    confirm: true,
+  });
+  await responder;
+  assert.equal(reloaded.status, 200, JSON.stringify(reloaded.data));
+  assert.equal(reloaded.data.ok, true);
+  assert.equal(seenReq.homeserver, f.origin);
+  assert.equal(seenReq.serverName, "test");
+  assert.equal(seenReq.actor, "@admin:test");
+  assert.equal(reloaded.data.result.ok, true);
+
+  // Reload must be recorded in the audit log.
+  const audit = await f.call("/audit");
+  assert.equal(audit.status, 200);
+  assert.ok(
+    audit.data.entries.some(
+      (item) =>
+        item.action === "热重载服务器配置 (SIGUSR1)" &&
+        item.status === "success",
+    ),
+  );
 });
 
 test("room directory preserves pagination and retains rooms whose metadata is unavailable", async (t) => {

@@ -1,8 +1,8 @@
 # 服务器监测与注册 IP 审计
 
-「服务器监测」显示 Tuwunel 进程 RSS、CPU 使用率、磁盘读写速率、网络收发速率、线程数与已建立 TCP 连接，以及部署配置和注册审计。采集器 `tuwunel-observer` 用 Rust 编写，和面板一起包含在 `utoptop/tuwunel-admin:1.0`、`:1.5` 镜像内。面板无需 Docker socket，也不会执行任意系统命令。
+「服务器监测」显示 Tuwunel 进程 RSS、CPU 使用率、HTTP 活跃请求并发（支持 HAProxy 实时精确统计与进程入站套接字自动回退）、磁盘读写速率、网络收发速率、线程数与已建立 TCP 连接，以及部署配置、可选 SIGUSR1 配置热重载和注册审计。采集器 `tuwunel-observer` 用 Rust 编写，和面板一起包含在 `utoptop/tuwunel-admin:1.0`、`:1.5` 镜像内。面板无需 Docker socket，也不会执行任意系统命令。
 
-这些数据不在 Tuwunel 现有 HTTP 管理 API 中。只连接远程 Matrix API 时显示「未接入」，不会用面板容器的 CPU、内存冒充 Tuwunel。HTTP 活跃请求并发和内存总线带宽目前不可获取；TCP 连接、线程和网络带宽有明确独立标签。
+这些数据不在 Tuwunel 现有 HTTP 管理 API 中。只连接远程 Matrix API 时显示「未接入」，不会用面板容器的 CPU、内存冒充 Tuwunel。HTTP 活跃请求并发可通过本地 HAProxy 统计 CSV 精确采集在途请求、排队深度、历史峰值、吞吐速率与响应耗时，未配置时自动从 Tuwunel 进程的 `/proc/<pid>/fd` + `/proc/<pid>/net/{unix,tcp,tcp6}` 统计监听套接字入站活跃连接。
 
 ## Docker 部署
 
@@ -14,6 +14,8 @@
 [[observability.sources]]
 homeserver = "https://matrix.example.com"
 snapshot_file = "/app/observability/server.json"
+# 可选：开启页面一键热重载 Tuwunel 配置（需同步在 observer.toml 开启 allow_reload = true）
+allow_reload = false
 ```
 
 允许自定义服务器地址的部署可配置多个来源，按精确 homeserver 隔离；快照的 homeserver 与 server_name 均须匹配当前登录。相对路径以配置文件目录为准。部署者只能在配置文件中指定读取路径，网页无法修改。
@@ -33,6 +35,19 @@ snapshot_file = "/app/observability/server.json"
 配置视图只读展示挂载 TOML 文件中的已知非敏感字段，包括服务器、注册、请求大小、线程/数据库池/流并发参数。支持旧版平铺字段和新版 `global` 分组字段。使用字段白名单，令牌、密码、密钥及未知字段不进入快照。
 
 这是一份**文件配置快照**，不是生效配置的完整导出：默认值、环境变量覆盖和运行时改动不会凭空补齐。关闭某项采集只需从 `observer.toml` 删除 `tuwunel_config` 或 `registration_log` 字段。
+
+## 服务器配置热重载（SIGUSR1）
+
+如需在面板内一键热重载 Tuwunel 配置（无需挂载 Docker socket、不断开客户端连接）：
+
+1. 在 `observer.toml` 中设置 `allow_reload = true`（若使用 `cap_drop: [ALL]` 且采集器与 Tuwunel 同 UID，POSIX 允许同 UID 发送信号；若目标进程为 root，请保持同 UID 或授予最小 `KILL` 权限）。
+2. 在面板 `config.toml` 对应的 `[[observability.sources]]` 中设置 `allow_reload = true`，并将 `tuwunel-admin` 的 `./observability:/app/observability` 挂载移除 `:ro`（其余容器根目录仍保持 `read_only: true`）。
+3. 点击页面「热重载配置」并确认后，采集器会先核验目标 PID 进程名与 `tuwunel.toml` 语法合法性，再发送 `SIGUSR1`，随后立即刷新配置快照并记入操作审计。修改 `server_name`、监听地址/端口、媒体存储后端或 `http.request_timeout` 等非热更新字段仍需重启容器。
+
+## HTTP 活跃请求并发
+
+- **HAProxy 精确模式**：在 `observer.toml` 中配置内网只读 `haproxy_stats_url = "http://127.0.0.1:8888/;csv;norefresh"`、可选 `haproxy_stats_auth`（建议 `chmod 600 observer.toml`，凭据绝不写入快照或日志）以及 `haproxy_backends = ["..."]`，可实时采集在途并发（`scur`）、排队数（`qcur`）、历史峰值（`smax`）、请求速率（req/s）与平均响应耗时（`rtime`）。
+- **零配置自动回退**：未配置 HAProxy 或统计接口暂不可达时，自动统计目标 Tuwunel 进程自身监听的 Unix / TCP 套接字的已建立入站连接，并在界面明确标注数据来源。
 
 ## 注册来源与重复失败 IP
 

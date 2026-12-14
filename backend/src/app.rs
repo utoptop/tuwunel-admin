@@ -393,6 +393,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/media/jobs/cancel", post(crate::media_jobs::cancel))
         .route("/api/observability", get(crate::observability::read))
+        .route(
+            "/api/observability/reload",
+            post(crate::observability::reload),
+        )
         .route("/api/user-rooms", post(crate::workspace::user_rooms))
         .route("/api/directory", post(crate::bridges::directory))
         .route("/api/bridges/preview", post(crate::bridges::preview))

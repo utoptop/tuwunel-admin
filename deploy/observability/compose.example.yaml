@@ -21,4 +21,5 @@ services:
       - ./observability:/observability
   tuwunel-admin:
     volumes:
+      # 仅监控时可保持 :ro；启用热重载（allow_reload = true）时去掉 :ro，使面板可写入重载指令文件
       - ./observability:/app/observability:ro
