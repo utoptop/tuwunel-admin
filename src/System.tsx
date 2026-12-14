@@ -11,6 +11,7 @@ import {
   Globe2,
   HardDrive,
   LoaderCircle,
+  MessageSquareOff,
   Play,
   Plus,
   Search,
@@ -469,18 +470,23 @@ export function TasksPage({
   }, [upstream.data]);
 
   useEffect(() => {
-    if (!overview?.policy?.running) return;
+    if (!overview?.policy?.running && !overview?.historyPolicy?.running) return;
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [overview?.policy?.running]);
+  }, [overview?.policy?.running, overview?.historyPolicy?.running]);
 
   const policy = overview?.policy;
+  const historyPolicy = overview?.historyPolicy;
   const mediaJobs = overview?.mediaJobs || [];
   const bridgeJobs = overview?.bridgeJobs || [];
   const scheduled = upstream.data?.scheduled_tasks || [];
   const elapsedSec =
     policy?.running && policy?.runningSince
       ? Math.max(0, Math.floor((nowMs - policy.runningSince) / 1000))
+      : 0;
+  const historyElapsedSec =
+    historyPolicy?.running && historyPolicy?.runningSince
+      ? Math.max(0, Math.floor((nowMs - historyPolicy.runningSince) / 1000))
       : 0;
 
   return (
@@ -512,6 +518,18 @@ export function TasksPage({
                 ? policy?.lastResult?.ok === false
                   ? "上次失败"
                   : "已启用"
+                : "未启用"}
+          </strong>
+        </div>
+        <div className="summary-pill">
+          <span>消息历史保留</span>
+          <strong>
+            {historyPolicy?.running
+              ? `清理中 (${historyElapsedSec}s)`
+              : historyPolicy?.enabled
+                ? historyPolicy?.lastResult?.ok === false
+                  ? "上次异常"
+                  : `保留 ${historyPolicy.retentionDays} 天`
                 : "未启用"}
           </strong>
         </div>
@@ -652,6 +670,135 @@ export function TasksPage({
                 )}
                 {!policy.running && policy.lastResult?.error && (
                   <ErrorBox error={policy.lastResult.error} />
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      </Panel>
+
+      <Panel
+        title="消息历史保留调度"
+        subtitle="按全服 / 指定房间 / 排除房间范围清理过期历史消息，始终保留房间状态事件"
+        action={
+          <div className="actions">
+            {historyPolicy?.running && (
+              <Button
+                kind="danger-soft"
+                onClick={async () => {
+                  setActionError("");
+                  try {
+                    await request("/history-policy/cancel", "POST", {});
+                    toast("已发出停止消息历史清理信号", "info");
+                    notifyTasks();
+                    notifyAudit();
+                    onReloadOverview();
+                  } catch (e) {
+                    setActionError((e as Error).message);
+                  }
+                }}
+              >
+                <StopCircle size={14} />
+                停止清理
+              </Button>
+            )}
+            {historyPolicy?.homeserver && !historyPolicy?.running && (
+              <Button
+                onClick={() =>
+                  operate({
+                    title: "后台执行消息历史清理",
+                    description:
+                      "立即在后台异步按已保存的消息保留策略清理过期聊天消息，不阻塞当前界面操作。",
+                    danger: true,
+                    submitLabel: "挂起至后台执行",
+                    run: async () => {
+                      const res = await request("/history-policy/run", "POST", {
+                        confirm: true,
+                        background: true,
+                      });
+                      notifyTasks();
+                      notifyAudit();
+                      onReloadOverview();
+                      toast("消息历史清理已挂起至后台执行", "success");
+                      return res;
+                    },
+                  })
+                }
+              >
+                <Play size={14} />
+                立即后台执行
+              </Button>
+            )}
+            <Button
+              kind="text"
+              onClick={() => navigate("rooms", "retention")}
+            >
+              策略配置
+              <ArrowRight size={14} />
+            </Button>
+          </div>
+        }
+      >
+        <div className="panel-body">
+          {!historyPolicy ? (
+            <Loading />
+          ) : (
+            <div className="task-policy-row">
+              <span
+                className={`job-state-icon ${historyPolicy.running ? "running" : historyPolicy.lastResult?.ok === false ? "partial" : historyPolicy.enabled ? "complete" : ""}`}
+              >
+                {historyPolicy.running ? (
+                  <LoaderCircle size={18} className="spin" />
+                ) : historyPolicy.lastResult?.ok === false ? (
+                  <AlertCircle size={18} />
+                ) : (
+                  <MessageSquareOff size={18} />
+                )}
+              </span>
+              <div className="task-policy-copy">
+                <div className="inline">
+                  <strong>
+                    {historyPolicy.running
+                      ? "正在后台执行消息历史保留清理"
+                      : historyPolicy.enabled
+                        ? `定时保留 ${historyPolicy.retentionDays} 天（每 ${historyPolicy.intervalHours} 小时）`
+                        : "消息历史定时保留未启用"}
+                  </strong>
+                  <Badge
+                    tone={
+                      historyPolicy.running
+                        ? "amber"
+                        : historyPolicy.lastResult?.ok === false
+                          ? "red"
+                          : historyPolicy.enabled
+                            ? "green"
+                            : ""
+                    }
+                  >
+                    {historyPolicy.running
+                      ? `已运行 ${historyElapsedSec}s`
+                      : historyPolicy.lastResult?.ok === false
+                        ? "最近执行有异常"
+                        : historyPolicy.enabled
+                          ? "正常"
+                          : "未启用"}
+                  </Badge>
+                </div>
+                <small>
+                  {historyPolicy.running
+                    ? `${historyPolicy.stage || "执行中…"}${historyPolicy.liveCounts?.totalRooms ? ` · 已处理 ${historyPolicy.liveCounts.processed ?? 0}/${historyPolicy.liveCounts.totalRooms}` : ""}`
+                    : `上次执行：${fmtDate(historyPolicy.lastRun)} · 下次计划：${historyPolicy.enabled ? fmtDate(historyPolicy.nextRun) : "未启用"}`}
+                </small>
+                {!historyPolicy.running && historyPolicy.lastResult?.ok && (
+                  <small className="num">
+                    上次清理：{historyPolicy.lastResult.counts?.purgedRooms ?? 0}{" "}
+                    个房间 · 跳过{" "}
+                    {historyPolicy.lastResult.counts?.skippedRooms ?? 0} 个 · 耗时{" "}
+                    {fmtDuration(historyPolicy.lastResult.durationMs)}
+                  </small>
+                )}
+                {!historyPolicy.running && historyPolicy.lastResult?.error && (
+                  <ErrorBox error={historyPolicy.lastResult.error} />
                 )}
               </div>
             </div>

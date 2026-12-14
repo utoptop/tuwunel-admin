@@ -1,8 +1,9 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Avatar from "./Avatar";
 import { MediaCleanup } from "./MediaJobs";
 import { useInfinite, InfiniteEnd } from "./infinite";
 import { BridgeCleanup, BridgeJobs } from "./BridgeCleanup";
+import { HistoryPolicyPanel } from "./HistoryPolicy";
 import {
   ArrowUpRight,
   ChevronRight,
@@ -1109,13 +1110,30 @@ function UserDetail({
 export function RoomsPage({
   operate,
   session,
+  navigate,
 }: {
   operate: Operate;
   session: Session;
+  navigate: (page: string, subtab?: string) => void;
 }) {
+  const [tab, setTab] = useState(
+    () => sessionStorage.getItem("rooms_tab") || "list",
+  );
   const [search, setSearch] = useState(""),
     [query, setQuery] = useState(""),
     [selected, setSelected] = useState("");
+  useEffect(() => {
+    sessionStorage.removeItem("rooms_tab");
+    const onTab = (e: Event) => {
+      const target = (e as CustomEvent<string>).detail;
+      if (target && ["list", "retention"].includes(target)) {
+        setTab(target);
+        sessionStorage.removeItem("rooms_tab");
+      }
+    };
+    window.addEventListener("rooms-tab", onTab);
+    return () => window.removeEventListener("rooms-tab", onTab);
+  }, []);
   const result = useInfinite(
     (from) => request("/rooms", "POST", { from, search: query }),
     "rooms",
@@ -1127,13 +1145,37 @@ export function RoomsPage({
     <>
       <PageTitle
         title="房间管理"
-        description="查看房间成员、可见性、加密状态与媒体资源，维护会话空间。"
+        description="查看房间成员、可见性、加密状态与媒体资源，配置消息历史保留策略。"
       >
-        <Refresh
-          onClick={result.reload}
-          busy={result.loading && Boolean(result.data)}
-        />
+        {tab === "list" && (
+          <Refresh
+            onClick={result.reload}
+            busy={result.loading && Boolean(result.data)}
+          />
+        )}
       </PageTitle>
+      <div className="tabs page-tabs">
+        {[
+          ["list", "房间列表"],
+          ["retention", "消息保留"],
+        ].map(([key, title]) => (
+          <button
+            key={key}
+            className={tab === key ? "active" : ""}
+            onClick={() => setTab(key)}
+          >
+            {title}
+          </button>
+        ))}
+      </div>
+      {tab === "retention" ? (
+        <HistoryPolicyPanel
+          operate={operate}
+          session={session}
+          navigate={navigate}
+        />
+      ) : (
+        <>
       <Panel>
         <div className="toolbar">
           <form
@@ -1277,6 +1319,8 @@ export function RoomsPage({
             if (changed) result.reload();
           }}
         />
+      )}
+        </>
       )}
     </>
   );

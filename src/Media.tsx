@@ -4,10 +4,13 @@ import {
   HardDrive,
   KeyRound,
   LoaderCircle,
+  MessageSquareOff,
   Play,
+  Plus,
   Save,
   Search,
   ShieldCheck,
+  Sparkles,
   StopCircle,
   Trash2,
 } from "lucide-react";
@@ -45,9 +48,11 @@ import { useInfinite, InfiniteEnd } from "./infinite";
 export function MediaPage({
   operate,
   session,
+  navigate,
 }: {
   operate: Operate;
   session?: Session;
+  navigate?: (page: string, subtab?: string) => void;
 }) {
   const initialPolicyAuth =
     new URLSearchParams(location.search).get("policy_auth") || "";
@@ -296,6 +301,7 @@ export function MediaPage({
         <Lifecycle
           operate={operate}
           session={session}
+          navigate={navigate}
           policyAuth={policyAuth}
           clearPolicyAuth={() => setPolicyAuth("")}
         />
@@ -495,14 +501,131 @@ const POLICY_AUTH_MESSAGES: Record<string, string> = {
   expired: "OIDC 后台凭据授权已取消或超时，请重新发起授权。",
   failed: "OIDC 后台凭据授权失败，请检查服务器 OIDC 配置后重试。",
 };
+type SizeUnit = "B" | "MB" | "GB";
+type RuleDraft = {
+  key: string;
+  sizeNum: number | "";
+  unit: SizeUnit;
+  days: number | "";
+  label: string;
+};
+
+const UNIT_FACTOR: Record<SizeUnit, number> = {
+  B: 1,
+  MB: 1024 * 1024,
+  GB: 1024 * 1024 * 1024,
+};
+
+const SIZE_PRESETS: [number, SizeUnit, string][] = [
+  [0, "MB", "不限"],
+  [10, "MB", "10 MB"],
+  [50, "MB", "50 MB"],
+  [100, "MB", "100 MB"],
+  [300, "MB", "300 MB"],
+  [500, "MB", "500 MB"],
+  [1, "GB", "1 GB"],
+];
+
+let ruleSeq = 1;
+const nextRuleKey = () => `tier-${ruleSeq++}`;
+
+function splitSize(rawBytes: number): { sizeNum: number; unit: SizeUnit } {
+  if (!rawBytes || rawBytes <= 0) return { sizeNum: 0, unit: "MB" };
+  if (rawBytes % UNIT_FACTOR.GB === 0) {
+    return { sizeNum: rawBytes / UNIT_FACTOR.GB, unit: "GB" };
+  }
+  if (rawBytes % UNIT_FACTOR.MB === 0) {
+    return { sizeNum: rawBytes / UNIT_FACTOR.MB, unit: "MB" };
+  }
+  return { sizeNum: rawBytes, unit: "B" };
+}
+
+function toRuleDrafts(value: Data): RuleDraft[] {
+  const raw: Data[] =
+    Array.isArray(value.localRules) && value.localRules.length > 0
+      ? value.localRules
+      : [
+          {
+            sizeGt: Number(value.sizeGt || 0),
+            days: Number(value.localDays || 90),
+            label: "",
+          },
+        ];
+  return raw.map((r) => {
+    const { sizeNum, unit } = splitSize(Number(r.sizeGt || 0));
+    return {
+      key: nextRuleKey(),
+      sizeNum,
+      unit,
+      days: Number(r.days || 90),
+      label: String(r.label || ""),
+    };
+  });
+}
+
+function draftToBytes(r: RuleDraft): number {
+  const n = Number(r.sizeNum);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.round(n * UNIT_FACTOR[r.unit]);
+}
+
+function fmtTierSize(sizeGt: number): string {
+  if (!sizeGt || sizeGt <= 0) return "全部文件";
+  return `> ${bytes(sizeGt)}`;
+}
+
+function validateRuleDrafts(drafts: RuleDraft[]): {
+  normalized: { sizeGt: number; days: number; label: string }[];
+  error: string;
+} {
+  if (!drafts.length) {
+    return { normalized: [], error: "请至少保留一条本地媒体大小档位规则。" };
+  }
+  const parsed: { sizeGt: number; days: number; label: string }[] = [];
+  const seen = new Set<number>();
+  for (const d of drafts) {
+    const days = Number(d.days);
+    const sizeNum = d.sizeNum === "" ? 0 : Number(d.sizeNum);
+    if (!Number.isFinite(sizeNum) || sizeNum < 0) {
+      return { normalized: [], error: "文件大小阈值必须为大于等于 0 的有效数字。" };
+    }
+    if (!Number.isInteger(days) || days < 1) {
+      return { normalized: [], error: "每档保留天数必须为大于等于 1 的整数。" };
+    }
+    const sizeGt = draftToBytes(d);
+    if (seen.has(sizeGt)) {
+      return {
+        normalized: [],
+        error: `存在重复的文件大小档位（${fmtTierSize(sizeGt)}），请修改或合并。`,
+      };
+    }
+    seen.add(sizeGt);
+    parsed.push({ sizeGt, days, label: d.label.trim() });
+  }
+  parsed.sort((a, b) => b.sizeGt - a.sizeGt);
+  for (let i = 0; i + 1 < parsed.length; i++) {
+    const larger = parsed[i];
+    const smaller = parsed[i + 1];
+    if (larger.days >= smaller.days) {
+      return {
+        normalized: parsed,
+        error: `规则冲突：${fmtTierSize(larger.sizeGt)}（${larger.days} 天）的保留天数必须小于 ${fmtTierSize(smaller.sizeGt)}（${smaller.days} 天），否则大文件会被较小档位提前覆盖清理。`,
+      };
+    }
+  }
+  return { normalized: parsed, error: "" };
+}
+
 function Lifecycle({
   operate,
   session,
+  navigate,
   policyAuth,
   clearPolicyAuth,
 }: {
   operate: Operate;
   session?: Session;
+  navigate?: (page: string, subtab?: string) => void;
   policyAuth: string;
   clearPolicyAuth: () => void;
 }) {
@@ -625,6 +748,7 @@ function Lifecycle({
               current.remoteDays,
               current.intervalHours,
               current.sizeGt,
+              current.localRules,
               current.keepProfiles,
               current.cleanLocal,
               current.cleanRemote,
@@ -642,6 +766,7 @@ function Lifecycle({
               result.reload();
             }}
             operate={operate}
+            navigate={navigate}
           />
         )
       )}
@@ -654,23 +779,93 @@ function PolicyForm({
   onUpdate,
   reload,
   operate,
+  navigate,
 }: {
   value: Data;
   oauthSupported: boolean;
   onUpdate: (next: Data) => void;
   reload: () => void;
   operate: Operate;
+  navigate?: (page: string, subtab?: string) => void;
 }) {
   const [form, setForm] = useState<Data>({
       ...value,
       cleanLocal: value.cleanLocal !== false,
       cleanRemote: value.cleanRemote !== false,
     }),
+    [rules, setRules] = useState<RuleDraft[]>(() => toRuleDrafts(value)),
     [token, setToken] = useState(""),
     [authBusy, setAuthBusy] = useState(false),
     [authError, setAuthError] = useState("");
   const set = (key: string, value: any) =>
     setForm((f) => ({ ...f, [key]: value }));
+  const updateRule = (key: string, patch: Partial<RuleDraft>) =>
+    setRules((prev) =>
+      prev.map((r) => (r.key === key ? { ...r, ...patch } : r)),
+    );
+  const removeRule = (key: string) =>
+    setRules((prev) => (prev.length > 1 ? prev.filter((r) => r.key !== key) : prev));
+  const addRule = () => {
+    if (rules.length >= 8) return;
+    const currentBytes = rules.map(draftToBytes);
+    const maxBytes = Math.max(0, ...currentBytes);
+    const minDays = Math.min(...rules.map((r) => Number(r.days) || 90));
+    const suggestedSize =
+      maxBytes === 0
+        ? { sizeNum: 300, unit: "MB" as SizeUnit }
+        : maxBytes < 300 * UNIT_FACTOR.MB
+          ? { sizeNum: 300, unit: "MB" as SizeUnit }
+          : {
+              sizeNum: Math.min(10, Math.max(1, Math.ceil((maxBytes / UNIT_FACTOR.GB) * 2))),
+              unit: "GB" as SizeUnit,
+            };
+    const suggestedDays = Math.max(1, Math.min(7, minDays - 1));
+    setRules((prev) => [
+      {
+        key: nextRuleKey(),
+        sizeNum: suggestedSize.sizeNum,
+        unit: suggestedSize.unit,
+        days: suggestedDays,
+        label: "",
+      },
+      ...prev,
+    ]);
+  };
+  const applyRecommendedTiers = () => {
+    setRules([
+      {
+        key: nextRuleKey(),
+        sizeNum: 300,
+        unit: "MB",
+        days: 7,
+        label: "大视频/大文件",
+      },
+      {
+        key: nextRuleKey(),
+        sizeNum: 50,
+        unit: "MB",
+        days: 30,
+        label: "中大文件",
+      },
+      {
+        key: nextRuleKey(),
+        sizeNum: 0,
+        unit: "MB",
+        days: 90,
+        label: "常规小文件",
+      },
+    ]);
+  };
+  const tierCheck = form.cleanLocal
+    ? validateRuleDrafts(rules)
+    : {
+        normalized: rules.map((r) => ({
+          sizeGt: draftToBytes(r),
+          days: Math.max(1, Number(r.days) || 90),
+          label: r.label.trim(),
+        })),
+        error: "",
+      };
   const credentialType = value.credentialType || (value.hasCredential ? "token" : "none");
   const tokenExpired = Boolean(
     value.lastResult &&
@@ -690,11 +885,14 @@ function PolicyForm({
       setAuthBusy(false);
     }
   };
+  const localSummary = tierCheck.normalized
+    .map((r) => `${fmtTierSize(r.sizeGt)} 保留 ${r.days} 天`)
+    .join("；");
   return (
     <div className="policy-grid">
       <Panel
         title="媒体保留策略"
-        subtitle="计划由本管理系统执行，需保持容器运行"
+        subtitle="支持按文件大小自由增删多档生命周期，自动从大到小依次清理"
         action={
           <Badge
             tone={
@@ -720,19 +918,26 @@ function PolicyForm({
         <form
           onSubmit={(e) => {
             e.preventDefault();
+            const checked = validateRuleDrafts(rules);
+            if (form.cleanLocal && checked.error) return;
+            const localRules = checked.normalized.length
+              ? checked.normalized
+              : [{ sizeGt: 0, days: 90, label: "" }];
+            const base = localRules[localRules.length - 1];
             operate({
               title: "保存媒体生命周期策略",
               description: form.enabled
-                ? `启用自动删除：${form.cleanLocal ? `本地媒体保留 ${form.localDays} 天` : "不清理本地媒体"}，${form.cleanRemote ? `远程缓存保留 ${form.remoteDays} 天` : "不清理远程缓存"}，每 ${form.intervalHours} 小时执行。首次执行在一个间隔后。`
-                : "暂停自动媒体清理。",
+                ? `启用自动删除：${form.cleanLocal ? `本地分级（${localSummary}）` : "不清理本地媒体"}，${form.cleanRemote ? `远程缓存保留 ${form.remoteDays} 天` : "不清理远程缓存"}，每 ${form.intervalHours} 小时执行。首次执行在一个间隔后。`
+                : "暂停自动媒体清理（已编辑的分级配置仍会保存）。",
               danger: form.enabled,
               run: async () => {
                 const saved = await request("/policy", "PUT", {
                   enabled: form.enabled,
-                  localDays: form.localDays,
+                  localDays: base.days,
                   remoteDays: form.remoteDays,
                   intervalHours: form.intervalHours,
-                  sizeGt: form.sizeGt,
+                  sizeGt: base.sizeGt,
+                  localRules,
                   keepProfiles: form.keepProfiles,
                   cleanLocal: form.cleanLocal,
                   cleanRemote: form.cleanRemote,
@@ -740,6 +945,7 @@ function PolicyForm({
                   confirm: true,
                 });
                 onUpdate(saved);
+                toast("媒体生命周期策略已保存", "success");
                 return saved;
               },
               onDone: () => {
@@ -771,57 +977,216 @@ function PolicyForm({
                 onChange={(e) => set("enabled", e.target.checked)}
               />
             </label>
+
             <div className="form-grid">
-              {[
-                ["localDays", "本地媒体保留（天）"],
-                ["remoteDays", "远程缓存保留（天）"],
-                ["intervalHours", "执行间隔（小时）"],
-                ["sizeGt", "本地文件最小大小（字节）"],
-              ].map(([key, label]) => (
-                <label className="field" key={key}>
-                  <span>{label}</span>
-                  <input
-                    type="number"
-                    min={key === "sizeGt" ? 0 : 1}
-                    step="1"
-                    required
-                    value={form[key]}
-                    onChange={(e) =>
-                      set(
-                        key,
-                        e.target.value === "" ? "" : Number(e.target.value),
-                      )
-                    }
-                  />
-                  {key === "sizeGt" && (
-                    <div className="preset-row">
-                      <small className="num">
-                        {Number(form.sizeGt) > 0
-                          ? `约 ${bytes(Number(form.sizeGt))}`
-                          : "不限大小（清理全部到期文件）"}
-                      </small>
-                      <div className="preset-chips">
-                        {[
-                          [0, "不限"],
-                          [1048576, "1 MB"],
-                          [10485760, "10 MB"],
-                          [52428800, "50 MB"],
-                        ].map(([v, text]) => (
-                          <button
-                            type="button"
-                            key={String(v)}
-                            className={Number(form.sizeGt) === v ? "active" : ""}
-                            onClick={() => set("sizeGt", v)}
-                          >
-                            {text}
-                          </button>
-                        ))}
+              <label className="field">
+                <span>远程缓存保留（天）</span>
+                <input
+                  type="number"
+                  min={1}
+                  step="1"
+                  required
+                  value={form.remoteDays}
+                  onChange={(e) =>
+                    set(
+                      "remoteDays",
+                      e.target.value === "" ? "" : Number(e.target.value),
+                    )
+                  }
+                />
+                <small>远程媒体缓存仅支持按天数统一清理</small>
+              </label>
+              <label className="field">
+                <span>执行间隔（小时）</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={8760}
+                  step="1"
+                  required
+                  value={form.intervalHours}
+                  onChange={(e) =>
+                    set(
+                      "intervalHours",
+                      e.target.value === "" ? "" : Number(e.target.value),
+                    )
+                  }
+                />
+                <small>定时调度周期（1–8760 小时）</small>
+              </label>
+            </div>
+
+            <div className="tier-section">
+              <div className="tier-section-head">
+                <div>
+                  <strong>本地媒体大小分级规则（{rules.length}/8 档）</strong>
+                  <small>
+                    可按文件大小自由增删多档；较大文件设置更短保留天数，调度器自动按大小降序执行。
+                  </small>
+                </div>
+                <div className="actions">
+                  <Button
+                    kind="text"
+                    disabled={value.running}
+                    title="填入示例：>300 MB 7天 / >50 MB 30天 / 小文件 90天"
+                    onClick={applyRecommendedTiers}
+                  >
+                    <Sparkles size={13} />
+                    推荐分级
+                  </Button>
+                  <Button
+                    disabled={rules.length >= 8 || value.running}
+                    onClick={addRule}
+                  >
+                    <Plus size={14} />
+                    添加档位
+                  </Button>
+                </div>
+              </div>
+
+              <div className="tier-list">
+                {rules.map((rule, idx) => {
+                  const computedBytes = draftToBytes(rule);
+                  return (
+                    <div className="tier-card" key={rule.key}>
+                      <div className="tier-card-head">
+                        <span className="tier-index num">档位 {idx + 1}</span>
+                        <Badge tone={computedBytes > 0 ? "indigo" : ""}>
+                          {fmtTierSize(computedBytes)} · 保留{" "}
+                          {rule.days || "—"} 天
+                        </Badge>
+                        <div className="toolbar-spacer" />
+                        <Button
+                          kind="icon"
+                          title={
+                            rules.length <= 1 ? "至少保留 1 个档位" : "删除此档位"
+                          }
+                          disabled={rules.length <= 1 || value.running}
+                          onClick={() => removeRule(rule.key)}
+                        >
+                          <Trash2 size={14} />
+                        </Button>
+                      </div>
+                      <div className="tier-inputs">
+                        <label className="field">
+                          <span>文件大于（0 表示不限）</span>
+                          <div className="size-input-group">
+                            <input
+                              type="number"
+                              min={0}
+                              step={rule.unit === "B" ? "1" : "any"}
+                              value={rule.sizeNum}
+                              onChange={(e) =>
+                                updateRule(rule.key, {
+                                  sizeNum:
+                                    e.target.value === ""
+                                      ? ""
+                                      : Number(e.target.value),
+                                })
+                              }
+                            />
+                            <select
+                              aria-label="文件大小单位"
+                              value={rule.unit}
+                              onChange={(e) =>
+                                updateRule(rule.key, {
+                                  unit: e.target.value as SizeUnit,
+                                })
+                              }
+                            >
+                              <option value="MB">MB</option>
+                              <option value="GB">GB</option>
+                              <option value="B">字节 (B)</option>
+                            </select>
+                          </div>
+                        </label>
+                        <label className="field">
+                          <span>保留天数</span>
+                          <input
+                            type="number"
+                            min={1}
+                            step="1"
+                            required
+                            value={rule.days}
+                            onChange={(e) =>
+                              updateRule(rule.key, {
+                                days:
+                                  e.target.value === ""
+                                    ? ""
+                                    : Number(e.target.value),
+                              })
+                            }
+                          />
+                        </label>
+                        <label className="field">
+                          <span>备注（可选）</span>
+                          <input
+                            type="text"
+                            maxLength={64}
+                            placeholder={
+                              computedBytes === 0 ? "如：常规小文件" : "如：大视频"
+                            }
+                            value={rule.label}
+                            onChange={(e) =>
+                              updateRule(rule.key, { label: e.target.value })
+                            }
+                          />
+                        </label>
+                      </div>
+                      <div className="preset-row">
+                        <small className="num">
+                          {computedBytes > 0
+                            ? `精确阈值：${computedBytes.toLocaleString()} B`
+                            : "兜底档位：匹配全部本地到期文件"}
+                        </small>
+                        <div className="preset-chips">
+                          {SIZE_PRESETS.map(([num, unit, text]) => {
+                            const presetBytes = Math.round(
+                              num * UNIT_FACTOR[unit],
+                            );
+                            return (
+                              <button
+                                type="button"
+                                key={text}
+                                className={
+                                  computedBytes === presetBytes ? "active" : ""
+                                }
+                                onClick={() =>
+                                  updateRule(rule.key, {
+                                    sizeNum: num,
+                                    unit,
+                                  })
+                                }
+                              >
+                                {text}
+                              </button>
+                            );
+                          })}
+                        </div>
                       </div>
                     </div>
-                  )}
-                </label>
-              ))}
+                  );
+                })}
+              </div>
+
+              {tierCheck.error ? (
+                <ErrorBox error={tierCheck.error} />
+              ) : (
+                form.cleanLocal &&
+                tierCheck.normalized.length > 1 && (
+                  <p className="tier-order-note">
+                    实际执行顺序：
+                    {tierCheck.normalized
+                      .map(
+                        (r, i) =>
+                          `${i + 1}. ${fmtTierSize(r.sizeGt)}（保留 ${r.days} 天）`,
+                      )
+                      .join(" → ")}
+                  </p>
+                )
+              )}
             </div>
+
             {form.enabled && !form.cleanLocal && !form.cleanRemote && (
               <ErrorBox error="启用自动清理时，请至少勾选「清理本地到期媒体」或「清理远程媒体缓存」之一。" />
             )}
@@ -831,7 +1196,7 @@ function PolicyForm({
                 checked={form.cleanLocal}
                 onChange={(e) => set("cleanLocal", e.target.checked)}
               />
-              <span>清理本地到期媒体（按上方本地保留天数与最小大小）</span>
+              <span>清理本地到期媒体（按上方多档大小规则从大到小依次执行）</span>
             </label>
             <label className="field check-field">
               <input
@@ -963,6 +1328,7 @@ function PolicyForm({
               kind="primary"
               disabled={
                 value.running ||
+                Boolean(form.cleanLocal && tierCheck.error) ||
                 (form.enabled && !form.cleanLocal && !form.cleanRemote)
               }
             >
@@ -1019,6 +1385,17 @@ function PolicyForm({
           >
             查看官方 API 文档 ↗
           </a>
+          {navigate && (
+            <div className="info-card-cta">
+              <Button
+                kind="text"
+                onClick={() => navigate("rooms", "retention")}
+              >
+                <MessageSquareOff size={14} />
+                需要清理过期聊天消息？前往消息保留策略 →
+              </Button>
+            </div>
+          )}
         </div>
         <Panel title="运行状态">
           <div className="panel-body metadata">
@@ -1077,10 +1454,26 @@ function PolicyForm({
                     value.lastResult.counts.purgeRemote !== undefined) && (
                     <>
                       <span>清理数量</span>
-                      <strong>
-                        本地 {value.lastResult.counts.deleteOldMedia ?? 0} 个 ·
-                        远程缓存 {value.lastResult.counts.purgeRemote ?? 0} 个
-                      </strong>
+                      <div>
+                        <strong>
+                          本地 {value.lastResult.counts.deleteOldMedia ?? 0} 个 ·
+                          远程缓存 {value.lastResult.counts.purgeRemote ?? 0} 个
+                        </strong>
+                        {Array.isArray(value.lastResult.counts.localTiers) &&
+                          value.lastResult.counts.localTiers.length > 1 && (
+                            <div className="tier-breakdown">
+                              {value.lastResult.counts.localTiers.map(
+                                (t: Data, i: number) => (
+                                  <small className="num" key={i}>
+                                    {t.label ? `${t.label} · ` : ""}
+                                    {fmtTierSize(t.sizeGt)}（{t.days}天）：
+                                    {t.deleted ?? 0} 个
+                                  </small>
+                                ),
+                              )}
+                            </div>
+                          )}
+                      </div>
                     </>
                   )}
                 {value.lastResult.error && (

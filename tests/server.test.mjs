@@ -50,7 +50,59 @@ async function fake(t) {
       "/_synapse/admin/v2/users/@admin:test"
     )
       return send({ name: "@admin:test", admin: isAdmin });
-    if (url.pathname.endsWith("/media/delete")) return send({ total: 3 });
+    if (url.pathname.endsWith("/media/delete")) {
+      const gt = Number(url.searchParams.get("size_gt") || 0);
+      return send({
+        total:
+          gt >= 300 * 1024 * 1024
+            ? 2
+            : gt >= 50 * 1024 * 1024
+              ? 5
+              : gt === 0
+                ? 11
+                : 3,
+      });
+    }
+    if (url.pathname === "/_synapse/admin/v1/rooms") {
+      const from = Number(url.searchParams.get("from") || 0);
+      const pages = [
+        {
+          rooms: [
+            { room_id: "!alpha:test", name: "Alpha" },
+            { room_id: "!keep:test", name: "Protected" },
+          ],
+          next_batch: 2,
+          total_rooms: 3,
+        },
+        {
+          rooms: [{ room_id: "!empty:test", name: "No Old Messages" }],
+          total_rooms: 3,
+        },
+      ];
+      return send(from === 0 ? pages[0] : pages[1]);
+    }
+    const purgeMatch = decodeURIComponent(url.pathname).match(
+      /^\/_synapse\/admin\/v1\/purge_history\/([^/]+)$/,
+    );
+    if (purgeMatch && req.method === "POST") {
+      const roomId = purgeMatch[1];
+      if (roomId === "!empty:test") {
+        return send(
+          {
+            errcode: "M_NOT_FOUND",
+            error: "No event found before the given timestamp",
+          },
+          404,
+        );
+      }
+      return send({ purge_id: `purge-${roomId}` });
+    }
+    const statusMatch = decodeURIComponent(url.pathname).match(
+      /^\/_synapse\/admin\/v1\/purge_history_status\/([^/]+)$/,
+    );
+    if (statusMatch) {
+      return send({ status: "complete" });
+    }
     if (url.pathname.endsWith("/purge_media_cache")) {
       if (slowRemoteMs > 0) {
         await new Promise((r) => setTimeout(r, slowRemoteMs));
@@ -597,4 +649,181 @@ test("background policy sweep can be cancelled, records history, and serves smar
   assert.equal(pol.lastResult.ok, false);
   assert.ok(Array.isArray(pol.history) && pol.history.length >= 1);
   assert.equal(pol.history[0].canceled, true);
+});
+test("tiered local media lifecycle sorts descending, rejects conflicts, and runs each size tier", async (t) => {
+  const f = await fixture(t);
+  await f.call("/login", "POST", { accessToken: "test" });
+
+  // Conflicting retention (larger file tier kept longer than smaller tier) must fail.
+  const bad = await f.call("/policy", "PUT", {
+    ...policy,
+    schedulerToken: "scheduler",
+    localRules: [
+      { sizeGt: 300 * 1024 * 1024, days: 45, label: "大文件" },
+      { sizeGt: 0, days: 30, label: "小文件" },
+    ],
+  });
+  assert.equal(bad.status, 400);
+
+  // Duplicate size threshold must fail.
+  const dup = await f.call("/policy", "PUT", {
+    ...policy,
+    schedulerToken: "scheduler",
+    localRules: [
+      { sizeGt: 50 * 1024 * 1024, days: 7 },
+      { sizeGt: 50 * 1024 * 1024, days: 30 },
+    ],
+  });
+  assert.equal(dup.status, 400);
+
+  // Unsorted valid 3-tier policy should auto-sort descending and execute largest-first.
+  const saved = await f.call("/policy", "PUT", {
+    ...policy,
+    schedulerToken: "scheduler",
+    cleanRemote: false,
+    localRules: [
+      { sizeGt: 0, days: 90, label: "小文件" },
+      { sizeGt: 300 * 1024 * 1024, days: 7, label: "超大视频" },
+      { sizeGt: 50 * 1024 * 1024, days: 30, label: "中大文件" },
+    ],
+  });
+  assert.equal(saved.status, 200, JSON.stringify(saved.data));
+  assert.deepEqual(
+    saved.data.localRules.map((r) => [r.sizeGt, r.days]),
+    [
+      [300 * 1024 * 1024, 7],
+      [50 * 1024 * 1024, 30],
+      [0, 90],
+    ],
+  );
+
+  f.upstream.calls.length = 0;
+  const ran = await f.call("/policy/run", "POST", { confirm: true });
+  assert.equal(ran.status, 200, JSON.stringify(ran.data));
+  assert.equal(ran.data.lastResult.ok, true);
+  assert.equal(ran.data.lastResult.counts.deleteOldMedia, 2 + 5 + 11);
+  assert.equal(ran.data.lastResult.counts.localTiers.length, 3);
+  const mediaCalls = f.upstream.calls.filter((c) =>
+    c.path.endsWith("/media/delete"),
+  );
+  assert.equal(mediaCalls.length, 3);
+  assert.deepEqual(
+    mediaCalls.map((c) => Number(c.query.size_gt)),
+    [300 * 1024 * 1024, 50 * 1024 * 1024, 0],
+  );
+  // Newer cutoff (7d) > 30d cutoff > 90d cutoff.
+  assert.ok(
+    Number(mediaCalls[0].query.before_ts) >
+      Number(mediaCalls[1].query.before_ts),
+  );
+  assert.ok(
+    Number(mediaCalls[1].query.before_ts) >
+      Number(mediaCalls[2].query.before_ts),
+  );
+});
+test("message history retention supports exclude/include room scopes, skips 404 rooms, and audits", async (t) => {
+  const f = await fixture(t);
+  await f.call("/login", "POST", { accessToken: "test" });
+
+  // Validation: include scope requires at least one room; invalid room ID rejected.
+  assert.equal(
+    (
+      await f.call("/history-policy", "PUT", {
+        enabled: false,
+        retentionDays: 30,
+        intervalHours: 24,
+        scope: "include",
+        rooms: [],
+        deleteLocalEvents: true,
+        confirm: true,
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await f.call("/history-policy", "PUT", {
+        enabled: false,
+        retentionDays: 30,
+        intervalHours: 24,
+        scope: "exclude",
+        rooms: ["not-valid"],
+        deleteLocalEvents: true,
+        confirm: true,
+      })
+    ).status,
+    400,
+  );
+
+  // Exclude scope: save disabled policy (no scheduler token needed for manual run),
+  // paginate all rooms, skip !keep:test, treat !empty:test 404 as skipped, purge !alpha:test.
+  const saveExc = await f.call("/history-policy", "PUT", {
+    enabled: false,
+    retentionDays: 30,
+    intervalHours: 24,
+    scope: "exclude",
+    rooms: ["!keep:test"],
+    deleteLocalEvents: true,
+    confirm: true,
+  });
+  assert.equal(saveExc.status, 200, JSON.stringify(saveExc.data));
+  assert.equal(saveExc.data.scope, "exclude");
+
+  f.upstream.calls.length = 0;
+  const runExc = await f.call("/history-policy/run", "POST", { confirm: true });
+  assert.equal(runExc.status, 200, JSON.stringify(runExc.data));
+  assert.equal(runExc.data.lastResult.ok, true);
+  assert.equal(runExc.data.lastResult.counts.purgedRooms, 1);
+  assert.equal(runExc.data.lastResult.counts.skippedRooms, 1);
+  assert.equal(runExc.data.lastResult.counts.excludedRooms, 1);
+  assert.equal(runExc.data.lastResult.counts.failedRooms, 0);
+  const purgeCalls = f.upstream.calls.filter((c) =>
+    c.path.startsWith("/_synapse/admin/v1/purge_history/"),
+  );
+  assert.deepEqual(
+    purgeCalls.map((c) => c.path),
+    [
+      "/_synapse/admin/v1/purge_history/!alpha:test",
+      "/_synapse/admin/v1/purge_history/!empty:test",
+    ],
+  );
+  assert.equal(purgeCalls[0].body.delete_local_events, true);
+
+  // Include scope: purge ONLY specified room without scanning server rooms list.
+  await f.call("/policy", "PUT", { ...policy, schedulerToken: "scheduler" });
+  const saveInc = await f.call("/history-policy", "PUT", {
+    enabled: true,
+    retentionDays: 7,
+    intervalHours: 12,
+    scope: "include",
+    rooms: ["!alpha:test"],
+    deleteLocalEvents: false,
+    confirm: true,
+  });
+  assert.equal(saveInc.status, 200, JSON.stringify(saveInc.data));
+  assert.equal(saveInc.data.enabled, true);
+
+  f.upstream.calls.length = 0;
+  const runInc = await f.call("/history-policy/run", "POST", { confirm: true });
+  assert.equal(runInc.status, 200);
+  assert.equal(runInc.data.lastResult.ok, true);
+  assert.equal(runInc.data.lastResult.counts.purgedRooms, 1);
+  assert.ok(
+    !f.upstream.calls.some((c) => c.path === "/_synapse/admin/v1/rooms"),
+  );
+  const incPurge = f.upstream.calls.find((c) =>
+    c.path.startsWith("/_synapse/admin/v1/purge_history/"),
+  );
+  assert.equal(incPurge.body.delete_local_events, false);
+
+  // Tasks overview and audit log expose historyPolicy & run records.
+  const overview = (await f.call("/tasks/overview")).data;
+  assert.equal(overview.historyPolicy.enabled, true);
+  assert.equal(overview.historyPolicy.retentionDays, 7);
+  const audit = (await f.call("/audit")).data;
+  assert.ok(
+    audit.entries.some(
+      (e) => e.action === "消息历史保留清理" && e.status === "success",
+    ),
+  );
 });

@@ -5,6 +5,7 @@ pub mod bridges;
 pub mod catalog;
 pub mod config;
 pub mod error;
+pub mod history;
 pub mod matrix;
 pub mod media_jobs;
 pub mod observability;

@@ -129,6 +129,10 @@ export default function App() {
       sessionStorage.setItem("media_tab", subtab);
       window.dispatchEvent(new CustomEvent("media-tab", { detail: subtab }));
     }
+    if (target === "rooms" && subtab) {
+      sessionStorage.setItem("rooms_tab", subtab);
+      window.dispatchEvent(new CustomEvent("rooms-tab", { detail: subtab }));
+    }
     location.hash = target;
     setPage(target);
     setMenu(false);
@@ -303,9 +307,17 @@ export default function App() {
           {page === "users" ? (
             <UsersPage session={session} operate={setOperation} />
           ) : page === "rooms" ? (
-            <RoomsPage session={session} operate={setOperation} />
+            <RoomsPage
+              session={session}
+              operate={setOperation}
+              navigate={navigate}
+            />
           ) : page === "media" ? (
-            <MediaPage session={session} operate={setOperation} />
+            <MediaPage
+              session={session}
+              operate={setOperation}
+              navigate={navigate}
+            />
           ) : page === "monitor" ? (
             <Observability operate={setOperation} />
           ) : page === "tokens" ? (

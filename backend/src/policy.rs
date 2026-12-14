@@ -9,10 +9,53 @@ use axum::http::StatusCode;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use tokio::sync::OwnedMutexGuard;
+
+const MAX_LOCAL_RULES: usize = 8;
+const MAX_SIZE_BYTES: u64 = 9_007_199_254_740_991;
 
 fn default_true() -> bool {
     true
+}
+fn default_local_days() -> u64 {
+    90
+}
+pub fn format_size_bytes(bytes: u64) -> String {
+    if bytes == 0 {
+        return "全部文件".into();
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        let v = b / GB;
+        if (v - v.round()).abs() < 0.01 {
+            format!("> {} GB", v.round() as u64)
+        } else {
+            format!("> {v:.2} GB")
+        }
+    } else if b >= MB {
+        let v = b / MB;
+        if (v - v.round()).abs() < 0.01 {
+            format!("> {} MB", v.round() as u64)
+        } else {
+            format!("> {v:.1} MB")
+        }
+    } else if b >= KB {
+        format!("> {:.1} KB", b / KB)
+    } else {
+        format!("> {bytes} B")
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRule {
+    pub size_gt: u64,
+    pub days: u64,
+    #[serde(default)]
+    pub label: String,
 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,15 +68,19 @@ pub struct RuntimeStatus {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub enabled: bool,
+    #[serde(default = "default_local_days")]
     pub local_days: u64,
     pub remote_days: u64,
     pub interval_hours: u64,
+    #[serde(default)]
     pub size_gt: u64,
     pub keep_profiles: bool,
     #[serde(default = "default_true")]
     pub clean_local: bool,
     #[serde(default = "default_true")]
     pub clean_remote: bool,
+    #[serde(default)]
+    pub local_rules: Vec<LocalRule>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -46,18 +93,34 @@ impl Default for Settings {
             keep_profiles: true,
             clean_local: true,
             clean_remote: true,
+            local_rules: vec![LocalRule {
+                size_gt: 0,
+                days: 90,
+                label: String::new(),
+            }],
         }
     }
 }
 impl Settings {
-    pub fn validate(&self) -> Result<()> {
+    pub fn effective_local_rules(&self) -> Vec<LocalRule> {
+        let mut rules = if self.local_rules.is_empty() {
+            vec![LocalRule {
+                size_gt: self.size_gt,
+                days: self.local_days.max(1),
+                label: String::new(),
+            }]
+        } else {
+            self.local_rules.clone()
+        };
+        rules.sort_by(|a, b| b.size_gt.cmp(&a.size_gt));
+        rules
+    }
+    pub fn normalize_and_validate(&mut self) -> Result<()> {
         let max_days = now() / 86400000 - 1;
-        if self.local_days == 0
-            || self.remote_days == 0
-            || self.local_days > max_days
+        if self.remote_days == 0
             || self.remote_days > max_days
             || !(1..=8760).contains(&self.interval_hours)
-            || self.size_gt > 9_007_199_254_740_991
+            || self.size_gt > MAX_SIZE_BYTES
         {
             return Err(AppError::new(
                 400,
@@ -70,7 +133,75 @@ impl Settings {
                 "请至少勾选「清理本地到期媒体」或「清理远程媒体缓存」之一",
             ));
         }
+        if self.local_rules.is_empty() {
+            if self.local_days == 0 || self.local_days > max_days {
+                return Err(AppError::new(
+                    400,
+                    "策略参数超出范围：本地媒体保留天数必须为正且截止时间晚于 1970 年",
+                ));
+            }
+            self.local_rules = vec![LocalRule {
+                size_gt: self.size_gt,
+                days: self.local_days,
+                label: String::new(),
+            }];
+            return Ok(());
+        }
+        if self.local_rules.len() > MAX_LOCAL_RULES {
+            return Err(AppError::new(
+                400,
+                format!("本地媒体大小分级规则最多支持 {MAX_LOCAL_RULES} 档"),
+            ));
+        }
+        let mut seen_sizes = HashSet::new();
+        for rule in &mut self.local_rules {
+            rule.label = rule.label.trim().to_owned();
+            if rule.label.chars().count() > 64 {
+                return Err(AppError::new(400, "档位备注长度不能超过 64 个字符"));
+            }
+            if rule.days == 0 || rule.days > max_days || rule.size_gt > MAX_SIZE_BYTES {
+                return Err(AppError::new(
+                    400,
+                    "分级规则参数超出范围：保留天数必须为正，文件大小必须为有效字节数",
+                ));
+            }
+            if !seen_sizes.insert(rule.size_gt) {
+                return Err(AppError::new(
+                    400,
+                    format!(
+                        "存在重复的文件大小阈值档位（{}），请合并或修改",
+                        format_size_bytes(rule.size_gt)
+                    ),
+                ));
+            }
+        }
+        // Sort largest size threshold first so each tier cleans progressively smaller files.
+        self.local_rules.sort_by(|a, b| b.size_gt.cmp(&a.size_gt));
+        for pair in self.local_rules.windows(2) {
+            let larger = &pair[0];
+            let smaller = &pair[1];
+            if larger.days >= smaller.days {
+                return Err(AppError::new(
+                    400,
+                    format!(
+                        "规则冲突：{} 档位的保留天数（{} 天）必须小于 {} 档位（{} 天），否则大文件会被较小档位提前覆盖清理",
+                        format_size_bytes(larger.size_gt),
+                        larger.days,
+                        format_size_bytes(smaller.size_gt),
+                        smaller.days
+                    ),
+                ));
+            }
+        }
+        if let Some(base) = self.local_rules.last() {
+            self.local_days = base.days;
+            self.size_gt = base.size_gt;
+        }
         Ok(())
+    }
+    pub fn validate(&self) -> Result<()> {
+        let mut cloned = self.clone();
+        cloned.normalize_and_validate()
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -92,31 +223,45 @@ pub struct Policy {
     #[serde(default)]
     pub history: Vec<Value>,
 }
+pub fn credential_summary(policy: Option<&Policy>) -> (bool, &'static str, Option<String>) {
+    let has_oauth = policy
+        .and_then(|p| p.oauth_credential.as_deref())
+        .is_some_and(|v| !v.is_empty());
+    let has_static = policy
+        .and_then(|p| p.credential.as_deref())
+        .is_some_and(|v| !v.is_empty());
+    let kind = if has_oauth {
+        "oauth"
+    } else if has_static {
+        "token"
+    } else {
+        "none"
+    };
+    (
+        has_oauth || has_static,
+        kind,
+        policy.and_then(|p| p.owner.clone()),
+    )
+}
 pub fn public(
     policy: Option<&Policy>,
     running: bool,
     runtime: Option<&RuntimeStatus>,
     sweep_timeout_seconds: u64,
 ) -> Value {
+    let effective_rules = policy
+        .map(|p| p.settings.effective_local_rules())
+        .unwrap_or_else(|| Settings::default().effective_local_rules());
     let mut value = policy
         .map(|p| serde_json::to_value(p).unwrap())
         .unwrap_or_else(|| serde_json::to_value(Settings::default()).unwrap());
     let object = value.as_object_mut().unwrap();
-    let credential = object.remove("credential");
-    let oauth_credential = object.remove("oauthCredential");
-    let has_static = credential.is_some_and(|v| v.as_str().is_some_and(|v| !v.is_empty()));
-    let has_oauth = oauth_credential.is_some_and(|v| v.as_str().is_some_and(|v| !v.is_empty()));
-    object.insert("hasCredential".into(), json!(has_oauth || has_static));
-    object.insert(
-        "credentialType".into(),
-        json!(if has_oauth {
-            "oauth"
-        } else if has_static {
-            "token"
-        } else {
-            "none"
-        }),
-    );
+    object.remove("credential");
+    object.remove("oauthCredential");
+    let (has_credential, cred_type, _) = credential_summary(policy);
+    object.insert("localRules".into(), json!(effective_rules));
+    object.insert("hasCredential".into(), json!(has_credential));
+    object.insert("credentialType".into(), json!(cred_type));
     object.insert("running".into(), json!(running));
     object.insert("sweepTimeoutSeconds".into(), json!(sweep_timeout_seconds));
     if running && let Some(rt) = runtime {
@@ -133,7 +278,7 @@ async fn set_stage(state: &AppState, origin: &str, stage: &str, counts: &Value) 
         rt.counts = counts.clone();
     }
 }
-async fn persist_rotated_oauth(
+pub async fn persist_rotated_oauth(
     state: &AppState,
     origin: &str,
     oauth: &OAuthSession,
@@ -148,6 +293,95 @@ async fn persist_rotated_oauth(
         Ok(sealed)
     })
     .await
+}
+pub struct BackgroundAuth {
+    pub token: String,
+    pub oauth: Option<OAuthSession>,
+    pub credential_type: &'static str,
+    pub owner: Option<String>,
+}
+impl BackgroundAuth {
+    pub async fn ensure_fresh(&mut self, state: &AppState, origin: &str) -> Result<()> {
+        if let Some(oauth) = self.oauth.as_mut() {
+            let (fresh, rotated) = oauth.current_with_status(&state.config, origin).await?;
+            if rotated {
+                let _ = persist_rotated_oauth(state, origin, oauth).await?;
+            }
+            self.token = fresh;
+        }
+        Ok(())
+    }
+}
+pub async fn resolve_background_auth(
+    state: &AppState,
+    origin: &str,
+    matrix: &Matrix,
+    fallback_token: Option<(String, String)>,
+) -> Result<BackgroundAuth> {
+    let key = origin.to_owned();
+    let (sealed_oauth, sealed_static, stored_owner) =
+        store::access(&state.store, false, move |s| {
+            let p = s.data.policies.get(&key);
+            Ok((
+                p.and_then(|p| p.oauth_credential.clone())
+                    .filter(|v| !v.is_empty()),
+                p.and_then(|p| p.credential.clone())
+                    .filter(|v| !v.is_empty()),
+                p.and_then(|p| p.owner.clone()),
+            ))
+        })
+        .await?;
+
+    let mut auth = if let Some(sealed) = sealed_oauth {
+        let raw = store::access(&state.store, false, move |s| s.unseal(&sealed)).await?;
+        let mut oauth: OAuthSession = serde_json::from_str(&raw)
+            .map_err(|_| AppError::new(500, "OIDC 后台凭据格式无效，请重新授权"))?;
+        let (tok, rotated) = oauth.current_with_status(&state.config, origin).await?;
+        if rotated {
+            let _ = persist_rotated_oauth(state, origin, &oauth).await?;
+        }
+        BackgroundAuth {
+            token: tok,
+            oauth: Some(oauth),
+            credential_type: "oauth",
+            owner: stored_owner,
+        }
+    } else if let Some(sealed) = sealed_static {
+        let tok = store::access(&state.store, false, move |s| s.unseal(&sealed)).await?;
+        BackgroundAuth {
+            token: tok,
+            oauth: None,
+            credential_type: "token",
+            owner: stored_owner,
+        }
+    } else if let Some((tok, actor)) = fallback_token {
+        BackgroundAuth {
+            token: tok,
+            oauth: None,
+            credential_type: "session",
+            owner: Some(actor),
+        }
+    } else {
+        return Err(AppError::new(
+            400,
+            "请先授权 OIDC 后台自动续期凭据或在媒体生命周期中保存独立管理员令牌",
+        ));
+    };
+
+    match matrix.verify(&auth.token).await {
+        Ok(_) => {}
+        Err(err) if err.status == StatusCode::UNAUTHORIZED => {
+            if let Some(oauth) = auth.oauth.as_mut().filter(|o| o.has_refresh()) {
+                auth.token = oauth.force_refresh(&state.config, origin).await?;
+                let _ = persist_rotated_oauth(state, origin, oauth).await?;
+                matrix.verify(&auth.token).await?;
+            } else {
+                return Err(err);
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(auth)
 }
 async fn prepare(
     state: &AppState,
@@ -183,15 +417,8 @@ async fn execute(
 ) -> Result<Value> {
     let started = now();
     let mut counts = json!({});
-    let credential_type = if policy
-        .oauth_credential
-        .as_deref()
-        .is_some_and(|v| !v.is_empty())
-    {
-        "oauth"
-    } else {
-        "token"
-    };
+    let (_, initial_cred_type, _) = credential_summary(Some(&policy));
+    let mut credential_type = initial_cred_type;
     state.policy_runtime.lock().await.insert(
         origin.clone(),
         RuntimeStatus {
@@ -207,58 +434,65 @@ async fn execute(
         .await
         .insert(origin.clone(), cancel_tx);
     let mut canceled = false;
+    let rules = policy.settings.effective_local_rules();
     let sweep_fut = async {
         // Reapply current address policy for every run, including migrated jobs.
         let matrix = Matrix::new(&state.config, &origin)?;
-        let mut active_oauth: Option<OAuthSession> = None;
-        let mut token = if let Some(sealed_oauth) =
-            policy.oauth_credential.clone().filter(|v| !v.is_empty())
-        {
-            let raw = store::access(&state.store, false, move |s| s.unseal(&sealed_oauth)).await?;
-            let mut oauth: OAuthSession = serde_json::from_str(&raw)
-                .map_err(|_| AppError::new(500, "OIDC 后台凭据格式无效，请重新授权"))?;
-            let (tok, rotated) = oauth.current_with_status(&state.config, &origin).await?;
-            if rotated {
-                policy.oauth_credential =
-                    Some(persist_rotated_oauth(&state, &origin, &oauth).await?);
-            }
-            active_oauth = Some(oauth);
-            tok
-        } else {
-            let credential = policy
-                .credential
-                .clone()
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| AppError::new(400, "请重新授权 OIDC 后台凭据或保存策略令牌"))?;
-            store::access(&state.store, false, move |s| s.unseal(&credential)).await?
-        };
-        match matrix.verify(&token).await {
-            Ok(_) => {}
-            Err(err) if err.status == StatusCode::UNAUTHORIZED => {
-                if let Some(oauth) = active_oauth.as_mut().filter(|o| o.has_refresh()) {
-                    token = oauth.force_refresh(&state.config, &origin).await?;
-                    policy.oauth_credential =
-                        Some(persist_rotated_oauth(&state, &origin, oauth).await?);
-                    matrix.verify(&token).await?;
-                } else {
-                    return Err(err);
-                }
-            }
-            Err(err) => return Err(err),
-        }
+        let mut auth = resolve_background_auth(&state, &origin, &matrix, None).await?;
+        credential_type = auth.credential_type;
         // Long-running storage sweeps (e.g., S3/R2 remote-cache scans) use a dedicated wide timeout.
         let sweep_timeout = Some(state.config.limits.sweep_timeout_seconds);
         if policy.settings.clean_local {
-            set_stage(&state, &origin, "正在清理本地到期媒体…", &counts).await;
-            let cutoff = started.saturating_sub(policy.settings.local_days * 86400000);
-            let path = format!(
-                "/_synapse/admin/v1/media/delete?before_ts={cutoff}&size_gt={}&keep_profiles={}",
-                policy.settings.size_gt, policy.settings.keep_profiles
-            );
-            let local = matrix
-                .request_with_timeout(&token, Method::POST, &path, Some(&json!({})), sweep_timeout)
-                .await?;
-            counts["deleteOldMedia"] = local.get("total").cloned().unwrap_or(json!(0));
+            let mut local_total = 0u64;
+            let mut tier_results = Vec::with_capacity(rules.len());
+            for (idx, rule) in rules.iter().enumerate() {
+                if idx > 0 {
+                    auth.ensure_fresh(&state, &origin).await?;
+                }
+                let stage = if rules.len() > 1 {
+                    let tag = if rule.label.is_empty() {
+                        format_size_bytes(rule.size_gt)
+                    } else {
+                        format!("{} · {}", rule.label, format_size_bytes(rule.size_gt))
+                    };
+                    format!(
+                        "正在清理本地媒体（第 {}/{} 档：{} · 保留 {} 天）…",
+                        idx + 1,
+                        rules.len(),
+                        tag,
+                        rule.days
+                    )
+                } else {
+                    "正在清理本地到期媒体…".to_owned()
+                };
+                set_stage(&state, &origin, &stage, &counts).await;
+                let cutoff = started.saturating_sub(rule.days * 86400000);
+                let path = format!(
+                    "/_synapse/admin/v1/media/delete?before_ts={cutoff}&size_gt={}&keep_profiles={}",
+                    rule.size_gt, policy.settings.keep_profiles
+                );
+                let local = matrix
+                    .request_with_timeout(
+                        &auth.token,
+                        Method::POST,
+                        &path,
+                        Some(&json!({})),
+                        sweep_timeout,
+                    )
+                    .await?;
+                let deleted = local.get("total").and_then(Value::as_u64).unwrap_or(0);
+                local_total = local_total.saturating_add(deleted);
+                tier_results.push(json!({
+                    "sizeGt": rule.size_gt,
+                    "days": rule.days,
+                    "label": rule.label,
+                    "deleted": deleted,
+                }));
+                counts["deleteOldMedia"] = json!(local_total);
+                if rules.len() > 1 {
+                    counts["localTiers"] = json!(tier_results);
+                }
+            }
         }
         if policy.settings.clean_remote {
             set_stage(
@@ -268,18 +502,11 @@ async fn execute(
                 &counts,
             )
             .await;
-            if let Some(oauth) = active_oauth.as_mut() {
-                let (fresh, rotated) = oauth.current_with_status(&state.config, &origin).await?;
-                if rotated {
-                    policy.oauth_credential =
-                        Some(persist_rotated_oauth(&state, &origin, oauth).await?);
-                }
-                token = fresh;
-            }
+            auth.ensure_fresh(&state, &origin).await?;
             let cutoff = started.saturating_sub(policy.settings.remote_days * 86400000);
             let remote = matrix
                 .request_with_timeout(
-                    &token,
+                    &auth.token,
                     Method::POST,
                     &format!("/_synapse/admin/v1/purge_media_cache?before_ts={cutoff}"),
                     Some(&json!({})),
@@ -312,7 +539,13 @@ async fn execute(
             let local_n = counts
                 .get("deleteOldMedia")
                 .and_then(Value::as_u64)
-                .map(|v| format!("本地 {v} 个"))
+                .map(|v| {
+                    if rules.len() > 1 {
+                        format!("本地 {v} 个（{} 档）", rules.len())
+                    } else {
+                        format!("本地 {v} 个")
+                    }
+                })
                 .unwrap_or_else(|| "本地跳过".into());
             let remote_n = counts
                 .get("purgeRemote")
@@ -371,13 +604,14 @@ async fn execute(
     policy.last_result = Some(last_result);
     policy.last_run = Some(started);
     policy.next_run = now() + policy.settings.interval_hours * 3600000;
-    let response = public(
-        Some(&policy),
-        false,
-        None,
-        state.config.limits.sweep_timeout_seconds,
-    );
-    store::access(&state.store, true, move |s| {
+    let sweep_timeout = state.config.limits.sweep_timeout_seconds;
+    let response = store::access(&state.store, true, move |s| {
+        // Keep the latest rotated OAuth credential if it was updated during the run.
+        if let Some(current_stored) = s.data.policies.get(&origin) {
+            policy.oauth_credential = current_stored.oauth_credential.clone();
+            policy.credential = current_stored.credential.clone();
+        }
+        let response = public(Some(&policy), false, None, sweep_timeout);
         s.audit_detail(
             &origin,
             policy.owner.as_deref().unwrap_or("scheduler"),
@@ -387,7 +621,7 @@ async fn execute(
             &audit_detail_text,
         );
         s.data.policies.insert(origin, policy);
-        Ok(())
+        Ok(response)
     })
     .await?;
     Ok(response)
@@ -478,4 +712,75 @@ pub fn start(state: AppState) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiered_rules_sort_descending_and_reject_conflicts() {
+        let mut s = Settings {
+            enabled: true,
+            local_days: 90,
+            remote_days: 30,
+            interval_hours: 24,
+            size_gt: 0,
+            keep_profiles: true,
+            clean_local: true,
+            clean_remote: true,
+            local_rules: vec![
+                LocalRule {
+                    size_gt: 0,
+                    days: 90,
+                    label: "小文件".into(),
+                },
+                LocalRule {
+                    size_gt: 300 * 1024 * 1024,
+                    days: 7,
+                    label: "超大视频".into(),
+                },
+                LocalRule {
+                    size_gt: 50 * 1024 * 1024,
+                    days: 30,
+                    label: "中大文件".into(),
+                },
+            ],
+        };
+        s.normalize_and_validate().unwrap();
+        assert_eq!(s.local_rules[0].size_gt, 300 * 1024 * 1024);
+        assert_eq!(s.local_rules[1].size_gt, 50 * 1024 * 1024);
+        assert_eq!(s.local_rules[2].size_gt, 0);
+        assert_eq!(s.local_days, 90);
+        assert_eq!(s.size_gt, 0);
+
+        // Larger tier with longer retention than smaller tier must be rejected.
+        let mut invalid = s.clone();
+        invalid.local_rules[0].days = 45;
+        assert!(invalid.normalize_and_validate().is_err());
+
+        // Duplicate size threshold must be rejected.
+        let mut dup = s.clone();
+        dup.local_rules[1].size_gt = 300 * 1024 * 1024;
+        assert!(dup.normalize_and_validate().is_err());
+    }
+
+    #[test]
+    fn legacy_single_rule_migrates_cleanly() {
+        let mut legacy = Settings {
+            enabled: true,
+            local_days: 60,
+            remote_days: 14,
+            interval_hours: 12,
+            size_gt: 10 * 1024 * 1024,
+            keep_profiles: true,
+            clean_local: true,
+            clean_remote: false,
+            local_rules: Vec::new(),
+        };
+        legacy.normalize_and_validate().unwrap();
+        assert_eq!(legacy.local_rules.len(), 1);
+        assert_eq!(legacy.local_rules[0].size_gt, 10 * 1024 * 1024);
+        assert_eq!(legacy.local_rules[0].days, 60);
+    }
 }

@@ -8,6 +8,7 @@ import {
   History,
   ListTodo,
   LoaderCircle,
+  MessageSquareOff,
   RefreshCw,
   ShieldCheck,
   StopCircle,
@@ -28,6 +29,7 @@ import { Badge, Button, Empty, ErrorBox, Loading } from "./ui";
 export type TasksOverview = {
   activeCount: number;
   policy: Data;
+  historyPolicy?: Data;
   mediaJobs: Data[];
   bridgeJobs: Data[];
 };
@@ -153,19 +155,25 @@ export function ActivityDrawer({
   }, [open, onClose, tab, loadAudit]);
 
   useEffect(() => {
-    if (!open || !overview?.policy?.running) return;
+    if (!open || (!overview?.policy?.running && !overview?.historyPolicy?.running))
+      return;
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [open, overview?.policy?.running]);
+  }, [open, overview?.policy?.running, overview?.historyPolicy?.running]);
 
   if (!open) return null;
 
   const policy = overview?.policy;
+  const historyPolicy = overview?.historyPolicy;
   const mediaJobs = overview?.mediaJobs || [];
   const bridgeJobs = overview?.bridgeJobs || [];
   const policyElapsed =
     policy?.running && policy?.runningSince
       ? Math.max(0, Math.floor((nowMs - policy.runningSince) / 1000))
+      : 0;
+  const historyElapsed =
+    historyPolicy?.running && historyPolicy?.runningSince
+      ? Math.max(0, Math.floor((nowMs - historyPolicy.runningSince) / 1000))
       : 0;
 
   const filteredAudit = auditEntries
@@ -351,6 +359,123 @@ export function ActivityDrawer({
                         ) : (
                           <span className="drawer-task-err">
                             {policy.lastResult.error || "执行失败"}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <Loading />
+                )}
+              </div>
+
+              <div className="drawer-section">
+                <div className="drawer-section-head">
+                  <span>
+                    <MessageSquareOff size={14} />
+                    消息历史保留调度
+                  </span>
+                  <button
+                    className="drawer-link"
+                    onClick={() => {
+                      onClose();
+                      navigate("rooms", "retention");
+                    }}
+                  >
+                    管理策略
+                    <ArrowRight size={12} />
+                  </button>
+                </div>
+                {historyPolicy ? (
+                  <div
+                    className={`drawer-task-card ${historyPolicy.running ? "running" : historyPolicy.lastResult?.ok === false ? "failed" : ""}`}
+                  >
+                    <div className="drawer-task-top">
+                      <span
+                        className={`job-state-icon ${historyPolicy.running ? "running" : historyPolicy.lastResult?.ok === false ? "partial" : historyPolicy.enabled ? "complete" : ""}`}
+                      >
+                        {historyPolicy.running ? (
+                          <LoaderCircle size={16} className="spin" />
+                        ) : historyPolicy.lastResult?.ok === false ? (
+                          <AlertCircle size={16} />
+                        ) : (
+                          <CheckCircle2 size={16} />
+                        )}
+                      </span>
+                      <div className="drawer-task-info">
+                        <strong>
+                          {historyPolicy.running
+                            ? "消息历史保留清理运行中"
+                            : historyPolicy.enabled
+                              ? `保留 ${historyPolicy.retentionDays} 天自动清理`
+                              : "消息历史定时保留未启用"}
+                        </strong>
+                        <small>
+                          {historyPolicy.running
+                            ? historyPolicy.stage || "正在扫描房间历史…"
+                            : historyPolicy.lastRun
+                              ? `上次执行：${fmtDate(historyPolicy.lastRun)}`
+                              : "尚未执行过历史清理任务"}
+                        </small>
+                      </div>
+                      <Badge
+                        tone={
+                          historyPolicy.running
+                            ? "amber"
+                            : historyPolicy.lastResult?.ok === false
+                              ? "red"
+                              : historyPolicy.enabled
+                                ? "green"
+                                : ""
+                        }
+                      >
+                        {historyPolicy.running
+                          ? `${historyElapsed}s`
+                          : historyPolicy.lastResult?.ok === false
+                            ? "上次异常"
+                            : historyPolicy.enabled
+                              ? "已启用"
+                              : "未启用"}
+                      </Badge>
+                    </div>
+                    {historyPolicy.running && (
+                      <div className="drawer-task-meta drawer-task-actions">
+                        <span>
+                          已处理 {historyPolicy.liveCounts?.processed ?? 0}/
+                          {historyPolicy.liveCounts?.totalRooms ?? 0} 房间 · 清理{" "}
+                          {historyPolicy.liveCounts?.purgedRooms ?? 0}
+                        </span>
+                        <Button
+                          kind="danger-soft"
+                          onClick={async () => {
+                            setActionError("");
+                            try {
+                              await request("/history-policy/cancel", "POST", {});
+                              toast("已发出停止消息历史清理信号", "info");
+                              notifyTasks();
+                              notifyAudit();
+                            } catch (e) {
+                              setActionError((e as Error).message);
+                            }
+                          }}
+                        >
+                          <StopCircle size={13} />
+                          停止
+                        </Button>
+                      </div>
+                    )}
+                    {!historyPolicy.running && historyPolicy.lastResult && (
+                      <div className="drawer-task-meta">
+                        {historyPolicy.lastResult.ok ? (
+                          <span>
+                            清理 {historyPolicy.lastResult.counts?.purgedRooms ?? 0}{" "}
+                            房间 · 跳过{" "}
+                            {historyPolicy.lastResult.counts?.skippedRooms ?? 0} ·
+                            耗时 {fmtDuration(historyPolicy.lastResult.durationMs)}
+                          </span>
+                        ) : (
+                          <span className="drawer-task-err">
+                            {historyPolicy.lastResult.error || "执行未完成"}
                           </span>
                         )}
                       </div>
@@ -650,11 +775,18 @@ export function FloatingTaskPill({
   const elapsed =
     overview.policy?.running && overview.policy?.runningSince
       ? Math.max(0, Math.floor((nowMs - overview.policy.runningSince) / 1000))
-      : null;
+      : overview.historyPolicy?.running && overview.historyPolicy?.runningSince
+        ? Math.max(
+            0,
+            Math.floor((nowMs - overview.historyPolicy.runningSince) / 1000),
+          )
+        : null;
 
   const summary = overview.policy?.running
     ? `${overview.policy.stage || "媒体生命周期后台清理中"}${elapsed !== null ? ` · ${elapsed}s` : ""}`
-    : `${overview.activeCount} 项后台任务运行中`;
+    : overview.historyPolicy?.running
+      ? `${overview.historyPolicy.stage || "消息历史后台清理中"}${elapsed !== null ? ` · ${elapsed}s` : ""}`
+      : `${overview.activeCount} 项后台任务运行中`;
 
   return (
     <button

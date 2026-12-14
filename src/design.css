@@ -4002,6 +4002,7 @@ td .bar {
 .preset-chips {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
 }
 
@@ -4023,6 +4024,316 @@ td .bar {
 .preset-chips button.active {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+/* Tiered Media Size Rules & Room History Retention Controls */
+.tier-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 14px 0 16px;
+}
+
+.tier-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.tier-section-head > div strong {
+  display: block;
+  font-size: 13.5px;
+  margin-bottom: 2px;
+}
+
+.tier-section-head > div small {
+  display: block;
+}
+
+.tier-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tier-card {
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  background: var(--bg-surface-secondary);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tier-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tier-index {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.tier-inputs {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.75fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.tier-inputs .field {
+  margin-bottom: 0;
+}
+
+.size-input-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 92px;
+  gap: 6px;
+}
+
+.size-input-group select {
+  padding-inline: 8px 22px;
+}
+
+.tier-order-note {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.tier-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 4px;
+}
+
+.info-card-cta {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.scope-selector {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.scope-option {
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  transition:
+    border-color 0.16s ease,
+    background 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.scope-option:hover {
+  background: var(--bg-surface-secondary);
+}
+
+.scope-option.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-ring);
+}
+
+.scope-option strong {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 2px;
+  color: var(--text);
+}
+
+.scope-option small {
+  display: block;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.room-picker {
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  background: var(--bg-surface-secondary);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.room-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.room-picker-head strong {
+  font-size: 13px;
+}
+
+.room-picker-empty {
+  margin: 0;
+  font-size: 12.5px;
+}
+
+.room-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.room-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 5px 8px 5px 10px;
+  border-radius: var(--r-pill);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  font-size: 12px;
+}
+
+.room-chip-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.room-chip-text strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 140px;
+}
+
+.room-chip-text code {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 210px;
+}
+
+.room-chip button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  color: var(--text-tertiary);
+}
+
+.room-chip button:hover {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.room-picker-inputs {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.room-manual-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.room-manual-row > input,
+.room-picker-search {
+  flex: 1;
+  min-width: 0;
+}
+
+.room-search-results {
+  max-height: 230px;
+  overflow-y: auto;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+}
+
+.room-pick-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background 0.14s ease;
+}
+
+.room-pick-row:last-child {
+  border-bottom: 0;
+}
+
+.room-pick-row:hover {
+  background: var(--bg-surface-secondary);
+}
+
+.room-pick-row.picked {
+  background: var(--accent-soft);
+}
+
+.room-pick-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.room-pick-copy strong {
+  display: block;
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.room-pick-copy code {
+  display: block;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.room-pick-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+  .tier-inputs,
+  .scope-selector {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* Slide-Over Activity & Task Window Drawer */

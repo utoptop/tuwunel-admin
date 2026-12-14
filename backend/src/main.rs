@@ -7,7 +7,7 @@ use tuwunel_admin::{
     app,
     config::Config,
     error::{AppError, Result},
-    policy,
+    history, policy,
 };
 
 #[tokio::main]
@@ -74,6 +74,11 @@ async fn run() -> Result<()> {
         .scheduler
         .enabled
         .then(|| policy::start(state.clone()));
+    let history_scheduler = state
+        .config
+        .scheduler
+        .enabled
+        .then(|| history::start(state.clone()));
     println!(
         "Tuwunel Admin {} (Rust) · http://{}",
         env!("CARGO_PKG_VERSION"),
@@ -89,6 +94,9 @@ async fn run() -> Result<()> {
     maintenance.abort();
     if let Some(scheduler) = scheduler {
         scheduler.abort();
+    }
+    if let Some(history_scheduler) = history_scheduler {
+        history_scheduler.abort();
     }
     Ok(())
 }

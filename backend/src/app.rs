@@ -3,6 +3,7 @@ use crate::{
     catalog::{self, AdminRequest, Endpoint},
     config::Config,
     error::{AppError, Result},
+    history::{self, HistoryPolicy, HistorySettings},
     matrix::Matrix,
     policy::{self, Policy, Settings},
     store::{self, SharedStore, Store, now, random_hex},
@@ -86,6 +87,9 @@ pub struct Inner {
     pub policy_runtime: Mutex<HashMap<String, policy::RuntimeStatus>>,
     pub policy_cancel: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     policy_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub history_runtime: Mutex<HashMap<String, policy::RuntimeStatus>>,
+    pub history_cancel: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    history_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 pub type AppState = Arc<Inner>;
 impl Inner {
@@ -145,11 +149,19 @@ impl Inner {
             policy_runtime: Mutex::new(HashMap::new()),
             policy_cancel: Mutex::new(HashMap::new()),
             policy_locks: Mutex::new(HashMap::new()),
+            history_runtime: Mutex::new(HashMap::new()),
+            history_cancel: Mutex::new(HashMap::new()),
+            history_locks: Mutex::new(HashMap::new()),
         }))
     }
     pub async fn policy_lock(&self, origin: &str) -> Arc<Mutex<()>> {
         let mut locks = self.policy_locks.lock().await;
         // Entries with no outstanding holder can be recreated, bounding idle origins.
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry(origin.into()).or_default().clone()
+    }
+    pub async fn history_lock(&self, origin: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.history_locks.lock().await;
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         locks.entry(origin.into()).or_default().clone()
     }
@@ -417,6 +429,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/policy/run", post(run_policy))
         .route("/api/policy/cancel", post(cancel_policy))
+        .route(
+            "/api/history-policy",
+            get(get_history_policy).put(save_history_policy),
+        )
+        .route("/api/history-policy/run", post(run_history_policy))
+        .route("/api/history-policy/cancel", post(cancel_history_policy))
         .route(
             "/api/{*path}",
             get(|| async { AppError::new(404, "接口不存在") })
@@ -767,12 +785,23 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
     let mutex = state.policy_lock(&origin).await;
     let policy_running = mutex.try_lock().is_err();
     let runtime = state.policy_runtime.lock().await.get(&origin).cloned();
+    let history_mutex = state.history_lock(&origin).await;
+    let history_running = history_mutex.try_lock().is_err();
+    let history_runtime = state.history_runtime.lock().await.get(&origin).cloned();
     let sweep_timeout = state.config.limits.sweep_timeout_seconds;
     let payload = store::access(&state.store, false, move |store| {
+        let media_policy = store.data.policies.get(&origin);
         let policy = policy::public(
-            store.data.policies.get(&origin),
+            media_policy,
             policy_running,
             runtime.as_ref(),
+            sweep_timeout,
+        );
+        let history_policy = history::public(
+            store.data.history_policies.get(&origin),
+            media_policy,
+            history_running,
+            history_runtime.as_ref(),
             sweep_timeout,
         );
         let mut media_jobs = store
@@ -803,10 +832,14 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
             .count();
         bridge_jobs.truncate(10);
 
-        let active_count = usize::from(policy_running) + media_running + bridge_running;
+        let active_count = usize::from(policy_running)
+            + usize::from(history_running)
+            + media_running
+            + bridge_running;
         Ok(json!({
             "activeCount": active_count,
             "policy": policy,
+            "historyPolicy": history_policy,
             "mediaJobs": media_jobs,
             "bridgeJobs": bridge_jobs
         }))
@@ -856,9 +889,9 @@ async fn save_policy(
     if input["confirm"] != true {
         return Err(AppError::new(400, "保存策略需要明确确认"));
     }
-    let settings: Settings = serde_json::from_value(input.clone())
+    let mut settings: Settings = serde_json::from_value(input.clone())
         .map_err(|_| AppError::new(400, "无效的媒体策略字段"))?;
-    settings.validate()?;
+    settings.normalize_and_validate()?;
     let origin = s.matrix.origin.clone();
     let mutex = state.policy_lock(&origin).await;
     let _guard = mutex
@@ -966,6 +999,9 @@ async fn revoke_policy_credential(
         } else {
             policy::public(None, false, None, sweep_timeout)
         };
+        if let Some(hp) = store.data.history_policies.get_mut(&origin) {
+            hp.settings.enabled = false;
+        }
         store.audit(&origin, &s.user_id, "撤销媒体调度凭据", &origin, "success");
         Ok((public, old_oauth))
     })
@@ -995,6 +1031,124 @@ async fn run_policy(
 async fn cancel_policy(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
     let (_, s) = auth(&state, &headers, true).await?;
     policy::cancel(&state, &s.matrix.origin, &s.user_id)
+        .await
+        .map(Json)
+}
+async fn get_history_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, false).await?;
+    let origin = s.matrix.origin;
+    let mutex = state.history_lock(&origin).await;
+    let running = mutex.try_lock().is_err();
+    let runtime = state.history_runtime.lock().await.get(&origin).cloned();
+    let sweep_timeout = state.config.limits.sweep_timeout_seconds;
+    let value = store::access(&state.store, false, move |store| {
+        Ok(history::public(
+            store.data.history_policies.get(&origin),
+            store.data.policies.get(&origin),
+            running,
+            runtime.as_ref(),
+            sweep_timeout,
+        ))
+    })
+    .await?;
+    Ok(Json(value))
+}
+async fn save_history_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Payload(input): Payload<Value>,
+) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, true).await?;
+    if input["confirm"] != true {
+        return Err(AppError::new(400, "保存消息保留策略需要明确确认"));
+    }
+    let mut settings: HistorySettings =
+        serde_json::from_value(input).map_err(|_| AppError::new(400, "无效的消息保留策略字段"))?;
+    settings.normalize_and_validate()?;
+    let origin = s.matrix.origin.clone();
+    let mutex = state.history_lock(&origin).await;
+    let _guard = mutex
+        .try_lock()
+        .map_err(|_| AppError::new(409, "消息历史清理运行期间不能修改策略"))?;
+    let sweep_timeout = state.config.limits.sweep_timeout_seconds;
+    let value = store::access(&state.store, true, move |store| {
+        let old = store.data.history_policies.get(&origin);
+        if old.is_none() && store.data.history_policies.len() >= 128 {
+            return Err(AppError::new(400, "消息保留策略数量达到上限"));
+        }
+        let media_policy = store.data.policies.get(&origin);
+        let (has_cred, _, cred_owner) = policy::credential_summary(media_policy);
+        if settings.enabled && !has_cred {
+            return Err(AppError::new(
+                400,
+                "启用自动清理需要先授权 OIDC 后台自动续期凭据或在媒体生命周期中保存独立管理员令牌",
+            ));
+        }
+        let enabled = settings.enabled;
+        let scope_label = match settings.scope {
+            history::RoomScope::All => "全服务器房间".to_owned(),
+            history::RoomScope::Include => format!("仅 {} 个指定房间", settings.rooms.len()),
+            history::RoomScope::Exclude => format!("排除 {} 个房间", settings.rooms.len()),
+        };
+        let detail = format!(
+            "{} · 保留 {} 天 · {} · 每 {} 小时",
+            if enabled { "已启用" } else { "已暂停" },
+            settings.retention_days,
+            scope_label,
+            settings.interval_hours
+        );
+        let policy = HistoryPolicy {
+            next_run: now() + settings.interval_hours * 3_600_000,
+            settings,
+            homeserver: origin.clone(),
+            owner: cred_owner.or_else(|| Some(s.user_id.clone())),
+            last_run: old.and_then(|p| p.last_run),
+            last_result: old.and_then(|p| p.last_result.clone()),
+            history: old.map(|p| p.history.clone()).unwrap_or_default(),
+        };
+        let public = history::public(Some(&policy), media_policy, false, None, sweep_timeout);
+        store.data.history_policies.insert(origin.clone(), policy);
+        store.audit_detail(
+            &origin,
+            &s.user_id,
+            "更新消息历史保留策略",
+            if enabled { "enabled" } else { "disabled" },
+            "success",
+            &detail,
+        );
+        Ok(public)
+    })
+    .await?;
+    Ok(Json(value))
+}
+async fn run_history_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Payload(input): Payload<Value>,
+) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, true).await?;
+    if input["confirm"] != true {
+        return Err(AppError::new(400, "清理历史消息需要明确确认"));
+    }
+    let fallback = Some((s.token.clone(), s.user_id.clone()));
+    if input["background"] == true {
+        return history::spawn(state, s.matrix.origin, true, fallback)
+            .await
+            .map(Json);
+    }
+    history::run(state, s.matrix.origin, true, fallback)
+        .await
+        .map(Json)
+}
+async fn cancel_history_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, true).await?;
+    history::cancel(&state, &s.matrix.origin, &s.user_id)
         .await
         .map(Json)
 }

@@ -1,6 +1,7 @@
 use crate::{
     config::Config,
     error::{AppError, Result},
+    history::HistoryPolicy,
     policy::Policy,
 };
 use aes_gcm::{
@@ -34,6 +35,8 @@ pub struct Data {
     pub schema_version: u32,
     #[serde(default)]
     pub policies: BTreeMap<String, Policy>,
+    #[serde(default)]
+    pub history_policies: BTreeMap<String, HistoryPolicy>,
     #[serde(default)]
     pub oauth_clients: BTreeMap<String, String>,
     #[serde(default)]
