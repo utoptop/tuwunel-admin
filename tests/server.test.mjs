@@ -16,6 +16,7 @@ async function fake(t) {
     "!cleanup:test",
     "!yB1w4A_V12RoomNoColon",
   ]);
+  let roomRoles = null;
   const adminTask = { status: "complete", failed_redactions: {} };
   const page = (room, events) =>
     events.map((event) =>
@@ -62,6 +63,13 @@ async function fake(t) {
       return send({ errcode: "M_UNRECOGNIZED" }, 404);
     if (url.pathname === "/_matrix/client/v3/login")
       return send({ access_token: "password-token", user_id: "@admin:test" });
+    if (roomRoles && url.pathname.endsWith("/state"))
+      return send({ state: roomRoles });
+    if (
+      url.pathname.endsWith("/whoami") &&
+      req.headers.authorization === "Bearer moderator-only"
+    )
+      return send({ user_id: "@a:test" });
     if (url.pathname.endsWith("/whoami"))
       return send({ user_id: "@admin:test" });
     if (
@@ -350,6 +358,7 @@ async function fake(t) {
     timelines,
     memberships,
     adminTask,
+    setRoles: (v) => (roomRoles = v),
     setAdmin: (v) => (isAdmin = v),
     setRemoteFailure: (v) => (failRemote = v),
     setRemoteTimeout: (v) => (timeoutRemote = v),
@@ -1619,4 +1628,68 @@ test("non-member remote-only administration runs the server purge with no redact
   assert.equal(purgeCalls(f).length, 1);
   assert.equal(taskCalls(f).length + redactCalls(f).length, 0);
   assert.ok(!f.upstream.calls.some((c) => c.path.includes("/join/")));
+});
+
+const localRoles = (membership) => [
+  {
+    type: "m.room.create",
+    state_key: "",
+    sender: "@a:test",
+    content: { room_version: "12" },
+  },
+  { type: "m.room.member", state_key: "@a:test", content: { membership } },
+  {
+    type: "m.room.member",
+    state_key: "@admin:test",
+    content: { membership: "join" },
+  },
+];
+test("room authorization redacts federation events by ID and never delegates admin API access", async (t) => {
+  const f = await outside(t, [event("remote")]);
+  const body = {
+    roomId: roomRequest.roomId,
+    confirmRoom: roomRequest.roomId,
+    token: "moderator-only",
+  };
+  f.upstream.setRoles(localRoles("join"));
+  assert.equal((await f.call("/room-moderator", "POST", body)).status, 200);
+  const result = await runPolicy(f);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.counts.verifiedRedactions, 1);
+  assert.equal(redactCalls(f).length, 1);
+  assert.match(redactCalls(f)[0].path, /\/redact\/\$remote\//);
+  assert.equal(redactCalls(f)[0].auth, "Bearer moderator-only");
+  assert.equal(purgeCalls(f).length, 1);
+  assert.ok(
+    f.upstream.calls
+      .filter((c) => c.path.startsWith("/_synapse/"))
+      .every((c) => c.auth === "Bearer test"),
+  );
+  assert.equal(taskCalls(f).length, 0);
+});
+test("room authorization cannot be used after departure even with unsynced purge enabled", async (t) => {
+  const f = await outside(t, [event("remote")]);
+  f.upstream.setRoles(localRoles("join"));
+  const body = {
+    roomId: roomRequest.roomId,
+    confirmRoom: roomRequest.roomId,
+    token: "moderator-only",
+  };
+  assert.equal((await f.call("/room-moderator", "POST", body)).status, 200);
+  f.upstream.setRoles(localRoles("leave"));
+  const result = await runPolicy(f, { allowUnsyncedPurge: true });
+  assert.equal(result.ok, false);
+  assert.equal(
+    redactCalls(f).length + taskCalls(f).length + purgeCalls(f).length,
+    0,
+  );
+});
+test("an administrator joined without moderation power can still use the local sender task", async (t) => {
+  const f = await outside(t, [localEvent("msg", 100)]);
+  f.upstream.memberships.add(roomRequest.roomId);
+  f.upstream.setRoles(localRoles("join"));
+  const result = await runPolicy(f);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(taskCalls(f).length, 1);
+  assert.equal(redactCalls(f).length, 0);
 });

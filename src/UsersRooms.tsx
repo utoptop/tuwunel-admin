@@ -1497,7 +1497,7 @@ function RoomDetail({
           <Button kind="primary" onClick={()=>openCleanup("media")}>清理媒体消息</Button>
         </div>}
         {tab === "roomCleanup" ? (
-          <RoomCleanup key={id} roomId={id} initialKind={cleanupKind} onStart={()=>{mutated.current=true;}}/>
+          <RoomCleanup key={id} roomId={id} session={session} initialKind={cleanupKind} onStart={()=>{mutated.current=true;}}/>
         ) : tab === "room" ? (
           overview.loading && !overview.data ? (
             <Loading />

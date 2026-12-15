@@ -1,3 +1,4 @@
+import { RoomModerator } from "./RoomModerator";
 import { replayIds, extractExport } from "./replay";
 import { useEffect, useState, useMemo } from "react";
 import {
@@ -9,7 +10,14 @@ import {
   Undo2,
   Send,
 } from "lucide-react";
-import { fmtDate, request, notifyAudit, notifyTasks, type Data } from "./api";
+import {
+  fmtDate,
+  request,
+  notifyAudit,
+  notifyTasks,
+  type Session,
+  type Data,
+} from "./api";
 import { Badge, Button, ErrorBox } from "./ui";
 
 const modes = [
@@ -22,13 +30,16 @@ export type CleanupKind = (typeof modes)[number][0];
 
 export function RoomCleanup({
   roomId,
+  session,
   initialKind,
   onStart,
 }: {
   roomId: string;
+  session: Session;
   initialKind: CleanupKind;
   onStart: () => void;
 }) {
+  const [authorize, setAuthorize] = useState(false);
   const [kind, setKind] = useState<CleanupKind>(initialKind);
   const [before, setBefore] = useState("");
   const [eventId, setEventId] = useState("");
@@ -124,8 +135,40 @@ export function RoomCleanup({
       setBusy("");
     }
   }
+  if (authorize)
+    return (
+      <RoomModerator
+        inline
+        roomId={roomId}
+        changed={invalidate}
+        beforeRedirect={() => {
+          sessionStorage.removeItem("retention-return");
+          sessionStorage.setItem(
+            "cleanup-return",
+            JSON.stringify({
+              roomId,
+              kind,
+              user: session.userId,
+              origin: session.homeserver,
+              at: Date.now(),
+            }),
+          );
+        }}
+        close={() => setAuthorize(false)}
+      />
+    );
   return (
     <div className="stack room-cleanup">
+      <div className="ret-head">
+        <small>服务器管理员可直接清理本机历史</small>
+        <Button
+          kind="text"
+          disabled={blocked}
+          onClick={() => setAuthorize(true)}
+        >
+          房间权限与授权
+        </Button>
+      </div>
       {job && (
         <div
           className={
@@ -370,27 +413,38 @@ export function RoomCleanup({
               检测到时间戳乱序。只清理首条未过期消息之前的本机记录，后续过期消息仍会撤回。
             </div>
           )}
-          <div className="muted">执行账号 · {preview.executor}</div>
-          {preview.matched > 0 && preview.executorJoined == null && (
-            <div className="notice warning">
-              无法核实成员状态，请先确认此账号已加入房间。
-            </div>
-          )}
-          {preview.matched > 0 && replay && preview.executorJoined === false ? (
+          <div className="muted">
+            服务器清理 · {preview.executor}
+            {preview.moderator && <div>房间撤回 · {preview.moderator}</div>}
+          </div>
+          {!preview.moderator &&
+            !preview.adminRedaction &&
+            preview.matched > 0 &&
+            preview.executorJoined == null && (
+              <div className="notice warning">
+                未能核实房间权限。可查看上方房间权限，为本服房管授权。
+              </div>
+            )}
+          {!preview.moderator &&
+          preview.matched > 0 &&
+          replay &&
+          preview.executorJoined === false ? (
             <ErrorBox error="补发目标已不在服务器上，无法按原发送者执行管理员撤回。补发需要有房间撤回权限的成员账号。" />
           ) : preview.adminRedaction?.unsynced > 0 ? (
             <ErrorBox
-              error={`${preview.adminRedaction.unsynced} 条消息无法按原发送者撤回。单房间任务不会跳过这些消息。按保留天数清理服务器副本，请使用消息保留中的管理员清理。`}
+              error={`${preview.adminRedaction.unsynced} 条消息无法按原发送者撤回。请在上方授权有撤回权限的本服房管后重新预览。`}
             />
           ) : !preview.matched && !preview.purgeableEvents ? (
             <span className="muted">没有可操作的消息。</span>
           ) : (
             <>
               <p>
-                {preview.adminRedaction
-                  ? "使用服务器管理员接口，无需入房。服务器将以原本地发送者身份撤回对应消息。"
-                  : "将使用当前管理员账号的房间权限执行。"}
-                撤回会同步到客户端及联邦房间，无法撤销。
+                {preview.moderator
+                  ? "以已授权房管身份撤回目标事件。"
+                  : preview.adminRedaction
+                    ? "使用服务器管理员接口，无需入房。服务器将以原本地发送者身份撤回对应消息。"
+                    : "将使用当前管理员账号的房间权限执行。"}
+                客户端和联邦服务器同步后可收到撤回通知。此操作无法撤销。
               </p>
               <label className="field">
                 <span>输入完整房间 ID 确认</span>

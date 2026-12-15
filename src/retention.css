@@ -27,8 +27,8 @@
 .ret-grid {
   display: grid;
   gap: 16px;
-  grid-template-columns: minmax(0, 1.55fr) minmax(285px, 1fr);
-  align-items: start;
+  grid-template-columns: minmax(0, 1.22fr) minmax(310px, 1fr);
+  align-items: stretch;
 }
 .retention h3 {
   display: flex;
@@ -151,43 +151,171 @@
   padding-top: 15px;
   border-top: 1px solid var(--border);
 }
-.ret-method,
-.ret-method > div {
-  display: grid;
+.ret-nav,
+.ret-nav > div,
+.ret-nav button,
+.ret-method button,
+.ret-roles > div,
+.ret-consent {
+  display: flex;
+  align-items: center;
   gap: 9px;
   min-width: 0;
 }
+.ret-nav {
+  justify-content: space-between;
+  color: var(--text-secondary);
+  padding: 0 2px;
+  flex-wrap: wrap;
+}
+.ret-nav button {
+  color: inherit;
+  font-size: 13px;
+  padding: 5px 8px;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+}
+.ret-nav button span {
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-inset);
+  font-variant-numeric: tabular-nums;
+}
+.ret-nav button[aria-pressed="true"] {
+  color: var(--accent);
+  font-weight: 650;
+}
+.ret-nav button[aria-pressed="true"] span {
+  color: white;
+  background: var(--accent);
+}
+.ret-nav button:enabled:hover {
+  background: var(--bg-inset);
+}
 .ret-method > div {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr));
+  display: grid;
+  gap: 7px;
+  min-width: 0;
 }
 .ret-method button {
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   color: var(--text);
-  background: var(--bg-surface);
-  border-radius: 10px;
+  background: var(--bg-inset);
+  border-radius: 11px;
   text-align: left;
-  padding: 11px 12px;
+  padding: 10px 13px;
   font-size: 13px;
+  gap: 11px;
+}
+.ret-method button i {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  border: 1.5px solid var(--text-secondary);
+  border-radius: 50%;
 }
 .ret-method button[aria-pressed="true"] {
-  border-color: var(--accent);
-  color: var(--accent);
   background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+}
+.ret-method button[aria-pressed="true"] i {
+  border: 4.5px solid var(--accent);
+  background: var(--bg-surface);
+}
+.ret-method button:hover {
+  border-color: var(--accent);
 }
 .ret-method button small {
-  margin-top: 3px;
+  margin-top: 2px;
 }
-@media (max-width: 600px) {
-  .ret-method > div {
-    grid-template-columns: 1fr;
-  }
-  .ret-method button {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: baseline;
-    justify-content: space-between;
-    column-gap: 7px;
-  }
+.ret-options {
+  gap: 20px;
+}
+.ret-options fieldset {
+  gap: 18px;
+}
+.ret-options .ret-room {
+  background: var(--bg-inset);
+  border-radius: 12px;
+  padding: 10px;
+  min-width: 0;
+}
+.ret-selected {
+  grid-template-columns: minmax(0, 1fr);
+}
+.ret-options .ret-room .btn {
+  flex-shrink: 0;
+}
+.ret-options .ret-room b {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ret-explain {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-inset);
+}
+.ret-grant code,
+.ret-roles b {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.ret-grant p {
+  margin: 0;
+  line-height: 1.65;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.ret-grant .inline {
+  justify-content: end;
+}
+.ret-roles {
+  display: grid;
+  gap: 10px;
+  border-radius: 12px;
+  background: var(--bg-inset);
+  padding: 15px;
+  font-size: 13px;
+}
+.ret-roles > div {
+  flex-wrap: wrap;
+  align-items: baseline;
+}
+.ret-roles > div > span:first-child {
+  width: 102px;
+  color: var(--text-secondary);
+}
+.ret-roles > div b {
+  flex: 1 1 130px;
+  font-weight: 550;
+}
+.ret-consent {
+  font-size: 13px;
+  line-height: 1.5;
+}
+.ret-consent input {
+  flex: none;
+}
+.ret-review .ret-rows {
+  max-height: 46vh;
+  overflow: auto;
+}
+.ret-review .ret-rows > details {
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 12px;
+}
+.ret-review .ret-rows > details + details {
+  margin-top: 8px;
 }
 .ret-unit {
   display: flex;
@@ -406,7 +534,7 @@
     font-size: 11px;
   }
   .ret-preset button {
-    flex: 1 0 21%;
+    flex: 1 0 30%;
   }
   .ret-actions > span {
     width: 100%;
@@ -430,5 +558,37 @@
   .cleanup-mode {
     display: grid;
     grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (max-width: 690px) {
+  .ret-nav,
+  .ret-nav > div,
+  .ret-nav button {
+    gap: 4px;
+  }
+  .ret-nav button {
+    padding: 4px 1px;
+    font-size: 12px;
+  }
+  .ret-nav button span {
+    width: 19px;
+    height: 19px;
+  }
+  .ret-room {
+    gap: 4px;
+  }
+  .ret-actions .btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+  .ret-grant .inline {
+    flex-wrap: wrap;
+  }
+  .ret-roles > div > span:first-child {
+    width: 100%;
+  }
+  .ret-review .ret-rows {
+    max-height: none;
   }
 }

@@ -31,6 +31,7 @@ pub(super) struct Action<'a> {
     pub room: &'a str,
     pub sel: &'a Selection<'a>,
     pub plan: &'a RoomInspection,
+    pub moderator: Option<&'a moderator::Grant>,
     pub sync: bool,
     pub allow_unsynced: bool,
     pub timeout: Option<u64>,
@@ -48,6 +49,7 @@ impl Action<'_> {
             room,
             sel,
             plan,
+            moderator,
             sync,
             allow_unsynced,
             timeout,
@@ -85,11 +87,32 @@ impl Action<'_> {
                     progress(submitted, Phase::Sending).await;
                 }
             } else {
+                let mut delegated = None;
                 for (i, event) in plan.targets.iter().enumerate() {
                     if i % 25 == 0 {
                         auth.ensure_fresh(state, &matrix.origin).await?;
+                        if let Some(grant) = moderator {
+                            delegated = Some(
+                                moderator::token(
+                                    state,
+                                    matrix,
+                                    &auth.token,
+                                    room,
+                                    sel.server,
+                                    grant,
+                                )
+                                .await?,
+                            );
+                        }
                     }
-                    let receipt = scan::redact(matrix, &auth.token, room, event, timeout).await?;
+                    let receipt = scan::redact(
+                        matrix,
+                        delegated.as_deref().unwrap_or(&auth.token),
+                        room,
+                        event,
+                        timeout,
+                    )
+                    .await?;
                     if sel.kind == Kind::Replay {
                         receipts.push((event.clone(), receipt));
                     }

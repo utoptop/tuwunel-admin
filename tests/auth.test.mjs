@@ -137,6 +137,28 @@ async function upstream(t, options = {}) {
       });
     }
     if (u.pathname === "/revoke") return send({});
+    if (
+      options.room &&
+      u.pathname.endsWith("/whoami") &&
+      req.headers.authorization !== "Bearer admin-web-token"
+    )
+      return send({ user_id: "@owner:test" });
+    if (options.room && u.pathname.endsWith("/state"))
+      return send({
+        state: [
+          {
+            type: "m.room.create",
+            state_key: "",
+            sender: "@owner:test",
+            content: { room_version: "12" },
+          },
+          {
+            type: "m.room.member",
+            state_key: "@owner:test",
+            content: { membership: "join" },
+          },
+        ],
+      });
     if (u.pathname.endsWith("/whoami")) return send({ user_id: "@admin:test" });
     if (u.pathname.includes("/_synapse/admin/v2/users/"))
       return send({ admin });
@@ -687,4 +709,65 @@ test("policy OAuth credential authorizes independently, auto-refreshes on cleanu
       (c) => c.path === "/revoke" && c.data.token === "rotated-refresh",
     ),
   );
+});
+
+test("room OAuth preserves the server session and encrypts a revocable room-specific credential", async (t) => {
+  const { app, up } = await fixture(t, { oauth: true, room: true });
+  const login = await post(app, "/login", { accessToken: "admin-web-token" });
+  const cookie = sessionCookie(login.res);
+  const headers = { cookie, "x-csrf-token": login.data.csrf };
+  const body = { roomId: "!room:test", confirmRoom: "!room:test" };
+  const status = async (room) =>
+    (
+      await fetch(
+        app.base + "/api/room-moderator?roomId=" + encodeURIComponent(room),
+        { headers: { cookie } },
+      )
+    ).json();
+  const start = await post(app, "/room-moderator/auth/start", body, headers);
+  assert.equal(start.res.status, 200, JSON.stringify(start.data));
+  const ac = start.res.headers.get("set-cookie").split(";")[0];
+  const begun = await fetch(start.data.url, { redirect: "manual" });
+  const cb = new URL(begun.headers.get("location"));
+  // A cross-site redirect only supplies the Lax nonce, never the Strict admin cookie.
+  const done = await callback(app, cb, ac);
+  assert.equal(done.headers.get("location"), "/?room_auth=ok#rooms");
+  assert.equal((await status(body.roomId)).owner, "@owner:test");
+  assert.equal((await status("!unrelated:test")).owner, null);
+  assert.ok(
+    up.calls.some(
+      (c) => c.path.endsWith("/state") && c.auth === "Bearer admin-web-token",
+    ),
+  );
+  assert.doesNotMatch(
+    await readFile(join(app.directory, "state.json"), "utf8"),
+    /oauth-access|initial-refresh/,
+  );
+  assert.equal(
+    (await post(app, "/room-moderator/revoke", body, headers)).res.status,
+    200,
+  );
+  assert.equal((await status(body.roomId)).owner, null);
+  assert.ok(up.calls.some((c) => c.path === "/revoke"));
+});
+
+test("changing the admin session during a room grant rejects the callback", async (t) => {
+  const { app, up } = await fixture(t, { oauth: true, room: true });
+  const login = await post(app, "/login", { accessToken: "admin-web-token" });
+  const cookie = sessionCookie(login.res);
+  const headers = { cookie, "x-csrf-token": login.data.csrf };
+  const body = { roomId: "!room:test", confirmRoom: "!room:test" };
+  const start = await post(app, "/room-moderator/auth/start", body, headers);
+  const ac = start.res.headers.get("set-cookie").split(";")[0];
+  const begun = await fetch(start.data.url, { redirect: "manual" });
+  const cb = new URL(begun.headers.get("location"));
+  const done = await callback(app, cb, "ta_session=other; " + ac);
+  assert.equal(done.headers.get("location"), "/?room_auth=expired#rooms");
+  assert.ok(up.calls.some((c) => c.path === "/revoke"));
+  const info = await (
+    await fetch(app.base + "/api/room-moderator?roomId=!room:test", {
+      headers: { cookie },
+    })
+  ).json();
+  assert.equal(info.owner, null);
 });

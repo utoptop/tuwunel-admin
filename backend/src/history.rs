@@ -23,6 +23,7 @@ const MAX_SERVER_ROOMS: usize = 50_000;
 const MAX_RECORDED_ERRORS: usize = 40;
 mod admin;
 mod apply;
+pub mod moderator;
 use apply::{Action, Outcome};
 pub mod cleanup;
 mod scan;
@@ -202,6 +203,7 @@ pub async fn preview(
         Ok(credential_summary(s.data.policies.get(&origin)))
     })
     .await?;
+    let grants = moderator::list(state, &matrix.origin).await?;
     let executor = if background {
         owner.as_deref()
     } else {
@@ -254,17 +256,39 @@ pub async fn preview(
     let mut rooms_out = Vec::with_capacity(sample_targets.len());
     for room_id in &sample_targets {
         let executor_joined = joined.as_ref().map(|ids| ids.contains(room_id));
-        let insp = inspect_room_for_cutoff(
+        let moderator = grants.get(room_id).filter(|_| settings.sync_redactions);
+        let use_admin = settings.sync_redactions
+            && moderator.is_none()
+            && moderator::use_admin_task(
+                matrix,
+                token,
+                room_id,
+                &local_server,
+                executor.unwrap_or(actor),
+                executor_joined,
+            )
+            .await;
+        let mut insp = inspect_room_for_cutoff(
             matrix,
             token,
             room_id,
             cutoff,
             settings.delete_local_events,
             &local_server,
-            executor_joined == Some(false),
+            use_admin,
             req_timeout,
         )
         .await;
+        if let Some(grant) = moderator
+            && let Err(e) =
+                moderator::verify_role(matrix, token, room_id, &local_server, &grant.user).await
+        {
+            insp = RoomInspection {
+                reason: Some(format!("房间授权需要更新。{}", e.message)),
+                eligible_truncated: true,
+                ..Default::default()
+            };
+        }
         let recent_purges = fetch_room_purge_history(matrix, token, room_id, req_timeout).await;
         let total_previously_purged: u64 = recent_purges
             .iter()
@@ -339,6 +363,7 @@ pub async fn preview(
         rooms_out.push(json!({
             "roomId": room_id,
             "executorJoined": executor_joined,
+            "moderator":moderator.map(|g|&g.user),
             "adminRedaction": insp.admin.as_ref().map(admin::AdminPlan::summary),
             "roomName": room_names.get(room_id).cloned(),
             "inspected": insp.inspected,
@@ -366,6 +391,7 @@ pub async fn preview(
     Ok(json!({
         "nowTs": now_ts,
         "executor": executor,
+        "grantsRevision":moderator::revision(&grants),
         "credentialType": if background { kind } else { "session" },
         "cutoffTs": cutoff,
         "retentionDays": settings.retention_days,
@@ -865,6 +891,7 @@ async fn execute(
             None
         };
 
+        let grants = moderator::list(&state, &origin).await?;
         for (idx, room_id) in targets.iter().enumerate() {
             if idx > 0 && idx % 10 == 0 {
                 auth.ensure_fresh(&state, &origin).await?;
@@ -893,6 +920,9 @@ async fn execute(
             )
             .await;
 
+            let moderator = grants
+                .get(room_id)
+                .filter(|_| policy.settings.sync_redactions);
             let sel = Selection {
                 kind: Kind::Time,
                 cutoff,
@@ -900,7 +930,17 @@ async fn execute(
                 replay_ids: &[],
                 delete_local: policy.settings.delete_local_events,
                 server: &local_server,
-                admin_redaction: joined.as_ref().is_some_and(|ids| !ids.contains(room_id)),
+                admin_redaction: policy.settings.sync_redactions
+                    && moderator.is_none()
+                    && moderator::use_admin_task(
+                        &matrix,
+                        &auth.token,
+                        room_id,
+                        &local_server,
+                        &actor_name,
+                        joined.as_ref().map(|ids| ids.contains(room_id)),
+                    )
+                    .await,
             };
             let mut insp = RoomInspection::default();
             let mut sent = 0;
@@ -911,6 +951,7 @@ async fn execute(
                 Ok(plan) => {
                     insp = plan;
                     let action = Action {
+                        moderator,
                         state: &state,
                         matrix: &matrix,
                         room: room_id,
@@ -958,7 +999,9 @@ async fn execute(
             if sent > 0 {
                 redacted_rooms += 1;
             }
-            let purge_mode = if insp.admin.is_some() {
+            let purge_mode = if moderator.is_some() {
+                "moderator_redact_then_purge"
+            } else if insp.admin.is_some() {
                 "admin_redact_then_purge"
             } else if sync {
                 "redact_then_purge"
@@ -999,6 +1042,7 @@ async fn execute(
                 "status": item_status,
                 "purgedEvents": item_purged,
                 "purgeMode": purge_mode,
+                "moderator":moderator.map(|g|&g.user),
                 "redactedEvents":sent,
                 "verifiedRedactions":verified_here,
                 "matched":insp.targets.len(),
@@ -1268,6 +1312,7 @@ pub async fn cancel(state: &AppState, origin: &str, actor: &str) -> Result<Value
 pub struct Review {
     settings: HistorySettings,
     preview_at: u64,
+    grants_revision: Option<String>,
 }
 
 pub async fn spawn(
@@ -1283,7 +1328,9 @@ pub async fn spawn(
     let reviewed_cutoff = if let Some(mut review) = review {
         review.settings.normalize_and_validate()?;
         let ts = now();
-        if review.settings != policy.settings
+        let revision = moderator::revision(&moderator::list(&state, &origin).await?);
+        if review.grants_revision.is_some_and(|v| v != revision)
+            || review.settings != policy.settings
             || review.preview_at > ts
             || ts - review.preview_at > 600_000
         {

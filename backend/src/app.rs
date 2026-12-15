@@ -251,6 +251,27 @@ pub async fn auth(
     mutation: bool,
 ) -> Result<(String, Session)> {
     let id = cookie_id(headers).ok_or_else(|| AppError::new(401, "会话已过期，请重新登录"))?;
+    active_session(state, id, mutation.then_some(headers)).await
+}
+
+// A cross-site OAuth callback may only carry the single-use SameSite=Lax
+// nonce. Its server-side pending grant is tied to the initiating session.
+pub(crate) async fn room_callback_session(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: String,
+) -> Result<Session> {
+    if cookie_id(headers).is_some_and(|current| current != id) {
+        return Err(AppError::new(401, "授权期间管理员会话已变更"));
+    }
+    active_session(state, id, None).await.map(|(_, s)| s)
+}
+
+async fn active_session(
+    state: &AppState,
+    id: String,
+    mutation_headers: Option<&HeaderMap>,
+) -> Result<(String, Session)> {
     let mut session = state
         .sessions
         .read()
@@ -259,7 +280,7 @@ pub async fn auth(
         .cloned()
         .filter(|s| s.expires > now())
         .ok_or_else(|| AppError::new(401, "会话已过期，请重新登录"))?;
-    if mutation {
+    if let Some(headers) = mutation_headers {
         let csrf = headers
             .get("x-csrf-token")
             .map(|v| v.as_bytes())
@@ -443,6 +464,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/tasks/overview", get(tasks_overview))
         .route("/api/policy", get(get_policy).put(save_policy))
         .route("/api/policy/auth/start", post(authentication::start_policy))
+        .route(
+            "/api/room-moderator",
+            get(history::moderator::info).post(history::moderator::bind),
+        )
+        .route(
+            "/api/room-moderator/revoke",
+            post(history::moderator::unbind),
+        )
+        .route(
+            "/api/room-moderator/auth/start",
+            post(authentication::start_room),
+        )
         .route(
             "/api/policy/credential/revoke",
             post(revoke_policy_credential),

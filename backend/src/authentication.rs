@@ -59,6 +59,7 @@ pub struct Pending {
 enum Purpose {
     Login,
     Policy { actor: String },
+    Room { session_id: String, room: String },
 }
 #[derive(Clone)]
 enum Flow {
@@ -404,6 +405,39 @@ pub async fn start_policy(
     headers: HeaderMap,
 ) -> Result<Response> {
     let (_, s) = app::auth(&state, &headers, true).await?;
+    start_grant(
+        state,
+        addr,
+        &s.matrix.origin,
+        Purpose::Policy { actor: s.user_id },
+    )
+    .await
+}
+pub async fn start_room(
+    State(state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Payload(input): Payload<crate::history::moderator::Bind>,
+) -> Result<Response> {
+    let (session_id, s) = app::auth(&state, &headers, true).await?;
+    input.validate()?;
+    start_grant(
+        state,
+        addr,
+        &s.matrix.origin,
+        Purpose::Room {
+            session_id,
+            room: input.room_id,
+        },
+    )
+    .await
+}
+async fn start_grant(
+    state: AppState,
+    addr: SocketAddr,
+    origin: &str,
+    purpose: Purpose,
+) -> Result<Response> {
     app::limit(
         &state.attempts,
         addr.ip(),
@@ -411,11 +445,15 @@ pub async fn start_policy(
         state.config.limits.login_window_seconds * 1000,
     )
     .await?;
-    let d = discover(&state, Some(&s.matrix.origin)).await?;
+    let d = discover(&state, Some(origin)).await?;
     let id = random_hex(32);
     let nonce = random_hex(32);
     let redirect = format!("{}/api/auth/callback", state.config.server.public_url);
-    let (url, flow) = build_oauth_flow(&state, &d, redirect, &id).await?;
+    let (mut url, flow) = build_oauth_flow(&state, &d, redirect, &id).await?;
+    if matches!(purpose, Purpose::Room { .. }) {
+        url.query_pairs_mut()
+            .append_pair("prompt", "select_account consent");
+    }
     let mut pending = state.pending_auth.lock().await;
     pending.retain(|_, p| p.expires > now());
     if pending.len() >= 1024 {
@@ -428,7 +466,7 @@ pub async fn start_policy(
             nonce: nonce.clone(),
             expires: now() + 600000,
             flow,
-            purpose: Purpose::Policy { actor: s.user_id },
+            purpose,
         },
     );
     let mut response = Json(json!({"url":url.as_str()})).into_response();
@@ -512,11 +550,13 @@ pub async fn callback(
     headers: HeaderMap,
     Query(input): Query<Callback>,
 ) -> Response {
-    let (is_policy, result) = complete(&state, &headers, input).await;
+    let (is_policy, is_room, result) = complete(&state, &headers, input).await;
     let mut response = match result {
         Ok(mut response) => {
             *response.status_mut() = axum::http::StatusCode::SEE_OTHER;
-            let target = if is_policy {
+            let target = if is_room {
+                "/?room_auth=ok#rooms"
+            } else if is_policy {
                 "/?policy_auth=ok#media"
             } else {
                 "/"
@@ -528,7 +568,15 @@ pub async fn callback(
             response
         }
         Err(error) => {
-            if is_policy {
+            if is_room {
+                let code = match error.status.as_u16() {
+                    403 => "permission",
+                    409 => "busy",
+                    400 | 401 => "expired",
+                    _ => "failed",
+                };
+                Redirect::to(&format!("/?room_auth={code}#rooms")).into_response()
+            } else if is_policy {
                 let code = if error.code == "M_NO_REFRESH" {
                     "no_refresh"
                 } else {
@@ -559,9 +607,9 @@ async fn complete(
     state: &AppState,
     headers: &HeaderMap,
     input: Callback,
-) -> (bool, Result<Response>) {
+) -> (bool, bool, Result<Response>) {
     let Some(id) = input.state.as_deref() else {
-        return (false, Err(AppError::new(400, "认证状态缺失")));
+        return (false, false, Err(AppError::new(400, "认证状态缺失")));
     };
     let cookie = app::cookie_value(headers, "ta_auth").unwrap_or_default();
     let pending = {
@@ -571,6 +619,7 @@ async fn complete(
         }) else {
             return (
                 false,
+                false,
                 Err(AppError::new(400, "认证已过期或不是当前浏览器发起")),
             );
         };
@@ -579,8 +628,9 @@ async fn complete(
         p
     };
     let is_policy = matches!(pending.purpose, Purpose::Policy { .. });
+    let is_room = matches!(pending.purpose, Purpose::Room { .. });
     let result = complete_pending(state, headers, pending, input).await;
-    (is_policy, result)
+    (is_policy, is_room, result)
 }
 async fn complete_pending(
     state: &AppState,
@@ -642,6 +692,26 @@ async fn complete_pending(
     };
     match pending.purpose {
         Purpose::Login => app::finish_login(state, headers, matrix, token, true, oauth).await,
+        Purpose::Room { session_id, room } => {
+            let oauth = oauth
+                .ok_or_else(|| AppError::new(400, "缺少房间授权"))?
+                .lock()
+                .await
+                .clone();
+            let result = async {
+                let s = app::room_callback_session(state, headers, session_id).await?;
+                if s.matrix.origin != pending.origin || !oauth.has_refresh() {
+                    return Err(AppError::new(400, "请重新发起房间授权"));
+                }
+                crate::history::moderator::save(state, &s, &room, token, Some(oauth.clone())).await
+            }
+            .await;
+            if let Err(error) = result {
+                oauth.revoke(&state.config, &pending.origin).await;
+                return Err(error);
+            }
+            Ok(Json(json!({"ok":true})).into_response())
+        }
         Purpose::Policy { actor } => {
             let oauth = oauth.ok_or_else(|| AppError::new(400, "媒体调度授权仅支持 OIDC 流程"))?;
             let oauth_session = oauth.lock().await.clone();

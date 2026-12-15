@@ -84,10 +84,19 @@ impl Request {
         })
     }
 
-    fn hash(&self, session: &str, ts: u64, plan: &RoomInspection) -> String {
+    fn hash(
+        &self,
+        session: &str,
+        ts: u64,
+        plan: &RoomInspection,
+        moderator: Option<&moderator::Grant>,
+    ) -> String {
         let mut digest = Sha256::new();
         digest.update(session.as_bytes());
         digest.update(ts.to_be_bytes());
+        if let Some(m) = moderator {
+            digest.update(m.revision());
+        }
         digest.update(serde_json::to_vec(self).expect("serializable room request"));
         digest.update(plan.fingerprint.as_bytes());
         digest.update([u8::from(plan.admin.is_some())]);
@@ -112,13 +121,35 @@ impl Request {
         &self,
         state: &AppState,
         session: &Session,
-    ) -> Result<(RoomInspection, Option<bool>)> {
+    ) -> Result<(RoomInspection, Option<bool>, Option<moderator::Grant>)> {
         let server = local_server_name(&session.user_id, &session.matrix.origin);
         let mut selection = self.select(&server)?;
         let joined = joined_rooms(&session.matrix, &session.token, &session.user_id)
             .await
             .map(|ids| ids.contains(&self.room_id));
-        selection.admin_redaction = joined == Some(false);
+        let moderator = moderator::list(state, &session.matrix.origin)
+            .await?
+            .remove(&self.room_id);
+        if let Some(grant) = &moderator {
+            moderator::verify_role(
+                &session.matrix,
+                &session.token,
+                &self.room_id,
+                &server,
+                &grant.user,
+            )
+            .await?;
+        } else if self.kind != Kind::Replay {
+            selection.admin_redaction = moderator::use_admin_task(
+                &session.matrix,
+                &session.token,
+                &self.room_id,
+                &server,
+                &session.user_id,
+                joined,
+            )
+            .await;
+        }
         let plan = scan(
             &session.matrix,
             &session.token,
@@ -127,7 +158,7 @@ impl Request {
             Some(state.config.limits.request_timeout_seconds.max(60)),
         )
         .await?;
-        Ok((plan, joined))
+        Ok((plan, joined, moderator))
     }
 }
 
@@ -137,12 +168,12 @@ pub async fn preview(
     Payload(input): Payload<Request>,
 ) -> Result<Json<Value>> {
     let (sid, s) = auth(&state, &headers, true).await?;
-    let (plan, joined) = input.inspect(&state, &s).await?;
+    let (plan, joined, moderator) = input.inspect(&state, &s).await?;
     let ts = now();
     Ok(Json(json!({
-        "executor":s.user_id, "executorJoined":joined,
+        "moderator":moderator.as_ref().map(|g|&g.user),"executor":s.user_id, "executorJoined":joined,
         "adminRedaction":plan.admin.as_ref().map(admin::AdminPlan::summary),
-        "roomId":input.room_id,"kind":input.kind,"previewAt":ts,"planId":input.hash(&sid,ts,&plan),
+        "roomId":input.room_id,"kind":input.kind,"previewAt":ts,"planId":input.hash(&sid,ts,&plan,moderator.as_ref()),
         "presentEvents":plan.present_events,
         "matched":plan.targets.len(),"encryptedSkipped":plan.encrypted_skipped,
         "alreadyRedacted":plan.already_redacted,"skippedLocal":plan.skipped_local_messages,
@@ -169,11 +200,11 @@ pub async fn run(
     if now().saturating_sub(ts) > 600_000 {
         return Err(AppError::new(409, "预览已过期，请重新预览"));
     }
-    let (plan, _) = input.inspect(&state, &s).await?;
+    let (plan, _, moderator) = input.inspect(&state, &s).await?;
     let checked_at = now();
     if ts > checked_at
         || checked_at.saturating_sub(ts) > 600_000
-        || input.plan_id.as_deref() != Some(&input.hash(&sid, ts, &plan))
+        || input.plan_id.as_deref() != Some(&input.hash(&sid, ts, &plan, moderator.as_ref()))
     {
         return Err(AppError::new(409, "预览已过期或清理范围已变化，请重新预览"));
     }
@@ -182,7 +213,7 @@ pub async fn run(
     }
     let (tx, mut rx) = watch::channel(false);
     let data = json!({"roomId":input.room_id,"kind":input.kind,"jobId":input.plan_id,
-        "running":true,"startedAt":now(),"matched":plan.targets.len(),"redactedEvents":0,
+        "moderator":moderator.as_ref().map(|g|&g.user),"running":true,"startedAt":now(),"matched":plan.targets.len(),"redactedEvents":0,
         "encryptedSkipped":plan.encrypted_skipped,"stage":"正在启动"});
     audit_detail(
         &state,
@@ -232,6 +263,7 @@ pub async fn run(
             admin_redaction: plan.admin.is_some(),
         };
         let action = Action {
+            moderator: moderator.as_ref(),
             state: &state,
             matrix: &s.matrix,
             room: &input.room_id,

@@ -340,6 +340,83 @@ try {
   console.log(
     "Non-member admin redacted via the admin task. Peer received /sync, retained boundary intact, administrator stayed outside.",
   );
+  const member = (await register("member")).data;
+  await client(
+    prefix + "invite",
+    "POST",
+    { user_id: member.user_id },
+    observer,
+  );
+  await client(prefix + "join", "POST", {}, member.access_token);
+  const grant = { roomId: privateRoom, confirmRoom: privateRoom };
+  const roleInfo = await api(
+    "/room-moderator?roomId=" + encodeURIComponent(privateRoom),
+  );
+  assert.equal(roleInfo.roles.localCreator, true);
+  assert.deepEqual(roleInfo.roles.moderators, [peer.data.user_id]);
+  await api(
+    "/room-moderator",
+    "POST",
+    { ...grant, token: member.access_token },
+    403,
+  );
+  const departed = await client(
+    prefix + "send/m.room.message/" + crypto.randomUUID(),
+    "PUT",
+    { msgtype: "m.image", body: "expired", url: "mxc://matrix.test/test" },
+    member.access_token,
+  );
+  await client(prefix + "leave", "POST", {}, member.access_token);
+  const clean = { roomId: privateRoom, kind: "media", deleteLocalEvents: true };
+  const denied = await api("/room-cleanup/preview", "POST", clean);
+  assert.equal(denied.adminRedaction.departed, 1);
+  await api("/room-moderator", "POST", { ...grant, token: observer });
+  const approved = await api("/room-cleanup/preview", "POST", clean);
+  assert.equal(approved.moderator, peer.data.user_id);
+  assert.equal(approved.matched, 1);
+  await api(
+    "/room-cleanup/run",
+    "POST",
+    {
+      ...clean,
+      confirmRoom: privateRoom,
+      planId: denied.planId,
+      previewAt: denied.previewAt,
+    },
+    409,
+  );
+  const beforeModeration = await sync();
+  await api("/room-cleanup/run", "POST", {
+    ...clean,
+    confirmRoom: privateRoom,
+    planId: approved.planId,
+    previewAt: approved.previewAt,
+  });
+  for (let i = 0; i < 100; i++) {
+    outside = await api("/room-cleanup");
+    if (!outside.running) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(outside.verifiedRedactions, 1, JSON.stringify(outside));
+  const moderation = await sync(beforeModeration.next_batch);
+  assert.ok(
+    moderation.rooms.join[privateRoom].timeline.events.some(
+      (e) =>
+        e.type === "m.room.redaction" &&
+        e.sender === peer.data.user_id &&
+        (e.redacts ?? e.content.redacts) === departed.event_id,
+    ),
+  );
+  assert.ok(!(await client("joined_rooms")).joined_rooms.includes(privateRoom));
+  await api("/room-moderator/revoke", "POST", grant);
+  assert.equal(
+    (await api("/room-moderator?roomId=" + encodeURIComponent(privateRoom)))
+      .owner,
+    null,
+  );
+  console.log(
+    "Authorized room creator redacted a departed member's media, server admin stayed outside, ordinary member refused, grant revoked.",
+  );
 } finally {
   await app.stop();
 }

@@ -41,7 +41,8 @@ import {
   useLoad,
 } from "./ui";
 import Avatar from "./Avatar";
-import { RoomCleanup } from "./RoomCleanup";
+import { RoomModerator } from "./RoomModerator";
+import { RoomCleanup, type CleanupKind } from "./RoomCleanup";
 import { InfiniteEnd, useInfinite } from "./infinite";
 import type { Operate } from "./UsersRooms";
 import "./retention.css";
@@ -219,6 +220,7 @@ function RoomRows({
   prior,
   cutoff,
   onReplay,
+  onAuthorize,
   onAdd,
   preview = false,
 }: {
@@ -226,6 +228,7 @@ function RoomRows({
   prior: Data;
   cutoff: number;
   onReplay: (id: string) => void;
+  onAuthorize: (id: string) => void;
   onAdd?: (id: string) => void;
   preview?: boolean;
 }) {
@@ -274,22 +277,36 @@ function RoomRows({
                 最早消息 {fmtDate(r.oldestMessageTs)}　·　最新事件{" "}
                 {fmtDate(r.newestEventTs)}
               </div>
+              {r.moderator && <div>房管撤回 · {r.moderator}</div>}
+              {preview && (
+                <div className="inline">
+                  <Button kind="text" onClick={() => onAuthorize(r.roomId)}>
+                    <ShieldCheck size={14} />
+                    {r.moderator ? "管理授权" : "房间权限与授权"}
+                  </Button>
+                </div>
+              )}
               {adminPlan && (
                 <div>
                   管理员接口 · 无需入房
                   {adminPlan.unsynced > 0 && (
                     <small>
-                      无法同步撤回 {fmt(adminPlan.unsynced)} 条，其中联邦消息{" "}
-                      {fmt(adminPlan.remote)} 条、 发送者已离房{" "}
-                      {fmt(adminPlan.departed)} 条、时间冲突{" "}
-                      {fmt(adminPlan.ambiguous)} 条， 其他类型{" "}
-                      {fmt(
-                        adminPlan.unsynced -
-                          adminPlan.remote -
-                          adminPlan.departed -
-                          adminPlan.ambiguous,
-                      )}{" "}
-                      条。
+                      无法同步撤回 {fmt(adminPlan.unsynced)} 条 ·{" "}
+                      {[
+                        ["联邦消息", adminPlan.remote],
+                        ["发送者已离房", adminPlan.departed],
+                        ["时间冲突", adminPlan.ambiguous],
+                        [
+                          "其他类型",
+                          adminPlan.unsynced -
+                            adminPlan.remote -
+                            adminPlan.departed -
+                            adminPlan.ambiguous,
+                        ],
+                      ]
+                        .filter(([, n]) => n > 0)
+                        .map(([name, n]) => name + " " + fmt(n) + " 条")
+                        .join("、")}
                     </small>
                   )}
                 </div>
@@ -411,14 +428,80 @@ function Editor({
   navigate,
   operate,
 }: Props & { saved: Data; update: (v: Data) => void; refresh: () => void }) {
-  const [draft, setDraft] = useState<Settings>(() => settings(saved));
+  const [draft, setDraft] = useState<Settings>(() => {
+    if (new URLSearchParams(location.search).has("room_auth")) {
+      try {
+        const entry = JSON.parse(
+          sessionStorage.getItem("retention-return") || "null",
+        );
+        if (
+          entry?.user === session.userId &&
+          entry.origin === session.homeserver &&
+          Date.now() - entry.at < 600000
+        )
+          return settings(entry.draft);
+      } catch {
+        /* discard invalid drafts */
+      }
+    }
+    return settings(saved);
+  });
+  const [view, setView] = useState<"settings" | "preview" | "history">(
+    saved.running ? "history" : "settings",
+  );
+  const [grantRoom, setGrantRoom] = useState("");
+  const editRevision = useRef(0);
+  const headerRef = useRef<HTMLDivElement>(null);
+  function show(page: "settings" | "preview" | "history") {
+    setView(page);
+    requestAnimationFrame(() =>
+      headerRef.current?.scrollIntoView({ block: "nearest" }),
+    );
+  }
+  useEffect(() => {
+    const url = new URL(location.href);
+    const result = url.searchParams.get("room_auth");
+    if (!result) return;
+    try {
+      const returning = JSON.parse(
+        sessionStorage.getItem("cleanup-return") || "null",
+      );
+      if (
+        returning?.user === session.userId &&
+        returning.origin === session.homeserver &&
+        Date.now() - returning.at < 600000 &&
+        typeof returning.roomId === "string" &&
+        ["media", "time", "event", "replay"].includes(returning.kind)
+      ) {
+        setCleanupKind(returning.kind);
+        setReplay(returning.roomId);
+      }
+    } catch {
+      /* Only restore room and mode. Never restore a confirmation. */
+    }
+    sessionStorage.removeItem("cleanup-return");
+    sessionStorage.removeItem("retention-return");
+    url.searchParams.delete("room_auth");
+    history.replaceState(null, "", url);
+    toast(
+      result === "ok"
+        ? "房间授权成功，请重新预检"
+        : result === "permission"
+          ? "此账号未加入房间或不具备撤回权限"
+          : result === "busy"
+            ? "房间正在清理或已有授权"
+            : "房间授权未完成，请重试",
+      result === "ok" ? "success" : "error",
+    );
+  }, []);
   const [picker, setPicker] = useState(false);
+  const [cleanupKind, setCleanupKind] = useState<CleanupKind>("replay");
   const [replay, setReplay] = useState("");
   const [known, setKnown] = useState<Record<string, Room>>({});
   const [preview, setPreview] = useState<Data | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
-  const reviewRef = useRef<HTMLDivElement>(null);
+
   const dirty =
     !saved.homeserver ||
     JSON.stringify(settings(saved)) !== JSON.stringify(draft);
@@ -467,23 +550,23 @@ function Editor({
     };
   }, [draft.rooms, draft.scope]);
   function edit(patch: Partial<Settings>) {
+    editRevision.current++;
+    if (view !== "settings") show("settings");
     setDraft((old) => ({ ...old, ...patch }));
     setPreview(null);
     setError("");
   }
   async function inspect(nextDraft = draft) {
+    const revision = editRevision.current;
     setPreview(null);
     setError("");
     setBusy("preview");
+    setView("settings");
     try {
       const next = await request("/history-policy/preview", "POST", nextDraft);
+      if (revision !== editRevision.current) return;
       setPreview(next);
-      requestAnimationFrame(() =>
-        reviewRef.current?.scrollIntoView({
-          block: "nearest",
-          behavior: "smooth",
-        }),
-      );
+      show("preview");
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -503,12 +586,14 @@ function Editor({
       ));
   const confirm = (run: boolean) => {
     const full = preview?.truncatedRooms;
+    const delegated =
+      run && sync ? preview?.rooms.filter((r: Data) => r.moderator).length : 0;
     const summary = `${modeName} · ${range(draft)}，保留最近 ${draft.retentionDays} 天。${actionText}${run && unsynced ? "本次预检有 " + unsynced + " 条消息无法同步撤回。" : ""}${draft.enabled ? "定时任务每 " + draft.intervalHours + " 小时执行。" : "定时任务关闭。"}`;
     operate({
       title: run ? (dirty ? "保存并执行清理" : "执行清理") : "保存保留策略",
       danger: run || draft.enabled,
       description: run
-        ? `${summary}截止时间为 ${fmtDate(preview?.cutoffTs)}。${full ? "仅预检前 20 个房间，本次将执行全部 " + preview?.totalTargetRooms + " 个目标房间。" : ""}执行时将重新扫描，已发出的撤回无法取消。`
+        ? `${summary}${delegated ? "预检中有 " + delegated + " 个房间使用已授权的本服房管撤回。" : ""}截止时间为 ${fmtDate(preview?.cutoffTs)}。${full ? "仅预检前 20 个房间，本次将执行全部 " + preview?.totalTargetRooms + " 个目标房间。" : ""}执行时将重新扫描，已发出的撤回无法取消。`
         : summary,
       submitLabel: run ? "确认执行" : "保存策略",
       run: async () => {
@@ -525,16 +610,24 @@ function Editor({
           const next = await request("/history-policy/run", "POST", {
             confirm: true,
             background: true,
-            review: { settings: draft, previewAt: preview?.nowTs },
+            review: {
+              settings: draft,
+              previewAt: preview?.nowTs,
+              grantsRevision: preview?.grantsRevision,
+            },
           });
           update(next);
           setPreview(null);
+          show("history");
           notifyTasks();
         }
       },
     });
   };
-  const openReplay = (id: string) => setReplay(id);
+  const openReplay = (id: string) => {
+    setCleanupKind("replay");
+    setReplay(id);
+  };
   const roomRows = (rows: Data[], cutoff: number, preview = false) => (
     <RoomRows
       rows={rows}
@@ -542,6 +635,7 @@ function Editor({
       prior={prior}
       preview={preview}
       onReplay={openReplay}
+      onAuthorize={setGrantRoom}
       onAdd={
         draft.scope === "include"
           ? (id) => {
@@ -566,382 +660,471 @@ function Editor({
       : "—";
   return (
     <div className="retention">
-      <section className="ret-card ret-summary" aria-live="polite">
-        <div className="ret-head">
-          <div className="ret-heading">
-            <span className="ret-icon">
-              {saved.running ? <LoaderCircle className="spin" /> : <History />}
-            </span>
-            <div>
-              <h3>
-                {saved.running
-                  ? "正在执行保留策略"
-                  : last
-                    ? label(last)
-                    : "尚未执行消息清理"}
-              </h3>
-              <small>
-                {saved.running
-                  ? saved.stage
-                  : last
-                    ? `${fmtDate(saved.lastRun)} · 耗时 ${fmtDuration(last.durationMs)}`
-                    : "先设置保留时间与目标房间，再预检影响范围。"}
-              </small>
-            </div>
-          </div>
-          {saved.running ? (
-            <Button
-              kind="danger-soft"
-              onClick={async () => {
-                try {
-                  await request("/history-policy/cancel", "POST", {});
-                } catch (e) {
-                  setError((e as Error).message);
-                }
-              }}
-            >
-              <StopCircle size={15} />
-              停止后续操作
-            </Button>
-          ) : (
-            <Button kind="icon" title="刷新执行状态" onClick={refresh}>
-              <RefreshCw size={15} />
-            </Button>
-          )}
+      <div className="ret-nav" ref={headerRef}>
+        <div role="group" aria-label="消息保留步骤">
+          <button
+            aria-pressed={view === "settings"}
+            onClick={() => show("settings")}
+          >
+            <span>1</span> 设置策略
+          </button>
+          <ChevronRight size={14} />
+          <button
+            disabled={!preview}
+            aria-pressed={view === "preview"}
+            onClick={() => show("preview")}
+          >
+            <span>2</span> 核对范围
+          </button>
         </div>
-        {saved.running && <progress max={100} value={counters?.percent ?? 0} />}
-        {counters && (
-          <div className="ret-metrics">
-            {[
-              ["已检查房间", counters.processed],
-              ["提交撤回", counters.redactedEvents ?? 0],
-              ["核验撤回", counters.verifiedRedactions],
-              ["无法同步", counters.unsyncedEvents],
-              [
-                "本机清理",
-                counters.eventsCountKnown ? counters.purgedEvents : undefined,
-              ],
-              ["失败房间", counters.failedRooms],
-            ].map(([title, value]) => (
-              <div key={title}>
-                <small>{title}</small>
-                <b>{fmt(value)}</b>
+        <button
+          aria-pressed={view === "history"}
+          onClick={() => show("history")}
+        >
+          <History size={15} />
+          {saved.running ? "执行中" : "执行记录"}
+        </button>
+      </div>
+      {view === "history" && (
+        <>
+          <section className="ret-card ret-summary" aria-live="polite">
+            <div className="ret-head">
+              <div className="ret-heading">
+                <span className="ret-icon">
+                  {saved.running ? (
+                    <LoaderCircle className="spin" />
+                  ) : (
+                    <History />
+                  )}
+                </span>
+                <div>
+                  <h3>
+                    {saved.running
+                      ? "正在执行保留策略"
+                      : last
+                        ? label(last)
+                        : "尚未执行消息清理"}
+                  </h3>
+                  <small>
+                    {saved.running
+                      ? saved.stage
+                      : last
+                        ? `${fmtDate(saved.lastRun)} · 耗时 ${fmtDuration(last.durationMs)}`
+                        : "先设置保留时间与目标房间，再预检影响范围。"}
+                  </small>
+                </div>
               </div>
-            ))}
-          </div>
-        )}
-        {!saved.running && recent && (
-          <div className="ret-help">
-            <div>
-              <b>{latest.roomName || "目标房间"} · 未发送撤回</b>
-              <p>
-                清理截止为 {dateLabel(last.cutoffTs)}，本机最早消息是{" "}
-                {dateLabel(latest.oldestMessageTs)}。
-                {prior[latest.roomId] > 0
-                  ? `最近记录中有 ${fmt(prior[latest.roomId])} 条事件仅从本机删除。再次运行无法自动找回原事件 ID。`
-                  : "当前时间线没有更早的消息。"}
-              </p>
-            </div>
-            <Button onClick={() => openReplay(latest.roomId)}>
-              <Send size={14} />
-              补发撤回
-            </Button>
-          </div>
-        )}
-        {!saved.running && last?.error && <ErrorBox error={last.error} />}
-        {saved.running && roomRows(counters?.items ?? [], 0)}
-        {!saved.running && last?.roomDetails?.length > 0 && (
-          <details className="ret-disclosure">
-            <summary>
-              查看上次执行明细 · {last.roomDetails.length} 个房间
-            </summary>
-            {roomRows(last.roomDetails, last.cutoffTs)}
-          </details>
-        )}
-      </section>
-      <div className="ret-grid">
-        <section className="ret-card ret-options">
-          <div className="ret-head">
-            <h3>保留规则</h3>
-            <Badge tone={dirty ? "amber" : ""}>
-              {dirty ? "尚未保存" : "已保存"}
-            </Badge>
-          </div>
-          <fieldset disabled={locked}>
-            <div className="ret-pair">
-              <label htmlFor="days">
-                <b>保留时间</b>
-                <small>
-                  仅处理{" "}
-                  {draft.retentionDays > 0
-                    ? dateLabel(current - draft.retentionDays * DAY)
-                    : "—"}{" "}
-                  之前的消息
-                </small>
-              </label>
-              <div className="ret-unit">
-                <input
-                  id="days"
-                  type="number"
-                  min={1}
-                  value={draft.retentionDays || ""}
-                  onChange={(e) =>
-                    edit({ retentionDays: Number(e.target.value) })
-                  }
-                />
-                天
-              </div>
-            </div>
-            <div className="ret-preset">
-              {[1, 7, 14, 30, 60, 90, 180, 365].map((n) => (
-                <button
-                  type="button"
-                  key={n}
-                  aria-pressed={n === draft.retentionDays}
-                  onClick={() => edit({ retentionDays: n })}
-                >
-                  {n} 天
-                </button>
-              ))}
-            </div>
-            <b>应用范围</b>
-            <div className="ret-segments">
-              {(Object.keys(options) as Scope[]).map((key) => (
-                <button
-                  type="button"
-                  key={key}
-                  aria-pressed={draft.scope === key}
-                  onClick={() => {
-                    if (draft.scope !== key) edit({ scope: key, rooms: [] });
+              {saved.running ? (
+                <Button
+                  kind="danger-soft"
+                  onClick={async () => {
+                    try {
+                      await request("/history-policy/cancel", "POST", {});
+                    } catch (e) {
+                      setError((e as Error).message);
+                    }
                   }}
                 >
-                  {options[key]}
-                </button>
-              ))}
+                  <StopCircle size={15} />
+                  停止后续操作
+                </Button>
+              ) : (
+                <Button kind="icon" title="刷新执行状态" onClick={refresh}>
+                  <RefreshCw size={15} />
+                </Button>
+              )}
             </div>
-            {draft.scope !== "all" && (
-              <div className="ret-selected">
-                <div className="ret-head">
-                  <small>{range(draft)}</small>
-                  <Button kind="text" onClick={() => setPicker(true)}>
-                    <Plus size={15} />
-                    选择房间
-                  </Button>
-                </div>
-                {draft.rooms.map((id) => (
-                  <div className="ret-room" key={id}>
-                    <Avatar
-                      homeserver={session.homeserver}
-                      name={known[id]?.name || id}
-                      mxc={known[id]?.avatar_url || known[id]?.avatar}
-                    />
-                    <div>
-                      <b>{known[id]?.name || "房间"}</b>
-                      <small title={id}>{id}</small>
-                    </div>
-                    <Button
-                      title="补发历史撤回"
-                      kind="icon"
-                      onClick={() => openReplay(id)}
-                    >
-                      <Send size={15} />
-                    </Button>
-                    <Button
-                      title="移除房间"
-                      kind="icon"
-                      onClick={() =>
-                        edit({ rooms: draft.rooms.filter((v) => v !== id) })
-                      }
-                    >
-                      <X size={15} />
-                    </Button>
+            {saved.running && (
+              <progress max={100} value={counters?.percent ?? 0} />
+            )}
+            {counters && (
+              <div className="ret-metrics">
+                {[
+                  ["已检查房间", counters.processed],
+                  ["提交撤回", counters.redactedEvents ?? 0],
+                  ["核验撤回", counters.verifiedRedactions],
+                  ["无法同步", counters.unsyncedEvents],
+                  [
+                    "本机清理",
+                    counters.eventsCountKnown
+                      ? counters.purgedEvents
+                      : undefined,
+                  ],
+                  ["失败房间", counters.failedRooms],
+                ].map(([title, value]) => (
+                  <div key={title}>
+                    <small>{title}</small>
+                    <b>{fmt(value)}</b>
                   </div>
                 ))}
               </div>
             )}
-            {draft.scope === "exclude" && !draft.rooms.length && (
-              <div className="notice warning">
-                尚未排除任何房间，将处理全部房间。
+            {!saved.running && recent && (
+              <div className="ret-help">
+                <div>
+                  <b>{latest.roomName || "目标房间"} · 未发送撤回</b>
+                  <p>
+                    清理截止为 {dateLabel(last.cutoffTs)}，本机最早消息是{" "}
+                    {dateLabel(latest.oldestMessageTs)}。
+                    {prior[latest.roomId] > 0
+                      ? `最近记录中有 ${fmt(prior[latest.roomId])} 条事件仅从本机删除。再次运行无法自动找回原事件 ID。`
+                      : "当前时间线没有更早的消息。"}
+                  </p>
+                </div>
+                <Button onClick={() => openReplay(latest.roomId)}>
+                  <Send size={14} />
+                  补发撤回
+                </Button>
               </div>
             )}
-            <div className="ret-method ret-border">
-              <b>清理方式</b>
-              <div role="group" aria-label="清理方式">
-                {(
-                  [
-                    ["admin", "管理员清理", "无需入房"],
-                    ["strict", "全部撤回后清理", "优先保证同步"],
-                    ["server", "仅清理服务器", "不发送撤回"],
-                  ] as const
-                ).map(([key, title, hint]) => (
-                  <button
-                    type="button"
-                    key={key}
-                    aria-pressed={mode === key}
-                    onClick={() =>
-                      edit({
-                        syncRedactions: key !== "server",
-                        allowUnsyncedPurge: key === "admin",
-                      })
-                    }
-                  >
-                    <b>{title}</b>
-                    <small>{hint}</small>
-                  </button>
-                ))}
-              </div>
-              <small>{actionText}</small>
-            </div>
-            <label className="ret-pair">
-              <span>
-                <b>包含本地用户的消息</b>
-                <small>关闭时只处理联邦用户发送的消息。</small>
-              </span>
-              <input
-                type="checkbox"
-                role="switch"
-                checked={draft.deleteLocalEvents}
-                onChange={(e) => edit({ deleteLocalEvents: e.target.checked })}
-              />
-            </label>
-          </fieldset>
-        </section>
-        <div className="ret-side">
-          <section className="ret-card">
-            <div className="ret-head">
+            {!saved.running && last?.error && <ErrorBox error={last.error} />}
+            {saved.running && roomRows(counters?.items ?? [], 0)}
+            {!saved.running && last?.roomDetails?.length > 0 && (
+              <details className="ret-disclosure">
+                <summary>
+                  查看上次执行明细 · {last.roomDetails.length} 个房间
+                </summary>
+                {roomRows(last.roomDetails, last.cutoffTs)}
+              </details>
+            )}
+          </section>
+          {saved.history?.length > (last ? 1 : 0) && (
+            <section className="ret-card">
               <h3>
-                <CalendarClock size={17} />
-                自动执行
+                <Clock3 size={17} />
+                最近执行
               </h3>
-              <input
-                type="checkbox"
-                role="switch"
-                aria-label="启用定时自动清理"
-                disabled={locked}
-                checked={draft.enabled}
-                onChange={(e) =>
-                  edit({
-                    enabled: e.target.checked,
-                    intervalHours: draft.intervalHours || 24,
-                  })
-                }
-              />
-            </div>
-            {draft.enabled ? (
-              <label className="ret-pair">
-                每隔
-                <div className="ret-unit">
+              {saved.history.slice(last ? 1 : 0).map((h: Data, i: number) => (
+                <details key={h.at || i} className="ret-disclosure">
+                  <summary>
+                    <span>{fmtDate(h.at)}</span>
+                    <span>{label(h)}</span>
+                    <small>
+                      提交 {fmt(h.counts?.redactedEvents ?? 0)} · 本机{" "}
+                      {fmt(h.counts?.purgedEvents)} · 失败{" "}
+                      {fmt(h.counts?.failedRooms)}
+                    </small>
+                  </summary>
+                  <small>
+                    截止 {fmtDate(h.cutoffTs)} · {fmtDuration(h.durationMs)} ·{" "}
+                    {h.credentialType}
+                  </small>
+                  {roomRows(h.roomDetails || [], h.cutoffTs)}
+                  <ErrorBox error={h.error} />
+                  <details>
+                    <summary>原始报告</summary>
+                    <JsonView value={h} />
+                  </details>
+                </details>
+              ))}
+            </section>
+          )}
+        </>
+      )}
+      {view === "settings" && (
+        <>
+          <div className="ret-grid">
+            <section className="ret-card ret-options">
+              <div className="ret-head">
+                <h3>
+                  <CalendarClock size={17} />
+                  时间与房间
+                </h3>
+                <Badge tone={dirty ? "amber" : ""}>
+                  {dirty ? "尚未保存" : "已保存"}
+                </Badge>
+              </div>
+              <fieldset disabled={locked}>
+                <div className="ret-pair">
+                  <label htmlFor="days">
+                    <b>保留时间</b>
+                    <small>
+                      仅处理{" "}
+                      {draft.retentionDays > 0
+                        ? dateLabel(current - draft.retentionDays * DAY)
+                        : "—"}{" "}
+                      之前的消息
+                    </small>
+                  </label>
+                  <div className="ret-unit">
+                    <input
+                      id="days"
+                      type="number"
+                      min={1}
+                      value={draft.retentionDays || ""}
+                      onChange={(e) =>
+                        edit({ retentionDays: Number(e.target.value) })
+                      }
+                    />
+                    天
+                  </div>
+                </div>
+                <div className="ret-preset">
+                  {[7, 14, 30, 60, 90, 180].map((n) => (
+                    <button
+                      type="button"
+                      key={n}
+                      aria-pressed={n === draft.retentionDays}
+                      onClick={() => edit({ retentionDays: n })}
+                    >
+                      {n} 天
+                    </button>
+                  ))}
+                </div>
+                <b className="ret-border">应用范围</b>
+                <div className="ret-segments">
+                  {(Object.keys(options) as Scope[]).map((key) => (
+                    <button
+                      type="button"
+                      key={key}
+                      aria-pressed={draft.scope === key}
+                      onClick={() => {
+                        if (draft.scope !== key)
+                          edit({ scope: key, rooms: [] });
+                      }}
+                    >
+                      {options[key]}
+                    </button>
+                  ))}
+                </div>
+                {draft.scope !== "all" && (
+                  <div className="ret-selected">
+                    <div className="ret-head">
+                      <small>{range(draft)}</small>
+                      <Button kind="text" onClick={() => setPicker(true)}>
+                        <Plus size={15} />
+                        选择房间
+                      </Button>
+                    </div>
+                    {draft.rooms.map((id) => (
+                      <div className="ret-room" key={id}>
+                        <Avatar
+                          homeserver={session.homeserver}
+                          name={known[id]?.name || id}
+                          mxc={known[id]?.avatar_url || known[id]?.avatar}
+                        />
+                        <div>
+                          <b>{known[id]?.name || "房间"}</b>
+                          <small title={id}>{id}</small>
+                        </div>
+                        {draft.scope === "include" && (
+                          <Button
+                            kind="text"
+                            onClick={() => setGrantRoom(id)}
+                            title="查看房间权限和房管授权"
+                          >
+                            <ShieldCheck size={15} />
+                            授权
+                          </Button>
+                        )}
+                        <Button
+                          title="补发历史撤回"
+                          kind="icon"
+                          onClick={() => openReplay(id)}
+                        >
+                          <Send size={15} />
+                        </Button>
+                        <Button
+                          title="移除房间"
+                          kind="icon"
+                          onClick={() =>
+                            edit({ rooms: draft.rooms.filter((v) => v !== id) })
+                          }
+                        >
+                          <X size={15} />
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {draft.scope === "exclude" && !draft.rooms.length && (
+                  <div className="notice warning">
+                    尚未排除任何房间，将处理全部房间。
+                  </div>
+                )}
+                <label className="ret-pair ret-border">
+                  <span>
+                    <b>包含本地用户的消息</b>
+                    <small>关闭时只处理联邦用户发送的消息。</small>
+                  </span>
                   <input
-                    type="number"
-                    min={1}
-                    max={8760}
-                    value={draft.intervalHours || ""}
-                    disabled={locked}
+                    type="checkbox"
+                    role="switch"
+                    checked={draft.deleteLocalEvents}
                     onChange={(e) =>
-                      edit({ intervalHours: Number(e.target.value) })
+                      edit({ deleteLocalEvents: e.target.checked })
                     }
                   />
-                  小时
+                </label>
+                {sync && (
+                  <small className="ret-explain">
+                    服务器管理员无需入房。需要撤回联邦或已离房成员的消息时，可由本服房管为对应房间授权。
+                  </small>
+                )}
+              </fieldset>
+            </section>
+            <div className="ret-side">
+              <section className="ret-card ret-method">
+                <h3>
+                  <Layers3 size={17} />
+                  清理方式
+                </h3>
+                <div role="group" aria-label="清理方式">
+                  {(
+                    [
+                      [
+                        "admin",
+                        "管理员清理",
+                        "能撤回的先撤回，其余只清理服务器副本。",
+                      ],
+                      [
+                        "strict",
+                        "全部撤回后清理",
+                        "无法全部撤回时保留该房间的历史。",
+                      ],
+                      ["server", "仅清理服务器", "客户端可能保留原消息。"],
+                    ] as const
+                  ).map(([key, title, hint]) => (
+                    <button
+                      type="button"
+                      key={key}
+                      disabled={locked}
+                      aria-pressed={mode === key}
+                      onClick={() =>
+                        edit({
+                          syncRedactions: key !== "server",
+                          allowUnsyncedPurge: key === "admin",
+                        })
+                      }
+                    >
+                      <i />
+                      <span>
+                        <b>{title}</b>
+                        <small>{hint}</small>
+                      </span>
+                    </button>
+                  ))}
                 </div>
-              </label>
-            ) : (
-              <small>仅手动执行，保存规则不会立即清理。</small>
-            )}
-            {draft.enabled && !dirty && (
-              <small>下次执行 {fmtDate(saved.nextRun)}</small>
-            )}
-            <div className="ret-heading ret-border">
-              <ShieldCheck size={18} />
-              <div>
-                <b>
-                  {saved.hasCredential
-                    ? saved.credentialType === "oauth"
-                      ? "OIDC 后台凭据"
-                      : "独立后台令牌"
-                    : "使用当前管理员会话"}
-                </b>
-                <small>
-                  {saved.hasCredential
-                    ? saved.owner || "已授权"
-                    : session.userId}
-                </small>
-              </div>
+              </section>
+              <section className="ret-card">
+                <div className="ret-head">
+                  <h3>
+                    <CalendarClock size={17} />
+                    自动执行
+                  </h3>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-label="启用定时自动清理"
+                    disabled={locked}
+                    checked={draft.enabled}
+                    onChange={(e) =>
+                      edit({
+                        enabled: e.target.checked,
+                        intervalHours: draft.intervalHours || 24,
+                      })
+                    }
+                  />
+                </div>
+                {draft.enabled ? (
+                  <label className="ret-pair">
+                    每隔
+                    <div className="ret-unit">
+                      <input
+                        type="number"
+                        min={1}
+                        max={8760}
+                        value={draft.intervalHours || ""}
+                        disabled={locked}
+                        onChange={(e) =>
+                          edit({ intervalHours: Number(e.target.value) })
+                        }
+                      />
+                      小时
+                    </div>
+                  </label>
+                ) : (
+                  <small>仅手动执行，保存策略不会立即清理。</small>
+                )}
+                {draft.enabled && !dirty && (
+                  <small>下次执行 {fmtDate(saved.nextRun)}</small>
+                )}
+                <div className="ret-heading ret-border">
+                  <ShieldCheck size={18} />
+                  <div>
+                    <b>
+                      {saved.hasCredential
+                        ? saved.credentialType === "oauth"
+                          ? "OIDC 后台凭据"
+                          : "独立后台令牌"
+                        : "使用当前管理员会话"}
+                    </b>
+                    <small>
+                      {saved.hasCredential
+                        ? saved.owner || "已授权"
+                        : session.userId}
+                    </small>
+                  </div>
+                </div>
+                {needCred && (
+                  <ErrorBox error="自动执行需要后台凭据，请先授权。" />
+                )}
+                <Button
+                  kind="text"
+                  onClick={() => navigate("media", "lifecycle")}
+                >
+                  {saved.hasCredential ? "管理后台凭据" : "配置后台凭据"}
+                  <ArrowRight size={14} />
+                </Button>
+              </section>
             </div>
-            {needCred && <ErrorBox error="自动执行需要后台凭据，请先授权。" />}
-            <Button kind="text" onClick={() => navigate("media", "lifecycle")}>
-              {saved.hasCredential ? "管理后台凭据" : "配置后台凭据"}
-              <ArrowRight size={14} />
-            </Button>
-          </section>
-          <section className="ret-card">
-            <h3>
-              <Layers3 size={17} />
-              执行方式
-            </h3>
-            <div className="ret-flow">
-              {(sync
-                ? ["扫描消息", "分类撤回", "核验结果", "清理本机"]
-                : ["扫描消息", "仅清理本机"]
-              ).map((s, i) => (
-                <span key={s}>
-                  {i > 0 && <ChevronRight size={12} />}
-                  {s}
-                </span>
-              ))}
-            </div>
-            <small>
-              {sync
-                ? "管理员未入房时，服务器以仍在房间的本地发送者身份撤回其消息。任务失败或核验异常时停止该房间清理。"
-                : "仅本机模式不会通知任何客户端。已删除的消息需要原事件 ID 才可补发。"}
-            </small>
-            <small>核验统计反映服务器时间线，不代表所有设备已同步。</small>
-          </section>
-        </div>
-      </div>
-      <ErrorBox error={error} />
-      {invalid && (
-        <ErrorBox error="请填写有效的保留天数、间隔和房间范围。指定房间时至少选择一个房间。" />
-      )}
-      <div className="ret-card ret-actions">
-        <span>
-          {range(draft)} · {draft.retentionDays || "—"} 天 · {modeName}
-        </span>
-        {dirty && saved.homeserver && (
-          <Button
-            disabled={locked}
-            kind="text"
-            onClick={() => edit(settings(saved))}
-          >
-            <RotateCcw size={14} />
-            还原
-          </Button>
-        )}
-        <Button
-          disabled={!dirty || invalid || needCred || locked}
-          onClick={() => confirm(false)}
-        >
-          <Save size={15} />
-          保存策略
-        </Button>
-        <Button
-          kind={preview ? "" : "primary"}
-          disabled={locked || invalid}
-          onClick={() => inspect()}
-        >
-          {busy ? (
-            <LoaderCircle className="spin" size={15} />
-          ) : (
-            <ScanSearch size={16} />
+          </div>
+          <ErrorBox error={error} />
+          {invalid && (
+            <ErrorBox error="请填写有效的保留天数、间隔和房间范围。指定房间时至少选择一个房间。" />
           )}
-          {busy ? "扫描中…" : preview ? "重新预检" : "预检清理范围"}
-        </Button>
-      </div>
-      {preview && (
-        <section className="ret-card" ref={reviewRef}>
+          <div className="ret-card ret-actions">
+            <span>
+              {range(draft)} · {draft.retentionDays || "—"} 天 · {modeName}
+            </span>
+            {dirty && saved.homeserver && (
+              <Button
+                disabled={locked}
+                kind="text"
+                onClick={() => edit(settings(saved))}
+              >
+                <RotateCcw size={14} />
+                还原
+              </Button>
+            )}
+            <Button
+              disabled={!dirty || invalid || needCred || locked}
+              onClick={() => confirm(false)}
+            >
+              <Save size={15} />
+              保存策略
+            </Button>
+            <Button
+              kind={preview ? "" : "primary"}
+              disabled={locked || invalid}
+              onClick={() => inspect()}
+            >
+              {busy ? (
+                <LoaderCircle className="spin" size={15} />
+              ) : (
+                <ScanSearch size={16} />
+              )}
+              {busy ? "扫描中…" : preview ? "重新预检" : "预检清理范围"}
+            </Button>
+          </div>
+        </>
+      )}
+      {view === "preview" && preview && (
+        <section className="ret-card ret-review">
           <div className="ret-head">
             <h3>
               <ScanSearch size={17} />
-              预检结果
+              预检结果 · {modeName}
             </h3>
             <Badge>只读预览</Badge>
           </div>
@@ -983,7 +1166,10 @@ function Editor({
             · {preview.executor || "身份待核实"}
           </div>
           {sync &&
-            preview.rooms.some((r: Data) => r.executorJoined == null) && (
+            preview.rooms.some(
+              (r: Data) =>
+                !r.moderator && !r.adminRedaction && r.executorJoined == null,
+            ) && (
               <div className="notice warning">
                 无法核实执行账号的房间状态，撤回将由服务器判定权限。仅清理服务器无需房间权限。
               </div>
@@ -994,7 +1180,7 @@ function Editor({
                 <b>{fmt(unsynced)} 条消息无法通过管理员接口同步撤回</b>
                 <p>
                   {needsMode
-                    ? "当前规则会保留这些房间的历史。切换为管理员清理后，可以删除服务器副本，客户端仍可能显示原消息。"
+                    ? "可在下方房间明细授权本服房管后重新预检，或选择管理员清理，仅删除无法同步消息的服务器副本。"
                     : "仅清理安全边界之前的服务器副本，相关客户端可能继续显示原消息。"}
                 </p>
               </div>
@@ -1022,7 +1208,13 @@ function Editor({
             <ErrorBox error="部分房间未能读取，预检数量不完整。" />
           )}
           {roomRows(preview.rooms, preview.cutoffTs, true)}
-          <div className="ret-head">
+          <div className="ret-actions ret-border">
+            <Button disabled={locked} onClick={() => show("settings")}>
+              修改策略
+            </Button>
+            <Button kind="text" disabled={locked} onClick={() => inspect()}>
+              重新预检
+            </Button>
             <span>
               {!actionable
                 ? "当前没有可执行的清理操作。"
@@ -1039,36 +1231,28 @@ function Editor({
           </div>
         </section>
       )}
-      {saved.history?.length > 0 && (
-        <section className="ret-card">
-          <h3>
-            <Clock3 size={17} />
-            最近执行
-          </h3>
-          {saved.history.map((h: Data, i: number) => (
-            <details key={h.at || i} className="ret-disclosure">
-              <summary>
-                <span>{fmtDate(h.at)}</span>
-                <span>{label(h)}</span>
-                <small>
-                  提交 {fmt(h.counts?.redactedEvents ?? 0)} · 本机{" "}
-                  {fmt(h.counts?.purgedEvents)} · 失败{" "}
-                  {fmt(h.counts?.failedRooms)}
-                </small>
-              </summary>
-              <small>
-                截止 {fmtDate(h.cutoffTs)} · {fmtDuration(h.durationMs)} ·{" "}
-                {h.credentialType}
-              </small>
-              {roomRows(h.roomDetails || [], h.cutoffTs)}
-              <ErrorBox error={h.error} />
-              <details>
-                <summary>原始报告</summary>
-                <JsonView value={h} />
-              </details>
-            </details>
-          ))}
-        </section>
+      {grantRoom && (
+        <RoomModerator
+          roomId={grantRoom}
+          close={() => setGrantRoom("")}
+          changed={() => {
+            editRevision.current++;
+            setPreview(null);
+            show("settings");
+          }}
+          beforeRedirect={() => {
+            sessionStorage.removeItem("cleanup-return");
+            sessionStorage.setItem(
+              "retention-return",
+              JSON.stringify({
+                draft,
+                user: session.userId,
+                origin: session.homeserver,
+                at: Date.now(),
+              }),
+            );
+          }}
+        />
       )}
       {picker && (
         <RoomPicker
@@ -1086,13 +1270,17 @@ function Editor({
         />
       )}
       {replay && (
-        <Modal title="补发历史撤回" onClose={() => setReplay("")}>
+        <Modal
+          title={cleanupKind === "replay" ? "补发历史撤回" : "房间消息清理"}
+          onClose={() => setReplay("")}
+        >
           <div className="modal-body">
             <code>{replay}</code>
             <RoomCleanup
               key={replay}
               roomId={replay}
-              initialKind="replay"
+              session={session}
+              initialKind={cleanupKind}
               onStart={refresh}
             />
           </div>

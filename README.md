@@ -2,7 +2,20 @@
 
 中文 Tuwunel / Matrix 管理中心。**Rust + Tokio + Axum 后端，React / TypeScript 前端**。生产镜像不再需要 Node.js，所有运行设置通过 `config.toml` 管理，不读取 `.env`。
 
-当前版本 **1.7.1**。双架构镜像 `utoptop/tuwunel-admin:1.7.1`，同步更新 `:1.7` 和 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+当前版本 **1.7.2**。双架构镜像 `utoptop/tuwunel-admin:1.7.2`，同步更新 `:1.7` 和 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+
+## 1.7.2 本服房管授权与消息保留
+
+服务器管理员可以在房间外扫描和清理本机历史。Matrix 单独判断谁有权撤回房间里的消息。房间由本服用户创建时，面板会识别创建者、房间版本和当前权限。管理员已具备房间权限时，直接用当前执行账号即可。
+
+1. 在「房间管理 → 消息保留 → 设置策略」选择「仅指定房间」，添加房间。选择「全部撤回后清理」，点击「预检清理范围」。
+2. 在「核对范围」中展开目标房间。如果有联邦用户、已离房成员等无法按原发送者撤回的消息，点击「房间权限与授权」。也可以从已选房间旁的「授权」直接进入。
+3. 请列表中的本服房管本人通过 Matrix OAuth 授权。未启用 OAuth 的服务器可使用该房管专门提供的访问令牌。授权仅用于面板上该房间的手动和定时撤回，实际发出的撤回会显示房管身份。服务器管理员无需入房。
+4. 重新预检并核对房间、截止时间与撤回账号，确认执行。在「执行记录」查看提交、核验和本机清理结果。单房间的「消息清理」也可以管理授权、撤回媒体消息或补发撤回。
+
+房管需在房间内并拥有撤回他人消息的权限。面板按 [Matrix v12](https://spec.matrix.org/latest/rooms/v12/) 识别创建者和额外创建者，旧房间检查当前权限等级。授权失效时请解除后重新授权。已下载文件、客户端缓存和未同步的联邦副本可能保留。
+
+Matrix 令牌可能具备更广的账号权限。面板按服务器、房间和账号加密绑定，后台仅在核验身份和发送该房间撤回时使用房管的 Matrix 访问令牌。授权适用于该服务器的面板管理员及定时任务。请保护数据卷和备份，勿把令牌发送给他人。解除授权会移除本地凭据，并尝试撤销对应 OAuth 会话。手工导入的令牌需由持有人在 Matrix 端另行注销。
 
 ## 1.7.1 管理员无需加入房间即可清理服务器历史
 
@@ -14,7 +27,7 @@
 | 全部撤回后清理 | 如果无法对所有目标消息发出并核实撤回，保留该房间的服务器历史 |
 | 仅清理服务器 | 不发撤回，直接通过管理员接口清理本机历史，无需加入房间 |
 
-执行账号未入房时，面板用服务器管理员凭据调用 [Tuwunel 管理员撤回任务](https://github.com/matrix-construct/tuwunel/blob/main/src/api/admin/users/redact.rs)。Tuwunel 以原发送者身份生成撤回事件。范围限于仍在房间的本地账号发送的普通消息和加密消息。只要同一毫秒的筛选范围还涉及其他记录或成员事件，就不会发起该批撤回。联邦发送者、已离房的发送者及其他事件类型可能无法同步。正式提交的任务失败或回读核验失败时，面板不会继续删除该房间的历史。
+未设置房间授权，且执行账号未入房或已确认没有房间撤回权限时，面板用服务器管理员凭据调用 [Tuwunel 管理员撤回任务](https://github.com/matrix-construct/tuwunel/blob/main/src/api/admin/users/redact.rs)。Tuwunel 以原发送者身份生成撤回事件。范围限于仍在房间的本地账号发送的普通消息和加密消息。只要同一毫秒的筛选范围还涉及其他记录或成员事件，就不会发起该批撤回。联邦发送者、已离房的发送者及其他事件类型可能无法同步。正式提交的任务失败或回读核验失败时，面板不会继续删除该房间的历史。
 
 ## 1.7 撤回预检与补发
 
@@ -160,7 +173,7 @@ issuer = "https://auth.example.com/" # 必须与服务器公布的 issuer 完全
 client_id = "your-public-client-id"
 ```
 
-多个服务器可以配置多项。自动注册取得的公共客户端 ID 存入数据卷，重启后复用；兑换后的 Access Token 和 Refresh Token 只保存在后端内存中，不存入浏览器本地存储或审计；回调授权码仅用于一次交换。
+多个服务器可以配置多项。自动注册取得的公共客户端 ID 存入数据卷，重启后复用；兑换后的 Access Token 和 Refresh Token 由后端加密持久化，不存入浏览器本地存储或审计；回调授权码仅用于一次交换。
 
 认证地址取自 Matrix 服务器的公开元数据，不手写或猜测 `/auth` 页面。Tuwunel 接入 MAS 作为上游时，客户端仍应连接 Tuwunel 的地址和其公布的 issuer，由服务器继续跳转到 MAS；不要直接拿 MAS Token 当作 Tuwunel Token。参见 [Tuwunel MAS 集成说明](https://matrix-construct.github.io/tuwunel/authentication/providers/mas.html)、[OIDC 服务说明](https://matrix-construct.github.io/tuwunel/authentication/oidc-server.html) 和 [Matrix OAuth 规范](https://spec.matrix.org/latest/client-server-api/#oauth-20-api)。
 
@@ -173,7 +186,7 @@ allowed_origins = ["http://auth.internal:8080"]
 
 这只信任认证端点，不开放其他 Matrix 登录目标。公共认证端点仍执行 HTTPS、DNS/IP 校验和禁止自动重定向的后端请求策略。
 
-每次认证都绑定当前浏览器、所选服务器、一次性 state 和 10 分钟期限；OAuth 同时使用 PKCE、issuer 检查、续期互斥。授权完成后通过 Matrix `whoami` 和管理员 API 校验身份，普通用户无法进入面板。退出会撤销本次创建的上游会话；从其他客户端导入的令牌不会被退出操作撤销。面板重启后需重新登录。
+每次认证都绑定当前浏览器、所选服务器、一次性 state 和 10 分钟期限；OAuth 同时使用 PKCE、issuer 检查、续期互斥。授权完成后通过 Matrix `whoami` 和管理员 API 校验身份，普通用户无法进入面板。退出会撤销本次创建的上游会话；从其他客户端导入的令牌不会被退出操作撤销。面板重启时从数据卷恢复有效会话。
 
 ![自动识别认证服务器](docs/auth-v12.jpg)
 
@@ -296,13 +309,13 @@ user_prefix = "@telegrambot"
 ```bash
 # 完成检查后发布 AMD64 / ARM64；需预先 docker login
 npm run check
-python3 scripts/release.py --version 1.7.1
+python3 scripts/release.py --version 1.7.2
 
 # 仅预览将清理的旧镜像
-python3 scripts/release.py --version 1.7.1 --cleanup-only --dry-run
+python3 scripts/release.py --version 1.7.2 --cleanup-only --dry-run
 ```
 
-发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.7.1`、`:1.7` 和 `:1.0`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
+发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.7.2`、`:1.7` 和 `:1.0`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
 
 以前在共享构建器留下的缓存，可追加 `--legacy-builder desktop-linux`；只清理描述明确包含 `tuwunel-admin` 且未被使用的记录，不推测其他缓存的归属。GitHub 发布工作流使用同一脚本。
 
@@ -346,7 +359,7 @@ cargo fmt --all -- --check
 
 真实联调使用独立临时 Tuwunel，操作流程见 [docs/TESTING.md](docs/TESTING.md)。生产运行目录只需 Rust 二进制、`dist/`、配置文件和可写数据目录。
 
-CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.7.1`、`:1.7` 和 `:1.0` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
+CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.7.2`、`:1.7` 和 `:1.0` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
 
 ## 排错
 

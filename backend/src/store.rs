@@ -37,6 +37,8 @@ pub struct Data {
     pub policies: BTreeMap<String, Policy>,
     #[serde(default)]
     pub history_policies: BTreeMap<String, HistoryPolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub room_moderators: BTreeMap<String, BTreeMap<String, crate::history::moderator::Grant>>,
     #[serde(default)]
     pub oauth_clients: BTreeMap<String, String>,
     #[serde(default)]
