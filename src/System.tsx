@@ -860,8 +860,8 @@ export function TasksPage({
                 })()}
                 {!historyPolicy.running && historyPolicy.lastResult?.ok && (
                   <small className="num">
-                    上次最终清理：
-                    {historyPolicy.lastResult.counts?.eventsCountKnown
+                    上次执行 · {" "}
+                    {historyPolicy.lastResult.outcome==="no_match"?"未命中过期消息，未发出撤回":historyPolicy.lastResult.counts?.eventsCountKnown
                       ? `撤回 ${historyPolicy.lastResult.counts?.redactedEvents ?? 0} · 本机清理 ${(historyPolicy.lastResult.counts?.purgedEvents ?? 0).toLocaleString()} 条消息（${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 个房间）`
                       : `${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 个房间`}
                     {" · "}跳过{" "}

@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { replayIds, extractExport } from "./replay";
+import { useEffect, useState, useMemo } from "react";
 import {
   CalendarClock,
   FileImage,
@@ -6,6 +7,7 @@ import {
   LoaderCircle,
   ScanSearch,
   Undo2,
+  Send,
 } from "lucide-react";
 import { fmtDate, request, notifyAudit, notifyTasks, type Data } from "./api";
 import { Badge, Button, ErrorBox } from "./ui";
@@ -14,6 +16,7 @@ const modes = [
   ["media", "媒体消息", FileImage],
   ["time", "按时间", CalendarClock],
   ["event", "按事件 ID", ListEnd],
+  ["replay", "补发撤回", Send],
 ] as const;
 export type CleanupKind = (typeof modes)[number][0];
 
@@ -37,6 +40,16 @@ export function RoomCleanup({
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const media = kind === "media";
+  const replay = kind === "replay";
+  const [source, setSource] = useState("");
+  const [skipped, setSkipped] = useState(0);
+  const parsed = useMemo(() => {
+    try {
+      return { ids: replayIds(source, roomId), error: "" };
+    } catch (e) {
+      return { ids: [], error: (e as Error).message };
+    }
+  }, [source, roomId]);
   const running = Boolean(job?.running);
   const blocked = running || !!busy;
 
@@ -71,7 +84,8 @@ export function RoomCleanup({
   const input = {
     roomId,
     kind,
-    deleteLocalEvents: includeLocal,
+    deleteLocalEvents: replay || includeLocal,
+    ...(replay ? { eventIds: parsed.ids } : {}),
     ...(kind === "event"
       ? { eventId: eventId.trim() }
       : before
@@ -133,7 +147,10 @@ export function RoomCleanup({
           </div>
           <div>
             已提交撤回 {job.redactedEvents} / {job.matched} 条
+            {job.verifiedRedactions > 0 &&
+              ` · 已核验 ${job.verifiedRedactions} 条`}
             {job.kind !== "media" &&
+              job.kind !== "replay" &&
               !running &&
               ` · 本机清理 ${job.purgedEvents ?? "未知"} 条事件`}
             {job.encryptedSkipped > 0 &&
@@ -145,38 +162,104 @@ export function RoomCleanup({
           {job.error && <div>{job.error}</div>}
         </div>
       )}
-      <div className="cleanup-mode" role="group" aria-label="选择清理范围">
-        {modes.map(([key, title, Icon]) => (
-          <button
-            type="button"
-            key={key}
-            disabled={blocked}
-            aria-pressed={kind === key}
-            onClick={() => {
-              invalidate();
-              setKind(key);
-              setBefore("");
-              setEventId("");
-            }}
-          >
-            <Icon size={17} />
-            {title}
-          </button>
-        ))}
-      </div>
+      {initialKind !== "replay" && (
+        <div className="cleanup-mode" role="group" aria-label="选择清理范围">
+          {modes.map(([key, title, Icon]) => (
+            <button
+              type="button"
+              key={key}
+              disabled={blocked}
+              aria-pressed={kind === key}
+              onClick={() => {
+                invalidate();
+                setKind(key);
+                setBefore("");
+                setEventId("");
+              }}
+            >
+              <Icon size={17} />
+              {title}
+            </button>
+          ))}
+        </div>
+      )}
       <div className="cleanup-explainer">
         <strong>
-          {media
-            ? "只撤回此房间内的媒体消息"
-            : "先向客户端发送撤回，再清理本机历史"}
+          {replay
+            ? "给已从本机删除的消息补发撤回"
+            : media
+              ? "只撤回此房间内的媒体消息"
+              : "先向客户端发送撤回，再清理本机历史"}
         </strong>
         <p>
-          {media
-            ? "识别图片、视频、音频、语音、文件和贴纸。保留文字、房间状态和共享媒体文件。无法识别类型的加密消息会跳过。"
-            : "清理指定边界之前的消息，包括加密消息。保留边界事件和房间状态。撤回失败时停止此房间的本机清理。"}
+          {replay
+            ? "仅处理时间线中已找不到原消息、也没有撤回记录的 ID。服务器无法核实缺失消息的来源，请确认它们属于当前房间。不会清理任何本机记录。"
+            : media
+              ? "识别图片、视频、音频、语音、文件和贴纸。保留文字、房间状态和共享媒体文件。无法识别类型的加密消息会跳过。"
+              : "清理指定边界之前的消息，包括加密消息。保留边界事件和房间状态。撤回失败时停止此房间的本机清理。"}
         </p>
       </div>
-      {kind === "event" ? (
+      {replay ? (
+        <>
+          <label className="field">
+            <span>消息链接、事件 ID 或 Matrix 事件 JSON</span>
+            <textarea
+              rows={5}
+              spellCheck={false}
+              disabled={blocked}
+              value={source}
+              placeholder="https://matrix.to/#/!房间ID/$事件ID"
+              onChange={(e) => {
+                invalidate();
+                setSource(e.target.value);
+                setSkipped(0);
+              }}
+            />
+          </label>
+          <div className="inline">
+            <label className="btn">
+              导入 JSON / TXT
+              <input
+                type="file"
+                hidden
+                accept=".json,.txt"
+                disabled={blocked}
+                onChange={async (e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = "";
+                  if (!file) return;
+                  invalidate();
+                  setBusy("import");
+                  try {
+                    if (file.size > 25 * 1024 * 1024)
+                      throw Error("请使用 25 MB 以内的导出文件。");
+                    const raw = await file.text();
+                    const loaded = file.name.toLowerCase().endsWith(".json")
+                      ? extractExport(raw, roomId)
+                      : { text: raw, skipped: 0 };
+                    setSource(loaded.text);
+                    setSkipped(loaded.skipped);
+                  } catch (e) {
+                    setSource("");
+                    setSkipped(0);
+                    setError((e as Error).message);
+                  } finally {
+                    setBusy("");
+                  }
+                }}
+              />
+            </label>
+            <span className="muted">
+              已识别 {parsed.ids.length} 个 ID{" "}
+              {skipped > 0 && ` · 忽略 ${skipped} 条无关记录`}
+            </span>
+          </div>
+          <small className="muted">
+            JSON 在浏览器内解析。只提交事件 ID，每批最多 400 条。编辑事件只提取编辑本身的 ID，原消息需单独核对。
+          </small>
+          <ErrorBox error={parsed.error} />
+        </>
+      ) : kind === "event" ? (
         <label className="field">
           <span>保留此事件及之后的消息</span>
           <input
@@ -205,27 +288,30 @@ export function RoomCleanup({
           />
         </label>
       )}
-      <label className="switch-row">
-        <span>
-          <strong>包含本服务器用户的消息</strong>
-          <small>关闭后只处理远端联邦用户发送的消息</small>
-        </span>
-        <input
-          type="checkbox"
-          role="switch"
-          disabled={blocked}
-          checked={includeLocal}
-          onChange={(e) => {
-            invalidate();
-            setLocal(e.target.checked);
-          }}
-        />
-      </label>
+      {!replay && (
+        <label className="switch-row">
+          <span>
+            <strong>包含本服务器用户的消息</strong>
+            <small>关闭后只处理远端联邦用户发送的消息</small>
+          </span>
+          <input
+            type="checkbox"
+            role="switch"
+            disabled={blocked}
+            checked={includeLocal}
+            onChange={(e) => {
+              invalidate();
+              setLocal(e.target.checked);
+            }}
+          />
+        </label>
+      )}
       <div className="inline">
         <Button
           kind={preview ? "" : "primary"}
           disabled={
             blocked ||
+            (replay && !parsed.ids.length) ||
             (kind === "time" && !before) ||
             (kind === "event" && !eventId.trim().startsWith("$"))
           }
@@ -253,11 +339,15 @@ export function RoomCleanup({
               <strong>{preview.matched.toLocaleString()}</strong>
             </div>
             <div>
-              <small>{media ? "跳过密文" : "本机可清理事件"}</small>
+              <small>
+                {replay ? "原消息仍在" : media ? "跳过密文" : "本机可清理事件"}
+              </small>
               <strong>
-                {(media
-                  ? preview.encryptedSkipped
-                  : preview.purgeableEvents
+                {(replay
+                  ? preview.presentEvents
+                  : media
+                    ? preview.encryptedSkipped
+                    : preview.purgeableEvents
                 ).toLocaleString()}
               </strong>
             </div>
@@ -266,8 +356,12 @@ export function RoomCleanup({
               <strong>{preview.alreadyRedacted.toLocaleString()}</strong>
             </div>
             <div>
-              <small>排除本地消息</small>
-              <strong>{preview.skippedLocal.toLocaleString()}</strong>
+              <small>{replay ? "输入总数" : "排除本地消息"}</small>
+              <strong>
+                {replay
+                  ? parsed.ids.length
+                  : preview.skippedLocal.toLocaleString()}
+              </strong>
             </div>
           </div>
           {preview.outOfOrderTs && (
@@ -275,7 +369,13 @@ export function RoomCleanup({
               检测到时间戳乱序。只清理首条未过期消息之前的本机记录，后续过期消息仍会撤回。
             </div>
           )}
-          {!preview.matched && !preview.purgeableEvents ? (
+          <div className="muted">执行账号 · {preview.executor}</div>
+          {preview.matched > 0 && preview.executorJoined == null && (
+            <div className="notice warning">无法核实成员状态，请先确认此账号已加入房间。</div>
+          )}
+          {preview.matched > 0 && preview.executorJoined === false ? (
+            <ErrorBox error="当前账号未加入房间。请先加入并确认撤回权限，再重新预览。" />
+          ) : !preview.matched && !preview.purgeableEvents ? (
             <span className="muted">没有可操作的消息。</span>
           ) : (
             <>
@@ -300,9 +400,11 @@ export function RoomCleanup({
                 <Undo2 size={15} />
                 {busy === "run"
                   ? "正在核对范围…"
-                  : media
-                    ? `撤回 ${preview.matched} 条媒体消息`
-                    : "撤回并清理历史"}
+                  : replay
+                    ? `补发 ${preview.matched} 条撤回`
+                    : media
+                      ? `撤回 ${preview.matched} 条媒体消息`
+                      : "撤回并清理历史"}
               </Button>
             </>
           )}

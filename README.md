@@ -2,7 +2,16 @@
 
 中文 Tuwunel / Matrix 管理中心。**Rust + Tokio + Axum 后端，React / TypeScript 前端**。生产镜像不再需要 Node.js，所有运行设置通过 `config.toml` 管理，不读取 `.env`。
 
-当前版本 **1.6.0**。双架构镜像 `utoptop/tuwunel-admin:1.6`，同时更新原约定的 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+当前版本 **1.7.0**。双架构镜像 `utoptop/tuwunel-admin:1.7`，同时更新原约定的 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+
+## 1.7 撤回预检与补发
+
+在「房间管理 → 消息保留」预检时，先核对执行账号、截止时间和各房间匹配数。策略优先使用后台授权账号，单房间清理使用当前登录账号。若预检显示未加入，先让对应账号加入房间并取得撤回权限，再重新预检。服务器管理员身份本身无法保证房间撤回权限。面板不会自动加入房间。
+
+- 执行记录分别显示匹配数量、服务器接受的撤回、时间线核验结果和本机清理数量。提交后核验失败会停止该房间后续的本机清理。定时任务与手动运行继续使用已保存的范围和凭据。
+- 旧版本如果已清理本机历史且客户端仍有副本，可在单房间「补发撤回」中粘贴消息链接、事件 ID 或 Matrix 事件 JSON，也可导入 JSON / TXT。浏览器仅提取事件 ID。编辑事件 `m.replace` 只对应一次编辑，原消息需单独核对。每批最多 400 个 ID。
+- 预览会跳过仍在时间线中的事件和已有撤回记录的事件。核对房间后输入完整房间 ID 确认，补发只产生撤回事件。缺失事件无法靠服务器还原其房间归属，请优先使用带房间 ID 的来源。原消息仍在的情况应使用常规清理。
+- 面板按预检时的截止时间重新扫描。更改已保存策略或预检超过 10 分钟后需重新预检。实际送达情况取决于客户端后续同步，已下载文件不会被远程擦除。
 
 ## 1.6 消息保留与房间媒体清理
 
@@ -275,13 +284,13 @@ user_prefix = "@telegrambot"
 ```bash
 # 完成检查后发布 AMD64 / ARM64；需预先 docker login
 npm run check
-python3 scripts/release.py --version 1.6
+python3 scripts/release.py --version 1.7
 
 # 仅预览将清理的旧镜像
-python3 scripts/release.py --version 1.6 --cleanup-only --dry-run
+python3 scripts/release.py --version 1.7 --cleanup-only --dry-run
 ```
 
-发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.0` 与 `:1.6`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
+发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.0` 与 `:1.7`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
 
 以前在共享构建器留下的缓存，可追加 `--legacy-builder desktop-linux`；只清理描述明确包含 `tuwunel-admin` 且未被使用的记录，不推测其他缓存的归属。GitHub 发布工作流使用同一脚本。
 
@@ -325,7 +334,7 @@ cargo fmt --all -- --check
 
 真实联调使用独立临时 Tuwunel，操作流程见 [docs/TESTING.md](docs/TESTING.md)。生产运行目录只需 Rust 二进制、`dist/`、配置文件和可写数据目录。
 
-CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.0` 和 `:1.6` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
+CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.0` 和 `:1.7` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
 
 ## 排错
 

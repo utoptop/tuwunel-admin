@@ -1,6 +1,24 @@
 use super::*;
 use crate::policy::BackgroundAuth;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Phase {
+    Sending,
+    Checking,
+    Verified,
+    Purging,
+}
+impl std::fmt::Display for Phase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Sending => "正在撤回",
+            Self::Checking => "正在核验撤回",
+            Self::Verified => "已核验撤回",
+            Self::Purging => "正在清理本机历史",
+        })
+    }
+}
+
 pub(super) enum Outcome {
     NoEvents,
     RedactedOnly,
@@ -21,7 +39,7 @@ impl Action<'_> {
     pub async fn perform<F: Future<Output = ()> + Send>(
         &self,
         auth: &mut BackgroundAuth,
-        mut progress: impl FnMut(u64, &'static str) -> F + Send,
+        mut progress: impl FnMut(u64, Phase) -> F + Send,
     ) -> Result<Outcome> {
         let Self {
             state,
@@ -36,17 +54,31 @@ impl Action<'_> {
         let mut purgeable = plan.purgeable;
         let count = plan.targets.len() as u64;
         if sync && count > 0 {
-            progress(0, "正在撤回").await;
+            let mut receipts = Vec::new();
+            progress(0, Phase::Sending).await;
             for (i, event) in plan.targets.iter().enumerate() {
                 if i % 25 == 0 {
                     auth.ensure_fresh(state, &matrix.origin).await?;
                 }
-                scan::redact(matrix, &auth.token, room, event, timeout).await?;
-                progress(i as u64 + 1, "正在撤回").await;
+                let receipt = scan::redact(matrix, &auth.token, room, event, timeout).await?;
+                if sel.kind == Kind::Replay {
+                    receipts.push((event.clone(), receipt));
+                }
+                progress(i as u64 + 1, Phase::Sending).await;
             }
-            progress(count, "正在核验撤回").await;
+            progress(count, Phase::Checking).await;
             auth.ensure_fresh(state, &matrix.origin).await?;
             let checked = scan(matrix, &auth.token, room, sel, timeout).await?;
+            if sel.kind == Kind::Replay {
+                if !receipts.iter().all(|pair| checked.receipts.contains(pair)) {
+                    return Err(AppError::new(
+                        502,
+                        "服务器未返回全部对应的补发事件，请检查房间权限和时间线",
+                    ));
+                }
+                progress(count, Phase::Verified).await;
+                return Ok(Outcome::RedactedOnly);
+            }
             if !plan
                 .targets
                 .iter()
@@ -57,6 +89,7 @@ impl Action<'_> {
                     "未能在时间线核实全部撤回，已阻止本机清理",
                 ));
             }
+            progress(count, Phase::Verified).await;
             if sel.kind != Kind::Media {
                 if checked.fingerprint != plan.fingerprint || !checked.targets.is_empty() {
                     return Err(AppError::new(
@@ -72,7 +105,7 @@ impl Action<'_> {
                 }
             }
         }
-        if sel.kind == Kind::Media || purgeable == 0 {
+        if matches!(sel.kind, Kind::Media | Kind::Replay) || purgeable == 0 {
             return Ok(if sync && count > 0 {
                 Outcome::RedactedOnly
             } else {
@@ -80,7 +113,7 @@ impl Action<'_> {
             });
         }
         let boundary = boundary.ok_or_else(|| AppError::new(409, "无法确定安全清理边界"))?;
-        progress(if sync { count } else { 0 }, "正在清理本机历史").await;
+        progress(if sync { count } else { 0 }, Phase::Purging).await;
         let path = format!("/_synapse/admin/v1/purge_history/{}", encode(room));
         let body = json!({"purge_up_to_event_id":boundary,"delete_local_events":sel.delete_local});
         let reply = matrix

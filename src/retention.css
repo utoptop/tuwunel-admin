@@ -1,0 +1,396 @@
+.retention,
+.ret-card,
+.ret-side,
+.ret-options fieldset,
+.ret-detail,
+.ret-selected,
+.retention-picker {
+  display: grid;
+  min-width: 0;
+  gap: 16px;
+  align-content: start;
+}
+.retention {
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.ret-card {
+  grid-template-columns: minmax(0, 1fr);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 20px 22px;
+  box-shadow: var(--shadow-xs);
+  gap: 14px;
+}
+.ret-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1.55fr) minmax(285px, 1fr);
+  align-items: start;
+}
+.retention h3 {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 16px;
+  margin: 0;
+  font-weight: 650;
+  letter-spacing: -0.25px;
+}
+.retention h3 svg,
+.ret-heading > svg {
+  color: var(--accent);
+}
+.retention small,
+.retention-picker small,
+.ret-actions > span,
+.ret-detail {
+  display: block;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.58;
+  overflow-wrap: anywhere;
+}
+.ret-head,
+.ret-pair,
+.ret-heading,
+.ret-actions,
+.ret-room,
+.ret-help,
+.ret-flow,
+.ret-flow > span,
+.retention-picker > button,
+.ret-search {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.ret-head,
+.ret-actions,
+.ret-help,
+.ret-pair {
+  justify-content: space-between;
+}
+.ret-head,
+.ret-help,
+.ret-actions {
+  flex-wrap: wrap;
+}
+.ret-heading > div,
+.ret-pair > span,
+.ret-room > div,
+.ret-help > div,
+.retention-picker > button > span:nth-child(2) {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ret-summary .ret-head > .ret-heading {
+  flex: 1;
+}
+.ret-icon {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 13px;
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.ret-icon svg {
+  width: 21px;
+}
+.ret-metrics {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  background: var(--bg-surface-secondary);
+  border-radius: 12px;
+  padding: 14px 5px;
+}
+.ret-metrics > div {
+  padding-inline: 16px;
+  flex: 1;
+  min-width: 92px;
+}
+.ret-metrics > div + div {
+  border-left: 1px solid var(--border);
+}
+.ret-metrics b {
+  font-size: 23px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.6px;
+}
+.ret-help {
+  background: var(--amber-soft);
+  border-radius: 12px;
+  padding: 13px 16px;
+  color: var(--text);
+  font-size: 13px;
+}
+.ret-help b {
+  color: var(--amber);
+}
+.ret-help p {
+  margin: 3px 0 0;
+  color: var(--text-secondary);
+}
+.ret-options fieldset {
+  margin: 0;
+  border: 0;
+  padding: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+.ret-border {
+  padding-top: 15px;
+  border-top: 1px solid var(--border);
+}
+.ret-unit {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.ret-unit input {
+  width: 80px;
+  text-align: center;
+  background: var(--bg-inset);
+  font-size: 15px;
+  font-weight: 600;
+}
+.ret-preset,
+.ret-segments {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.ret-preset button,
+.ret-segments button,
+.retention-picker > button {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  flex: 1;
+  white-space: nowrap;
+  padding: 7px 9px;
+  color: var(--text-secondary);
+  background: transparent;
+  font-size: 13px;
+}
+.ret-preset button[aria-pressed="true"],
+.ret-preset button:hover {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+}
+.ret-segments {
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--bg-inset);
+  margin-top: -7px;
+}
+.ret-segments button {
+  border-color: transparent;
+}
+.ret-segments button[aria-pressed="true"] {
+  color: var(--text);
+  background: var(--bg-surface);
+  border-color: var(--border);
+  box-shadow: var(--shadow-xs);
+  font-weight: 600;
+}
+.ret-selected {
+  max-height: 228px;
+  overflow: auto;
+  gap: 8px;
+}
+.ret-selected > .ret-head {
+  position: sticky;
+  top: 0;
+  background: var(--bg-surface);
+  z-index: 1;
+}
+.ret-room {
+  gap: 10px;
+}
+.ret-room small,
+.retention-picker > button small,
+.ret-rows > details > summary > span:first-of-type {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.retention-picker {
+  gap: 6px;
+}
+.retention-picker > button {
+  text-align: left;
+  white-space: normal;
+  border-color: transparent;
+}
+.retention-picker > button:hover,
+.retention-picker > button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.ret-search {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  padding: 6px 0;
+  background: var(--bg-surface);
+}
+.ret-flow,
+.ret-flow > span {
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 550;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.ret-flow {
+  padding: 10px 12px;
+  background: var(--accent-soft);
+  border-radius: 10px;
+}
+.ret-side .btn.text {
+  justify-self: start;
+  padding-left: 0;
+}
+.retention progress {
+  width: 100%;
+  height: 7px;
+  accent-color: var(--accent);
+}
+.ret-disclosure + .ret-disclosure,
+.ret-rows > details + details {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.retention summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-size: 13px;
+  min-width: 0;
+}
+.ret-disclosure > summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.ret-disclosure > summary::before {
+  content: "›";
+  font: 18px/1 system-ui;
+}
+.ret-disclosure[open] > summary::before,
+.ret-rows > details[open] > summary > svg {
+  transform: rotate(90deg);
+}
+.ret-disclosure > summary small {
+  margin-left: auto;
+}
+.ret-rows > details > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+}
+.ret-rows > details > summary > span:first-of-type {
+  flex: 1;
+  font-weight: 600;
+  color: var(--text);
+}
+.ret-rows > details {
+  margin-top: 10px;
+  min-width: 0;
+}
+.ret-detail {
+  display: grid;
+  padding: 10px 0 4px 23px;
+  gap: 6px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ret-detail code,
+.retention code,
+.room-cleanup code {
+  overflow-wrap: anywhere;
+}
+.ret-actions {
+  gap: 10px;
+  padding-block: 14px;
+}
+.ret-actions > span {
+  margin-right: auto;
+}
+.retention .room-cleanup textarea,
+.room-cleanup textarea {
+  resize: vertical;
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+  line-height: 1.55;
+  width: 100%;
+}
+@media (max-width: 1080px) {
+  .ret-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ret-side {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 690px) {
+  .ret-side {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ret-card {
+    padding: 15px;
+    gap: 12px;
+  }
+  .ret-metrics {
+    gap: 12px 0;
+  }
+  .ret-metrics > div {
+    min-width: 30%;
+    padding-inline: 9px;
+  }
+  .ret-metrics > div + div {
+    border: none;
+  }
+  .ret-metrics small {
+    font-size: 11px;
+  }
+  .ret-preset button {
+    flex: 1 0 21%;
+  }
+  .ret-actions > span {
+    width: 100%;
+  }
+  .ret-disclosure > summary small {
+    margin-left: 0;
+    width: 100%;
+  }
+  .ret-help > div {
+    flex-basis: 100%;
+  }
+  .ret-segments button {
+    padding: 7px 4px;
+  }
+  .ret-actions {
+    justify-content: start;
+  }
+  .ret-detail {
+    padding-left: 0;
+  }
+  .cleanup-mode {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+}

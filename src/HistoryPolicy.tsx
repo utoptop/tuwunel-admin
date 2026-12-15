@@ -1,17 +1,21 @@
-import { useEffect, useState } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
-  AlertCircle,
+  ArrowRight,
+  CalendarClock,
   Check,
-  CheckCircle2,
-  Eye,
-  KeyRound,
+  ChevronRight,
+  Clock3,
+  History,
+  Layers3,
   LoaderCircle,
-  MessageSquareOff,
-  MinusCircle,
   Play,
   Plus,
+  RefreshCw,
+  RotateCcw,
   Save,
+  ScanSearch,
   Search,
+  Send,
   ShieldCheck,
   StopCircle,
   X,
@@ -22,309 +26,352 @@ import {
   fmtDuration,
   notifyAudit,
   notifyTasks,
-  openActivityDrawer,
   request,
   toast,
   type Data,
   type Session,
 } from "./api";
-import { Badge, Button, ErrorBox, JsonView, Loading, Panel, useLoad } from "./ui";
+import {
+  Badge,
+  Button,
+  ErrorBox,
+  JsonView,
+  Loading,
+  Modal,
+  useLoad,
+} from "./ui";
+import Avatar from "./Avatar";
+import { RoomCleanup } from "./RoomCleanup";
+import { InfiniteEnd, useInfinite } from "./infinite";
 import type { Operate } from "./UsersRooms";
+import "./retention.css";
 
-const SCOPE_OPTIONS: {
-  value: "all" | "include" | "exclude";
-  title: string;
-  desc: string;
-}[] = [
-  {
-    value: "all",
-    title: "全服务器房间",
-    desc: "清理服务器上所有房间的过期消息",
-  },
-  {
-    value: "include",
-    title: "仅指定房间",
-    desc: "只清理下方列表中的房间历史",
-  },
-  {
-    value: "exclude",
-    title: "排除指定房间",
-    desc: "清理全服房间，但跳过下方保护列表",
-  },
-];
-
-const RETENTION_PRESETS = [1, 3, 7, 14, 30, 90, 180, 365];
-
-function isValidRoomId(id: string): boolean {
-  if (!id.startsWith("!") || id.length < 2 || id.length > 255) return false;
-  if (/[\s/\\?#%]/.test(id)) return false;
-  const body = id.slice(1);
-  if (body.includes(":")) {
-    const idx = body.indexOf(":");
-    return idx > 0 && idx < body.length - 1;
-  }
-  return body.length > 0;
-}
-
-function scopeSummary(scope: string, rooms: string[]) {
-  if (scope === "include") return `仅 ${rooms.length} 个指定房间`;
-  if (scope === "exclude")
-    return rooms.length
-      ? `全服房间（排除 ${rooms.length} 个）`
-      : "全服房间（暂未排除）";
-  return "全服务器房间";
-}
-
-export function HistoryPolicyPanel({
-  operate,
-  navigate,
-}: {
+type Props = {
   operate: Operate;
   session: Session;
   navigate: (page: string, subtab?: string) => void;
+};
+type Scope = "all" | "include" | "exclude";
+type Settings = {
+  enabled: boolean;
+  retentionDays: number;
+  intervalHours: number;
+  scope: Scope;
+  rooms: string[];
+  syncRedactions: boolean;
+  deleteLocalEvents: boolean;
+};
+type Room = {
+  room_id: string;
+  name?: string;
+  avatar?: string;
+  avatar_url?: string;
+  version?: string;
+};
+const DAY = 86400000;
+const fmt = (n: unknown) => (typeof n === "number" ? n.toLocaleString() : "—");
+const options: Record<Scope, string> = {
+  all: "全部房间",
+  include: "仅指定房间",
+  exclude: "排除房间",
+};
+const settings = (v: Data): Settings => ({
+  enabled: !!v.enabled,
+  retentionDays: v.retentionDays ?? 90,
+  intervalHours: v.intervalHours ?? 24,
+  scope: v.scope || "all",
+  rooms: v.rooms || [],
+  syncRedactions: v.syncRedactions !== false,
+  deleteLocalEvents: v.deleteLocalEvents !== false,
+});
+const range = (s: Settings) =>
+  s.scope === "all"
+    ? "全部房间"
+    : s.scope === "include"
+      ? `仅 ${s.rooms.length} 个房间`
+      : `排除 ${s.rooms.length} 个房间`;
+const idle = (h: Data) =>
+  h.outcome === "no_match" ||
+  (h.ok &&
+    h.counts?.processed === h.counts?.skippedRooms &&
+    !h.counts?.redactedEvents &&
+    !h.counts?.purgedRooms);
+function label(h: Data) {
+  if (h.canceled) return "已停止";
+  if (!h.ok) return "未全部完成";
+  if (idle(h)) return "没有匹配的消息";
+  if (!h.counts?.redactedEvents) return "仅清理本机记录";
+  return h.counts?.verifiedRedactions ? "已核验撤回" : "已提交撤回";
+}
+
+function RoomPicker({
+  initial,
+  session,
+  done,
+  close,
+}: {
+  initial: string[];
+  session: Session;
+  done: (ids: string[], rooms: Room[]) => void;
+  close: () => void;
 }) {
+  const [selected, setSelected] = useState(initial);
+  const [raw, setRaw] = useState("");
+  const [term, setTerm] = useState("");
+  const [known, setKnown] = useState<Record<string, Room>>({});
+  useEffect(() => {
+    const t = setTimeout(() => setTerm(raw.trim()), 250);
+    return () => clearTimeout(t);
+  }, [raw]);
+  const result = useInfinite(
+    (from) =>
+      request("/rooms", "POST", {
+        from,
+        search: term,
+        order_by: "joined_members",
+        dir: "b",
+      }),
+    "rooms",
+    "next_batch",
+    "room_id",
+    [term],
+  );
+  const list: Room[] = result.data?.rooms ?? [];
+  const id = raw.trim();
+  const direct =
+    /^![^\s\/\\?#%:]+(?::[^\s\/\\?#%]+)?$/.test(id) && id.length <= 255;
+  function toggle(room: Room) {
+    const key = room.room_id;
+    setKnown((v) => ({ ...v, [key]: room }));
+    setSelected((old) =>
+      old.includes(key) ? old.filter((n) => n !== key) : [...old, key],
+    );
+  }
+  return (
+    <Modal title="选择房间" onClose={close}>
+      <div className="modal-body retention-picker">
+        <label className="ret-search">
+          <Search size={16} />
+          <input
+            placeholder="搜索房间名称，或粘贴完整房间 ID"
+            value={raw}
+            onChange={(e) => setRaw(e.target.value)}
+          />
+        </label>
+        {direct && !list.some((r) => r.room_id === id) && (
+          <Button onClick={() => toggle({ room_id: id })}>
+            {selected.includes(id) ? "移除" : "添加"}该房间 ID
+          </Button>
+        )}
+        <ErrorBox error={result.error} />
+        {list.map((r) => (
+          <button
+            type="button"
+            key={r.room_id}
+            aria-pressed={selected.includes(r.room_id)}
+            onClick={() => toggle(r)}
+          >
+            <Avatar
+              homeserver={session.homeserver}
+              name={r.name || r.room_id}
+              mxc={r.avatar_url || r.avatar}
+            />
+            <span>
+              <b>{r.name || "未命名房间"}</b>
+              <small>{r.room_id}</small>
+            </span>
+            {selected.includes(r.room_id) ? (
+              <Check size={18} />
+            ) : (
+              <Plus size={16} />
+            )}
+          </button>
+        ))}
+        {!result.loading && !list.length && !direct && (
+          <span className="muted">未找到符合条件的房间</span>
+        )}
+        <InfiniteEnd
+          list={result}
+          count={list.length}
+          total={result.data?.total_rooms}
+        />
+      </div>
+      <div className="modal-foot">
+        <span>已选 {selected.length} / 500</span>
+        <Button onClick={() => setSelected([])}>清空</Button>
+        <Button
+          kind="primary"
+          disabled={selected.length > 500}
+          onClick={() => done(selected, Object.values(known))}
+        >
+          完成选择
+        </Button>
+      </div>
+    </Modal>
+  );
+}
+
+function RoomRows({
+  rows,
+  prior,
+  cutoff,
+  onReplay,
+  onAdd,
+  preview = false,
+}: {
+  rows: Data[];
+  prior: Data;
+  cutoff: number;
+  onReplay: (id: string) => void;
+  onAdd?: (id: string) => void;
+  preview?: boolean;
+}) {
+  return (
+    <div className="ret-rows">
+      {rows.map((r, i) => {
+        const old = prior[r.roomId];
+        const none =
+          r.status === "no_events" ||
+          (preview && r.inspected && !r.eligibleMessages && !r.purgeableEvents);
+        const absent = preview && r.executorJoined === false && r.eligibleMessages > 0;
+        const err = absent || r.error || r.inspected === false;
+        return (
+          <details key={r.roomId || i} open={rows.length === 1 || !!err}>
+            <summary>
+              <ChevronRight size={15} />
+              <span title={r.roomId}>{r.roomName || r.roomId}</span>
+              <Badge
+                tone={
+                  err
+                    ? "red"
+                    : none
+                      ? "amber"
+                      : r.status === "running"
+                        ? ""
+                        : "green"
+                }
+              >
+                {err
+                  ? absent ? "执行账号未加入" : "读取或执行失败"
+                  : none
+                    ? "未命中"
+                    : r.status === "running"
+                      ? "执行中"
+                      : preview
+                        ? `匹配 ${fmt(r.eligibleMessages)} 条`
+                        : `撤回 ${fmt(r.redactedEvents ?? 0)} · 清理 ${fmt(r.purgedEvents)}`}
+              </Badge>
+            </summary>
+            <div className="ret-detail">
+              <code>{r.roomId}</code>
+              <div>
+                最早消息 {fmtDate(r.oldestMessageTs)}　·　最新事件{" "}
+                {fmtDate(r.newestEventTs)}
+              </div>
+              {absent ? (
+                <ErrorBox error={`匹配 ${fmt(r.eligibleMessages)} 条消息。请先让执行账号加入此房间并确认撤回权限，再重新预检。`} />
+              ) : r.error ? (
+                <ErrorBox error={r.error} />
+              ) : (
+                <div>
+                  {none && r.oldestMessageTs >= cutoff
+                    ? `保留截止为 ${fmtDate(cutoff)}。本机最早的消息仍在保留期内，本次没有可撤回的过期消息。`
+                    : r.reason}
+                </div>
+              )}
+              {old > 0 && (
+                <div className="ret-help">
+                  最近的执行记录中有 {fmt(old)}{" "}
+                  条事件仅从本机删除。旧记录没有保存事件 ID。
+                  <Button kind="text" onClick={() => onReplay(r.roomId)}>
+                    补发撤回 <ArrowRight size={13} />
+                  </Button>
+                </div>
+              )}
+              {preview && (
+                <>
+                  <span>
+                    可清理 {fmt(r.purgeableEvents)} 条本机事件 · 已撤回{" "}
+                    {fmt(r.alreadyRedacted)} · 排除本地{" "}
+                    {fmt(r.skippedLocalMessages)} · 保留状态{" "}
+                    {fmt(r.stateEventsBeforeCutoff)}
+                  </span>
+                  {r.predecessors?.map((p: Data) => (
+                    <div key={p.roomId}>
+                      升级前房间 {p.roomName || p.roomId} · 匹配{" "}
+                      {fmt(p.eligibleMessages)} 条{" "}
+                      {onAdd && (
+                        <Button kind="text" onClick={() => onAdd(p.roomId)}>
+                          加入预检
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </>
+              )}
+              <details>
+                <summary>技术详情</summary>
+                <JsonView value={r} />
+              </details>
+            </div>
+          </details>
+        );
+      })}
+    </div>
+  );
+}
+
+export function HistoryPolicyPanel(props: Props) {
   const result = useLoad(() => request("/history-policy"));
-  const [live, setLive] = useState<Data | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const [cancelBusy, setCancelBusy] = useState(false);
-  const [cancelError, setCancelError] = useState("");
-
+  const [value, setValue] = useState<Data>();
+  const [err, setErr] = useState("");
   useEffect(() => {
-    if (result.data) setLive(result.data);
+    if (result.data) setValue(result.data);
   }, [result.data]);
-
-  const current = live || result.data;
-
   useEffect(() => {
-    if (!current?.running) return;
-    let active = true;
-    const pollTimer = setInterval(async () => {
+    if (!value?.running) return;
+    let closed = false,
+      timer: number;
+    const poll = async () => {
       try {
         const fresh = await request("/history-policy");
-        if (active) {
-          setLive(fresh);
-          if (!fresh.running) {
-            notifyTasks();
-            notifyAudit();
-            const last = fresh.lastResult;
+        if (closed) return;
+        setErr("");
+        setValue(fresh);
+        if (!fresh.running) {
+          notifyTasks();
+          notifyAudit();
+          const h = fresh.lastResult;
+          if (h)
             toast(
-              last?.ok
-                ? last.counts?.eventsCountKnown
-                  ? `已提交撤回 ${last.counts.redactedEvents ?? 0} 条，本机清理 ${(last.counts.purgedEvents ?? 0).toLocaleString()} 条事件（${last.counts.purgedRooms ?? 0} 个房间）`
-                  : `已提交撤回 ${last.counts?.redactedEvents ?? 0} 条，处理 ${last.counts?.processed ?? 0} 个房间`
-                : last?.canceled
-                  ? "消息历史清理已停止"
-                  : "消息历史清理未全部完成，请查看详情",
-              last?.ok ? "success" : "error",
+              `${label(h)} · 提交撤回 ${fmt(h.counts?.redactedEvents ?? 0)} 条`,
+              !h.ok ? "error" : idle(h) ? "info" : "success",
             );
-          }
+          return;
         }
-      } catch {
-        // Ignore transient poll errors while task runs in background
+      } catch (e) {
+        if (!closed) setErr((e as Error).message);
       }
-    }, 1500);
-    const clockTimer = setInterval(() => {
-      if (active) setNowMs(Date.now());
-    }, 1000);
-    return () => {
-      active = false;
-      clearInterval(pollTimer);
-      clearInterval(clockTimer);
+      if (!closed) timer = window.setTimeout(poll, 1500);
     };
-  }, [current?.running]);
-
-  const elapsedSeconds =
-    current?.running && current?.runningSince
-      ? Math.max(0, Math.floor((nowMs - current.runningSince) / 1000))
-      : 0;
-  const liveCounts = current?.liveCounts;
-  const liveTotal = Number(liveCounts?.totalRooms || 0);
-  const liveProcessed = Number(liveCounts?.processed || 0);
-  const livePercent =
-    typeof liveCounts?.percent === "number"
-      ? liveCounts.percent
-      : liveTotal > 0
-        ? Math.min(100, Math.round((liveProcessed * 100) / liveTotal))
-        : 0;
-  const liveItems: Data[] = Array.isArray(liveCounts?.items)
-    ? liveCounts.items
-    : [];
-
+    timer = window.setTimeout(poll, 500);
+    return () => {
+      closed = true;
+      window.clearTimeout(timer);
+    };
+  }, [value?.running]);
   return (
     <>
-      {current?.running && (
-        <div className="progress-card" role="status">
-          <div className="progress-card-head">
-            <div className="progress-card-title">
-              <LoaderCircle size={18} className="spin" />
-              <div>
-                <strong>
-                  消息历史保留清理正在后台运行
-                  <Badge tone="amber">已运行 {elapsedSeconds} 秒</Badge>
-                  {liveTotal > 0 && (
-                    <Badge tone="indigo">{livePercent}%</Badge>
-                  )}
-                </strong>
-                <span>{current.stage || "正在扫描并清理过期消息…"}</span>
-              </div>
-            </div>
-            <div className="actions">
-              <Button
-                kind="danger-soft"
-                disabled={cancelBusy}
-                onClick={async () => {
-                  setCancelBusy(true);
-                  setCancelError("");
-                  try {
-                    await request("/history-policy/cancel", "POST", {});
-                    toast("已发出停止消息历史清理信号", "info");
-                    notifyTasks();
-                    notifyAudit();
-                  } catch (e) {
-                    setCancelError((e as Error).message);
-                  } finally {
-                    setCancelBusy(false);
-                  }
-                }}
-              >
-                <StopCircle size={14} />
-                {cancelBusy ? "正在停止…" : "停止清理"}
-              </Button>
-              <Button kind="text" onClick={() => openActivityDrawer("tasks")}>
-                任务窗口
-              </Button>
-            </div>
-          </div>
-
-          <div className="progress-bar-row">
-            <div className="progress-track">
-              <div
-                className={`progress-fill ${liveTotal > 0 ? "running" : "indeterminate"}`}
-                style={{ width: `${liveTotal > 0 ? livePercent : 38}%` }}
-              />
-            </div>
-            <span className="progress-pct num">
-              {liveTotal > 0 ? `${livePercent}%` : "扫描中"}
-            </span>
-          </div>
-
-          <div className="progress-stats">
-            <span className="progress-stat-chip">
-              <span>房间进度</span>
-              <strong>
-                {liveProcessed} / {liveTotal || "…"}
-              </strong>
-            </span>
-            <span className="progress-stat-chip accent">
-              <span>提交撤回 / 本机清理</span>
-              <strong>
-                {(liveCounts?.redactedEvents ?? 0).toLocaleString()} / {(liveCounts?.purgedEvents ?? 0).toLocaleString()} 条
-              </strong>
-            </span>
-            <span className="progress-stat-chip ok">
-              <span>已清理房间</span>
-              <strong>{liveCounts?.purgedRooms ?? 0}</strong>
-            </span>
-            <span className="progress-stat-chip">
-              <span>无过期跳过</span>
-              <strong>{liveCounts?.skippedRooms ?? 0}</strong>
-            </span>
-            {(liveCounts?.excludedRooms ?? 0) > 0 && (
-              <span className="progress-stat-chip">
-                <span>已排除</span>
-                <strong>{liveCounts.excludedRooms}</strong>
-              </span>
-            )}
-            {(liveCounts?.failedRooms ?? 0) > 0 && (
-              <span className="progress-stat-chip err">
-                <span>失败</span>
-                <strong>{liveCounts.failedRooms}</strong>
-              </span>
-            )}
-          </div>
-
-          {liveItems.length > 0 && (
-            <div className="live-items-wrap">
-              <div className="live-items-head">
-                <strong>实时清理条目</strong>
-                <span className="num">最近 {liveItems.length} 个房间</span>
-              </div>
-              <div className="live-items-list">
-                {liveItems.map((item, idx) => (
-                  <div
-                    className={`live-item-row ${item.status || ""}`}
-                    key={`${item.roomId}-${idx}`}
-                  >
-                    <span className="live-item-icon">
-                      {item.status === "running" ? (
-                        <LoaderCircle size={14} className="spin" />
-                      ) : (item.status === "purged" || item.status === "redacted") ? (
-                        <CheckCircle2 size={14} />
-                      ) : item.status === "failed" ? (
-                        <AlertCircle size={14} />
-                      ) : (
-                        <MinusCircle size={14} />
-                      )}
-                    </span>
-                    <div className="live-item-main">
-                      <strong title={item.roomName || item.roomId}>
-                        {item.roomName || "未命名房间"}
-                      </strong>
-                      <code title={item.roomId}>{item.roomId}</code>
-                      {item.reason && (
-                        <span className="live-item-note">{item.reason}</span>
-                      )}
-                      {item.error && (
-                        <span className="live-item-err">{item.error}</span>
-                      )}
-                    </div>
-                    <div className="live-item-meta">
-                      {item.status === "running" ? (
-                        <Badge tone="amber">清理中…</Badge>
-                      ) : item.status === "failed" ? (
-                        <Badge tone="red">失败</Badge>
-                      ) : (item.status === "purged" || item.status === "redacted") ? (
-                        <Badge tone="green">
-                          {typeof item.purgedEvents === "number"
-                            ? `撤回 ${item.redactedEvents ?? 0} · 本机 ${item.purgedEvents.toLocaleString()}`
-                            : "已清理"}
-                        </Badge>
-                      ) : (
-                        <Badge>已跳过</Badge>
-                      )}
-                      {typeof item.durationMs === "number" && (
-                        <span>{fmtDuration(item.durationMs)}</span>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-      <ErrorBox error={result.error || cancelError} />
-      {result.loading && !current ? (
+      <ErrorBox error={result.error || err} />
+      {result.loading ? (
         <Loading />
       ) : (
-        current && (
-          <HistoryPolicyForm
-            key={JSON.stringify([
-              current.enabled,
-              current.retentionDays,
-              current.intervalHours,
-              current.scope,
-              current.rooms,
-              current.deleteLocalEvents,
-              current.syncRedactions,
-              current.hasCredential,
-              current.credentialType,
-            ])}
-            value={current}
-            onUpdate={(next) => setLive(next)}
-            reload={() => result.reload()}
-            operate={operate}
-            navigate={navigate}
+        value && (
+          <Editor
+            {...props}
+            saved={value}
+            update={setValue}
+            refresh={() => result.reload(true)}
           />
         )
       )}
@@ -332,1050 +379,635 @@ export function HistoryPolicyPanel({
   );
 }
 
-function HistoryPolicyForm({
-  value,
-  onUpdate,
-  reload,
-  operate,
+function Editor({
+  saved,
+  update,
+  refresh,
+  session,
   navigate,
-}: {
-  value: Data;
-  onUpdate: (next: Data) => void;
-  reload: () => void;
-  operate: Operate;
-  navigate: (page: string, subtab?: string) => void;
-}) {
-  const [enabled, setEnabled] = useState<boolean>(Boolean(value.enabled));
-  const [retentionDays, setRetentionDays] = useState<number | "">(
-    value.retentionDays ?? 90,
-  );
-  const [intervalHours, setIntervalHours] = useState<number | "">(
-    value.intervalHours ?? 24,
-  );
-  const [scope, setScope] = useState<"all" | "include" | "exclude">(
-    value.scope || "all",
-  );
-  const [rooms, setRooms] = useState<string[]>(value.rooms || []);
-  const [deleteLocalEvents, setDeleteLocalEvents] = useState<boolean>(
-    value.deleteLocalEvents !== false,
-  );
-  const [syncRedactions, setSyncRedactions] = useState(value.syncRedactions !== false);
-  const delivery = syncRedactions
-    ? "将向客户端和联邦房间发送撤回，核验成功后再清理本机历史。"
-    : "仅清理本机历史，客户端可能继续显示原消息。";
-  const [manualId, setManualId] = useState("");
-  const [manualError, setManualError] = useState("");
-  const [roomSearch, setRoomSearch] = useState("");
-  const [roomMatches, setRoomMatches] = useState<Data[]>([]);
-  const [roomNames, setRoomNames] = useState<Record<string, string>>({});
-  const [roomVersions, setRoomVersions] = useState<Record<string, string>>({});
-  const [searching, setSearching] = useState(false);
-  const [searchedOnce, setSearchedOnce] = useState(false);
+  operate,
+}: Props & { saved: Data; update: (v: Data) => void; refresh: () => void }) {
+  const [draft, setDraft] = useState<Settings>(() => settings(saved));
+  const [picker, setPicker] = useState(false);
+  const [replay, setReplay] = useState("");
+  const [known, setKnown] = useState<Record<string, Room>>({});
   const [preview, setPreview] = useState<Data | null>(null);
-  const [previewBusy, setPreviewBusy] = useState(false);
-  const [previewError, setPreviewError] = useState("");
-
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const reviewRef = useRef<HTMLDivElement>(null);
+  const dirty =
+    !saved.homeserver ||
+    JSON.stringify(settings(saved)) !== JSON.stringify(draft);
+  const invalid =
+    !Number.isInteger(draft.retentionDays) ||
+    draft.retentionDays < 1 ||
+    draft.retentionDays >= Math.floor(Date.now() / DAY) ||
+    (draft.enabled &&
+      (!Number.isInteger(draft.intervalHours) ||
+        draft.intervalHours < 1 ||
+        draft.intervalHours > 8760)) ||
+    (draft.scope === "include" && !draft.rooms.length) ||
+    draft.rooms.length > 500;
+  const needCred = draft.enabled && !saved.hasCredential;
+  const locked = !!busy || saved.running;
+  const last = saved.lastResult;
+  const counters = saved.running ? saved.liveCounts : last?.counts;
+  const prior = saved.previousLocalPurges ?? {};
+  const sync = draft.syncRedactions;
+  const actionText = sync
+    ? "先发出客户端撤回，核验后再清理本机历史。撤回会传播至联邦房间。"
+    : "仅清理本机历史。客户端可能保留旧消息，后续补发需提供原事件 ID。";
   useEffect(() => {
+    if (draft.scope === "all") return;
+    let live = true;
+    for (const id of draft.rooms.slice(0, 6)) {
+      if (known[id]?.name) continue;
+      admin("room", { room_id: id })
+        .then((room) => {
+          if (live) setKnown((k) => ({ ...k, [id]: { ...room, room_id: id } }));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      live = false;
+    };
+  }, [draft.rooms, draft.scope]);
+  function edit(patch: Partial<Settings>) {
+    setDraft((old) => ({ ...old, ...patch }));
     setPreview(null);
-    setPreviewError("");
-  }, [retentionDays, scope, rooms, deleteLocalEvents, syncRedactions]);
-
-  const runPreview = async () => {
-    setPreviewBusy(true);
-    setPreviewError("");
+    setError("");
+  }
+  async function inspect() {
+    setError("");
+    setBusy("preview");
     try {
-      const res = await request("/history-policy/preview", "POST", {
-        enabled: false,
-        retentionDays: Number(retentionDays),
-        intervalHours: Number(intervalHours || 24),
-        scope,
-        rooms,
-        deleteLocalEvents,
-        syncRedactions,
-      });
-      setPreview(res);
-    } catch (e) {
-      setPreviewError((e as Error).message);
-    } finally {
-      setPreviewBusy(false);
-    }
-  };
-
-  const searchRooms = async (term: string) => {
-    setSearching(true);
-    try {
-      const res = await request("/rooms", "POST", {
-        from: 0,
-        search: term,
-        order_by: "joined_members",
-        dir: "b",
-      });
-      const list = res.rooms || [];
-      setRoomMatches(list);
-      setSearchedOnce(true);
-      setRoomNames((prev) => {
-        const next = { ...prev };
-        for (const r of list) {
-          if (r.room_id && r.name) next[r.room_id] = r.name;
-        }
-        return next;
-      });
-      setRoomVersions((prev) => {
-        const next = { ...prev };
-        for (const r of list) {
-          if (r.room_id && r.version) next[r.room_id] = String(r.version);
-        }
-        return next;
-      });
-    } catch {
-      setRoomMatches([]);
-      setSearchedOnce(true);
-    } finally {
-      setSearching(false);
-    }
-  };
-
-  useEffect(() => {
-    if (scope !== "all" && !searchedOnce) {
-      void searchRooms("");
-    }
-  }, [scope]);
-
-  const toggleRoom = (roomId: string, name?: string, version?: string) => {
-    if (name) setRoomNames((prev) => ({ ...prev, [roomId]: name }));
-    if (version) setRoomVersions((prev) => ({ ...prev, [roomId]: version }));
-    setRooms((prev) =>
-      prev.includes(roomId)
-        ? prev.filter((id) => id !== roomId)
-        : [...prev, roomId],
-    );
-  };
-
-  const addManualRoom = async () => {
-    setManualError("");
-    const id = manualId.trim();
-    if (!id) return;
-    if (!isValidRoomId(id)) {
-      setManualError(
-        "请输入有效的房间 ID（支持 Matrix v12 新版格式 !yB1w4A... 与传统格式 !abcdef:example.com）",
+      const next = await request("/history-policy/preview", "POST", draft);
+      setPreview(next);
+      requestAnimationFrame(() =>
+        reviewRef.current?.scrollIntoView({
+          block: "nearest",
+          behavior: "smooth",
+        }),
       );
-      return;
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy("");
     }
-    if (!rooms.includes(id)) {
-      setRooms((prev) => [...prev, id]);
-    }
-    setManualId("");
-    try {
-      const details = await admin("room", { room_id: id });
-      if (details?.name) {
-        setRoomNames((prev) => ({ ...prev, [id]: details.name }));
-      }
-      if (details?.version) {
-        setRoomVersions((prev) => ({ ...prev, [id]: String(details.version) }));
-      }
-    } catch {
-      // Room may be unknown or transient error; keep added ID so admin can still exclude/configure it.
-    }
-  };
-
-  const credentialType =
-    value.credentialType || (value.hasCredential ? "token" : "none");
-  const hasSavedPolicy = Boolean(value.homeserver);
-  const missingIncludeRooms = scope === "include" && rooms.length === 0;
-  const needsCredential = enabled && !value.hasCredential;
-  const isDirty =
-    !hasSavedPolicy ||
-    enabled !== Boolean(value.enabled) ||
-    Number(retentionDays) !== Number(value.retentionDays ?? 90) ||
-    Number(intervalHours) !== Number(value.intervalHours ?? 24) ||
-    scope !== (value.scope || "all") ||
-    syncRedactions !== (value.syncRedactions !== false) ||
-    deleteLocalEvents !== (value.deleteLocalEvents !== false) ||
-    JSON.stringify(rooms) !== JSON.stringify(value.rooms || []);
-  const previewCutoffTs =
-    typeof retentionDays === "number" && retentionDays >= 1
-      ? Date.now() - retentionDays * 86_400_000
-      : null;
-
-  return (
-    <div className="policy-grid">
-      <Panel
-        title="消息历史保留策略"
-        subtitle="定期清理超过保留天数的历史聊天消息，始终保留房间状态事件"
-        action={
-          <Badge
-            tone={
-              value.running
-                ? "amber"
-                : value.enabled
-                  ? value.lastResult?.ok === false
-                    ? "red"
-                    : "green"
-                  : ""
-            }
-          >
-            {value.running
-              ? "后台清理中"
-              : value.enabled
-                ? value.lastResult?.ok === false
-                  ? "最近执行有异常"
-                  : "已启用"
-                : "未启用"}
-          </Badge>
+  }
+  const membershipBlocked = sync && preview?.rooms.some(
+    (r: Data) => r.eligibleMessages > 0 && r.executorJoined === false,
+  );
+  const actionable =
+    preview &&
+    (preview.truncatedRooms || preview.rooms.some((r: Data) =>
+      !(sync && r.executorJoined === false && r.eligibleMessages > 0) &&
+      (r.purgeableEvents > 0 || (sync && r.eligibleMessages > 0)),
+    ));
+  const confirm = (run: boolean) => {
+    const full = preview?.truncatedRooms;
+    const summary = `${range(draft)}，保留最近 ${draft.retentionDays} 天。${actionText}${draft.enabled ? "定时任务每 " + draft.intervalHours + " 小时执行。" : "定时任务关闭。"}`;
+    operate({
+      title: run ? (dirty ? "保存并执行清理" : "执行清理") : "保存保留策略",
+      danger: run || draft.enabled,
+      description: run
+        ? `${summary}截止时间为 ${fmtDate(preview?.cutoffTs)}。${full ? "仅预检前 20 个房间，本次将执行全部 " + preview?.totalTargetRooms + " 个目标房间。" : ""}执行时将重新扫描，已发出的撤回无法取消。`
+        : summary,
+      submitLabel: run ? "确认执行" : "保存策略",
+      run: async () => {
+        if (dirty) {
+          const next = await request("/history-policy", "PUT", {
+            ...draft,
+            confirm: true,
+          });
+          update(next);
+          setDraft(settings(next));
+          notifyAudit();
         }
-      >
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            operate({
-              title: "保存消息历史保留策略",
-              description: enabled
-                ? `启用定时清理：保留最近 ${retentionDays} 天消息，作用范围「${scopeSummary(scope, rooms)}」，${deleteLocalEvents ? "包含本地与远端用户消息" : "仅清理远端联邦消息"}，每 ${intervalHours} 小时执行一次。${delivery}清理不可逆，请确认。`
-                : `保存配置（暂停自动定时清理）：保留 ${retentionDays} 天，范围「${scopeSummary(scope, rooms)}」。${delivery}保存后仍可手动点击「立即执行（后台）」。`,
-              danger: enabled,
-              run: async () => {
-                const saved = await request("/history-policy", "PUT", {
-                  enabled,
-                  retentionDays: Number(retentionDays),
-                  intervalHours: Number(intervalHours),
-                  scope,
-                  rooms,
-                  deleteLocalEvents,
-                  syncRedactions,
-                  confirm: true,
-                });
-                onUpdate(saved);
-                toast("消息历史保留策略已保存", "success");
-                return saved;
-              },
-              onDone: reload,
-            });
-          }}
-        >
-          <div className="panel-body">
-            <label className="switch-row">
-              <span>
-                <strong>启用定时自动清理</strong>
-                <small>按周期自动清理超过保留期限的房间历史消息</small>
-              </span>
-              <input
-                type="checkbox"
-                role="switch"
-                checked={enabled}
-                onChange={(e) => setEnabled(e.target.checked)}
-              />
-            </label>
-
-            <div className="form-grid">
-              <label className="field">
-                <span>消息保留周期（天）</span>
-                <input
-                  type="number"
-                  min={1}
-                  step="1"
-                  required
-                  value={retentionDays}
-                  onChange={(e) =>
-                    setRetentionDays(
-                      e.target.value === "" ? "" : Number(e.target.value),
-                    )
-                  }
-                />
-                <div className="preset-chips">
-                  {RETENTION_PRESETS.map((d) => (
-                    <button
-                      type="button"
-                      key={d}
-                      className={Number(retentionDays) === d ? "active" : ""}
-                      onClick={() => setRetentionDays(d)}
-                    >
-                      {d} 天
-                    </button>
-                  ))}
-                </div>
-                {previewCutoffTs && (
-                  <small className="num">
-                    按当前设置，将清理早于{" "}
-                    <strong>{fmtDate(previewCutoffTs)}</strong> 的历史消息，保留近{" "}
-                    {retentionDays} 天内的消息。
-                  </small>
-                )}
-              </label>
-
-              <label className="field">
-                <span>定时执行间隔（小时）</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={8760}
-                  step="1"
-                  required
-                  value={intervalHours}
-                  onChange={(e) =>
-                    setIntervalHours(
-                      e.target.value === "" ? "" : Number(e.target.value),
-                    )
-                  }
-                />
-                <small>定时调度周期（1–8760 小时），默认每 24 小时执行一次</small>
-              </label>
+        if (run) {
+          const next = await request("/history-policy/run", "POST", {
+            confirm: true,
+            background: true,
+            review: { settings: draft, previewAt: preview?.nowTs },
+          });
+          update(next);
+          setPreview(null);
+          notifyTasks();
+        }
+      },
+    });
+  };
+  const openReplay = (id: string) => setReplay(id);
+  const roomRows = (rows: Data[], cutoff: number, preview = false) => (
+    <RoomRows
+      rows={rows}
+      cutoff={cutoff}
+      prior={prior}
+      preview={preview}
+      onReplay={openReplay}
+      onAdd={
+        draft.scope === "include"
+          ? (id) => {
+              if (!draft.rooms.includes(id))
+                edit({ rooms: [...draft.rooms, id] });
+            }
+          : undefined
+      }
+    />
+  );
+  const empty = last && idle(last);
+  const latest = last?.roomDetails?.length === 1 ? last.roomDetails[0] : null;
+  const current = preview?.nowTs ?? Date.now();
+  const recent = latest && empty && latest.oldestMessageTs >= last.cutoffTs;
+  const dateLabel = (ts: number) =>
+    ts
+      ? new Date(ts).toLocaleDateString("zh-CN", {
+          year: "numeric",
+          month: "long",
+          day: "numeric",
+        })
+      : "—";
+  return (
+    <div className="retention">
+      <section className="ret-card ret-summary" aria-live="polite">
+        <div className="ret-head">
+          <div className="ret-heading">
+            <span className="ret-icon">
+              {saved.running ? <LoaderCircle className="spin" /> : <History />}
+            </span>
+            <div>
+              <h3>
+                {saved.running
+                  ? "正在执行保留策略"
+                  : last
+                    ? label(last)
+                    : "尚未执行消息清理"}
+              </h3>
+              <small>
+                {saved.running
+                  ? saved.stage
+                  : last
+                    ? `${fmtDate(saved.lastRun)} · 耗时 ${fmtDuration(last.durationMs)}`
+                    : "先设置保留时间与目标房间，再预检影响范围。"}
+              </small>
             </div>
-
-            <div className="field">
-              <span>生效房间范围</span>
-              <div className="scope-selector" role="radiogroup">
-                {SCOPE_OPTIONS.map((opt) => (
-                  <button
-                    type="button"
-                    key={opt.value}
-                    role="radio"
-                    aria-checked={scope === opt.value}
-                    className={`scope-option ${scope === opt.value ? "active" : ""}`}
-                    onClick={() => setScope(opt.value)}
-                  >
-                    <strong>{opt.title}</strong>
-                    <small>{opt.desc}</small>
-                  </button>
-                ))}
+          </div>
+          {saved.running ? (
+            <Button
+              kind="danger-soft"
+              onClick={async () => {
+                try {
+                  await request("/history-policy/cancel", "POST", {});
+                } catch (e) {
+                  setError((e as Error).message);
+                }
+              }}
+            >
+              <StopCircle size={15} />
+              停止后续操作
+            </Button>
+          ) : (
+            <Button kind="icon" title="刷新执行状态" onClick={refresh}>
+              <RefreshCw size={15} />
+            </Button>
+          )}
+        </div>
+        {saved.running && <progress max={100} value={counters?.percent ?? 0} />}
+        {counters && (
+          <div className="ret-metrics">
+            {[
+              ["已检查房间", counters.processed],
+              ["提交撤回", counters.redactedEvents ?? 0],
+              ["核验撤回", counters.verifiedRedactions],
+              [
+                "本机清理",
+                counters.eventsCountKnown ? counters.purgedEvents : undefined,
+              ],
+              ["失败房间", counters.failedRooms],
+            ].map(([title, value]) => (
+              <div key={title}>
+                <small>{title}</small>
+                <b>{fmt(value)}</b>
+              </div>
+            ))}
+          </div>
+        )}
+        {!saved.running && recent && (
+          <div className="ret-help">
+            <div>
+              <b>{latest.roomName || "目标房间"} · 未发送撤回</b>
+              <p>
+                清理截止为 {dateLabel(last.cutoffTs)}，本机最早消息是{" "}
+                {dateLabel(latest.oldestMessageTs)}。
+                {prior[latest.roomId] > 0
+                  ? `最近记录中有 ${fmt(prior[latest.roomId])} 条事件仅从本机删除。再次运行无法自动找回原事件 ID。`
+                  : "当前时间线没有更早的消息。"}
+              </p>
+            </div>
+            <Button onClick={() => openReplay(latest.roomId)}>
+              <Send size={14} />
+              补发撤回
+            </Button>
+          </div>
+        )}
+        {!saved.running && last?.error && <ErrorBox error={last.error} />}
+        {saved.running && roomRows(counters?.items ?? [], 0)}
+        {!saved.running && last?.roomDetails?.length > 0 && (
+          <details className="ret-disclosure">
+            <summary>
+              查看上次执行明细 · {last.roomDetails.length} 个房间
+            </summary>
+            {roomRows(last.roomDetails, last.cutoffTs)}
+          </details>
+        )}
+      </section>
+      <div className="ret-grid">
+        <section className="ret-card ret-options">
+          <div className="ret-head">
+            <h3>保留规则</h3>
+            <Badge tone={dirty ? "amber" : ""}>
+              {dirty ? "尚未保存" : "已保存"}
+            </Badge>
+          </div>
+          <fieldset disabled={locked}>
+            <div className="ret-pair">
+              <label htmlFor="days">
+                <b>保留时间</b>
+                <small>
+                  仅处理{" "}
+                  {draft.retentionDays > 0
+                    ? dateLabel(current - draft.retentionDays * DAY)
+                    : "—"}{" "}
+                  之前的消息
+                </small>
+              </label>
+              <div className="ret-unit">
+                <input
+                  id="days"
+                  type="number"
+                  min={1}
+                  value={draft.retentionDays || ""}
+                  onChange={(e) =>
+                    edit({ retentionDays: Number(e.target.value) })
+                  }
+                />
+                天
               </div>
             </div>
-
-            {scope !== "all" && (
-              <div className="room-picker">
-                <div className="room-picker-head">
-                  <strong>
-                    {scope === "include"
-                      ? `目标房间列表（仅清理以下 ${rooms.length} 个房间）`
-                      : `排除保护列表（跳过以下 ${rooms.length} 个房间）`}
-                  </strong>
-                  {rooms.length > 0 && (
-                    <Button kind="text" onClick={() => setRooms([])}>
-                      清空列表
-                    </Button>
-                  )}
+            <div className="ret-preset">
+              {[1, 7, 14, 30, 60, 90, 180, 365].map((n) => (
+                <button
+                  type="button"
+                  key={n}
+                  aria-pressed={n === draft.retentionDays}
+                  onClick={() => edit({ retentionDays: n })}
+                >
+                  {n} 天
+                </button>
+              ))}
+            </div>
+            <b>应用范围</b>
+            <div className="ret-segments">
+              {(Object.keys(options) as Scope[]).map((key) => (
+                <button
+                  type="button"
+                  key={key}
+                  aria-pressed={draft.scope === key}
+                  onClick={() => {
+                    if (draft.scope !== key) edit({ scope: key, rooms: [] });
+                  }}
+                >
+                  {options[key]}
+                </button>
+              ))}
+            </div>
+            {draft.scope !== "all" && (
+              <div className="ret-selected">
+                <div className="ret-head">
+                  <small>{range(draft)}</small>
+                  <Button kind="text" onClick={() => setPicker(true)}>
+                    <Plus size={15} />
+                    选择房间
+                  </Button>
                 </div>
-
-                {rooms.length > 0 ? (
-                  <div className="room-chip-list">
-                    {rooms.map((id) => (
-                      <span className="room-chip" key={id}>
-                        <span className="room-chip-text">
-                          {roomNames[id] && <strong>{roomNames[id]}</strong>}
-                          {roomVersions[id] && (
-                            <Badge>v{roomVersions[id]}</Badge>
-                          )}
-                          <code title={id}>{id}</code>
-                        </span>
-                        <button
-                          type="button"
-                          aria-label={`移除房间 ${id}`}
-                          onClick={() => toggleRoom(id)}
-                        >
-                          <X size={13} />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="muted room-picker-empty">
-                    {scope === "include"
-                      ? "请从下方搜索选择房间，或手动粘贴房间 ID（支持 Matrix v12 新版 !id 与传统 !id:server）。"
-                      : "暂未添加排除房间；添加后这些房间的历史消息将不会被定时清理。"}
-                  </p>
-                )}
-
-                <div className="room-picker-inputs">
-                  <div className="room-manual-row">
-                    <input
-                      aria-label="手动添加房间 ID"
-                      placeholder="手动输入房间 ID，支持新版 v12（!yB1w4A...）或传统格式（!id:server）"
-                      value={manualId}
-                      onChange={(e) => {
-                        setManualId(e.target.value);
-                        setManualError("");
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          void addManualRoom();
-                        }
-                      }}
+                {draft.rooms.map((id) => (
+                  <div className="ret-room" key={id}>
+                    <Avatar
+                      homeserver={session.homeserver}
+                      name={known[id]?.name || id}
+                      mxc={known[id]?.avatar_url || known[id]?.avatar}
                     />
-                    <Button onClick={() => void addManualRoom()}>
-                      <Plus size={14} />
-                      添加 ID
-                    </Button>
-                  </div>
-                  {manualError && <small className="room-error">{manualError}</small>}
-
-                  <div className="room-manual-row">
-                    <div className="search room-picker-search">
-                      <Search size={14} />
-                      <input
-                        aria-label="搜索服务器房间"
-                        placeholder="按房间名称、别名或完整/部分房间 ID（支持 v12）查找…"
-                        value={roomSearch}
-                        onChange={(e) => setRoomSearch(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            void searchRooms(roomSearch);
-                          }
-                        }}
-                      />
+                    <div>
+                      <b>{known[id]?.name || "房间"}</b>
+                      <small title={id}>{id}</small>
                     </div>
                     <Button
-                      disabled={searching}
-                      onClick={() => void searchRooms(roomSearch)}
+                      title="补发历史撤回"
+                      kind="icon"
+                      onClick={() => openReplay(id)}
                     >
-                      {searching ? (
-                        <LoaderCircle size={14} className="spin" />
-                      ) : (
-                        <Search size={14} />
-                      )}
-                      查找房间
+                      <Send size={15} />
+                    </Button>
+                    <Button
+                      title="移除房间"
+                      kind="icon"
+                      onClick={() =>
+                        edit({ rooms: draft.rooms.filter((v) => v !== id) })
+                      }
+                    >
+                      <X size={15} />
                     </Button>
                   </div>
-                </div>
-
-                {roomMatches.length > 0 ? (
-                  <div className="room-search-results">
-                    {roomMatches.slice(0, 12).map((r: Data) => {
-                      const picked = rooms.includes(r.room_id);
-                      return (
-                        <button
-                          type="button"
-                          key={r.room_id}
-                          className={`room-pick-row ${picked ? "picked" : ""}`}
-                          onClick={() =>
-                            toggleRoom(
-                              r.room_id,
-                              r.name,
-                              r.version ? String(r.version) : undefined,
-                            )
-                          }
-                        >
-                          <span className="room-pick-copy">
-                            <strong>{r.name || "未命名房间"}</strong>
-                            <code>{r.room_id}</code>
-                          </span>
-                          <span className="room-pick-meta">
-                            {r.version && <Badge>v{r.version}</Badge>}
-                            {typeof r.joined_members === "number" && (
-                              <small>{r.joined_members} 成员</small>
-                            )}
-                            <Badge tone={picked ? "green" : ""}>
-                              {picked ? (
-                                <>
-                                  <Check size={12} />
-                                  已选
-                                </>
-                              ) : (
-                                "添加"
-                              )}
-                            </Badge>
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  searchedOnce &&
-                  !searching &&
-                  roomSearch.trim() && (
-                    <p className="muted room-picker-empty">
-                      未找到匹配「{roomSearch.trim()}」的房间；如为完整房间 ID（区分大小写），也可直接使用上方「添加 ID」加入列表。
-                    </p>
-                  )
-                )}
+                ))}
               </div>
             )}
-
-            <label className="switch-row">
+            {draft.scope === "exclude" && !draft.rooms.length && (
+              <div className="notice warning">
+                尚未排除任何房间，将处理全部房间。
+              </div>
+            )}
+            <label className="ret-pair ret-border">
               <span>
-                <strong>同步撤回客户端消息</strong>
-                <small>{delivery}执行账号需要加入目标房间并拥有撤回他人消息的权限。</small>
-              </span>
-              <input type="checkbox" role="switch" checked={syncRedactions}
-                onChange={e => setSyncRedactions(e.target.checked)} />
-            </label>
-            {!syncRedactions && <div className="notice warning">
-              当前仅清理本机历史。要向客户端同步撤回，请开启上方选项并保存。已从服务器删除的消息无法补发撤回。
-            </div>}
-
-            <label className="switch-row">
-              <span>
-                <strong>包含本地用户发送的消息</strong>
+                <b>同步撤回客户端消息</b>
                 <small>
-                  开启后同时清理本服务器用户与远端联邦用户的历史消息；关闭时仅清理远端用户消息。房间状态事件（成员、权限、加密配置）始终保留。
+                  {sync
+                    ? "逐条撤回，核验成功后再清理本机记录。"
+                    : "仅删除本机记录，客户端仍可能显示原消息。"}
                 </small>
               </span>
               <input
                 type="checkbox"
                 role="switch"
-                checked={deleteLocalEvents}
-                onChange={(e) => setDeleteLocalEvents(e.target.checked)}
+                checked={sync}
+                onChange={(e) => edit({ syncRedactions: e.target.checked })}
               />
             </label>
-
-            {missingIncludeRooms && (
-              <ErrorBox error="选择「仅指定房间」时，请至少添加一个目标房间。" />
-            )}
-
-            <div className="credential-box">
-              <div className="credential-box-head">
-                <strong>后台调度凭据（与媒体生命周期共用）</strong>
-                {credentialType === "oauth" ? (
-                  <Badge tone="green">已复用 OIDC 自动续期凭据</Badge>
-                ) : credentialType === "token" ? (
-                  <Badge tone="amber">已复用静态调度令牌</Badge>
-                ) : (
-                  <Badge>未配置</Badge>
-                )}
-              </div>
-              <p>
-                {value.hasCredential
-                  ? "定时自动清理自动复用已授权的后台调度凭据，无需重复授权；执行中自动续期。"
-                  : "启用定时自动清理前需先配置后台调度凭据；如仅需手动立即执行一次，可直接保存策略后点击「立即执行（后台）」，临时使用当前管理员会话。"}
-              </p>
-              {!value.hasCredential && (
-                <div className="actions">
-                  <Button
-                    kind="primary"
-                    onClick={() => navigate("media", "lifecycle")}
-                  >
-                    <KeyRound size={14} />
-                    前往授权后台凭据
-                  </Button>
-                </div>
-              )}
+            <label className="ret-pair">
+              <span>
+                <b>包含本地用户的消息</b>
+                <small>关闭时只处理联邦用户发送的消息。</small>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                checked={draft.deleteLocalEvents}
+                onChange={(e) => edit({ deleteLocalEvents: e.target.checked })}
+              />
+            </label>
+          </fieldset>
+        </section>
+        <div className="ret-side">
+          <section className="ret-card">
+            <div className="ret-head">
+              <h3>
+                <CalendarClock size={17} />
+                自动执行
+              </h3>
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label="启用定时自动清理"
+                disabled={locked}
+                checked={draft.enabled}
+                onChange={(e) =>
+                  edit({
+                    enabled: e.target.checked,
+                    intervalHours: draft.intervalHours || 24,
+                  })
+                }
+              />
             </div>
-
-            {needsCredential && (
-              <ErrorBox error="启用定时自动清理需要先配置后台调度凭据（可先关闭定时开关保存，再手动执行，或先前往授权 OIDC 后台凭据）。" />
-            )}
-
-            <ErrorBox error={previewError} />
-            {preview && (
-              <div className="preview-box">
-                <div className="preview-box-head">
-                  <div>
-                    <strong>
-                      {preview.syncRedactions ? "预计提交撤回 " : "匹配未撤回消息 "}
-                      {(preview.totalEligibleMessages ?? 0).toLocaleString()}
-                      条 · 预计本机清理 {(preview.totalPurgeableEvents ?? 0).toLocaleString()} 条事件
-                      {preview.anyEligibleTruncated && "（部分房间无法读取，未纳入统计）"}
-                    </strong>
-                    <small className="num">
-                      截止时间：{fmtDate(preview.cutoffTs)}（保留近{" "}
-                      {preview.retentionDays} 天）· 已检 {preview.inspectedRooms}
-                      /{preview.totalTargetRooms} 个目标房间
-                      {preview.truncatedRooms ? "（仅展示前 20 个房间）" : ""}
-                    </small>
-                  </div>
-                  <Button kind="icon" title="关闭预检" onClick={() => setPreview(null)}>
-                    <X size={14} />
-                  </Button>
-                </div>
-                {Array.isArray(preview.rooms) && preview.rooms.length > 0 && (
-                  <div className="live-items-list preview-rooms-list">
-                    {preview.rooms.map((r: Data) => {
-                      const oldestSample: Data[] = Array.isArray(r.oldestMessages)
-                        ? r.oldestMessages
-                        : [];
-                      const serverPurges: Data[] = Array.isArray(
-                        r.recentServerPurges,
-                      )
-                        ? r.recentServerPurges
-                        : [];
-                      const preds: Data[] = Array.isArray(r.predecessors)
-                        ? r.predecessors
-                        : [];
-                      return (
-                        <div className="preview-room-card" key={r.roomId}>
-                          <div
-                            className={`live-item-row ${r.eligibleMessages > 0 ? "purged" : ""}`}
-                          >
-                            <span className="live-item-icon">
-                              {r.eligibleMessages > 0 ? (
-                                <CheckCircle2 size={14} />
-                              ) : (
-                                <MinusCircle size={14} />
-                              )}
-                            </span>
-                            <div className="live-item-main">
-                              <strong title={r.roomName || r.roomId}>
-                                {r.roomName || "未命名房间"}
-                                {r.roomVersion ? ` (v${r.roomVersion})` : ""}
-                              </strong>
-                              <code title={r.roomId}>{r.roomId}</code>
-                              <span className="live-item-note">
-                                {r.reason}
-                              </span>
-                              <span className="live-item-note num">
-                                {r.createTs
-                                  ? `建房 ${fmtDate(r.createTs)} · `
-                                  : ""}
-                                服务端现存最早消息{" "}
-                                {r.oldestMessageTs
-                                  ? fmtDate(r.oldestMessageTs)
-                                  : "无"}{" "}
-                                ～ 最新事件{" "}
-                                {r.newestEventTs
-                                  ? fmtDate(r.newestEventTs)
-                                  : "无"}
-                                {r.inspected && ` · 可清理 ${r.purgeableEvents ?? 0} 条本机事件`}
-                                {r.stateEventsBeforeCutoff > 0
-                                  ? ` · 截止前状态事件 ${r.stateEventsBeforeCutoff} 条`
-                                  : ""}
-                              </span>
-                            </div>
-                            <div className="live-item-meta">
-                              <Badge tone={r.eligibleMessages > 0 ? "green" : ""}>
-                                {r.eligibleMessages > 0
-                                  ? `匹配 ${r.eligibleMessages.toLocaleString()}${r.eligibleTruncated ? "+" : ""} 条`
-                                  : r.inspected ? "无待撤回消息" : "读取失败"}
-                              </Badge>
-                            </div>
-                          </div>
-
-                          {oldestSample.length > 0 && (
-                            <div className="preview-subblock">
-                              <strong>服务端现存最早的聊天消息样本（不含内容）：</strong>
-                              <div className="preview-sample-list">
-                                {oldestSample.map((m: Data, i: number) => (
-                                  <span className="preview-sample-pill num" key={i}>
-                                    {fmtDate(m.ts)} · <code>{m.type}</code> ·{" "}
-                                    {m.expired ? "早于截止时间" : "保留期内"}
-                                  </span>
-                                ))}
-                              </div>
-                            </div>
-                          )}
-
-                          {serverPurges.length > 0 && (
-                            <div className="preview-subblock info">
-                              <strong>
-                                Tuwunel 服务端历史清理任务记录（累计已删{" "}
-                                {(r.totalPreviouslyPurged ?? 0).toLocaleString()}{" "}
-                                条）：
-                              </strong>
-                              <div className="preview-sample-list">
-                                {serverPurges.slice(0, 5).map((p: Data, i: number) => (
-                                  <span className="preview-sample-pill num" key={p.id || i}>
-                                    {fmtDate(p.at)} ·{" "}
-                                    {typeof p.purged === "number"
-                                      ? `删除 ${p.purged.toLocaleString()} 条`
-                                      : p.status}
-                                  </span>
-                                ))}
-                              </div>
-                              {(r.totalPreviouslyPurged ?? 0) > 0 &&
-                                (r.eligibleMessages ?? 0) === 0 && (
-                                  <small>
-                                    早先已从本机删除的事件无法补发撤回。可检查升级前房间的历史消息。
-                                  </small>
-                                )}
-                            </div>
-                          )}
-
-                          {preds.length > 0 && (
-                            <div className="preview-subblock warn">
-                              <strong>
-                                检测到房间升级前身（客户端向上翻看历史时会自动拼接显示旧房间消息）：
-                              </strong>
-                              {preds.map((p: Data) => {
-                                const alreadyAdded = rooms.includes(p.roomId);
-                                return (
-                                  <div className="preview-pred-row" key={p.roomId}>
-                                    <div className="live-item-main">
-                                      <strong>
-                                        {p.roomName || "前身旧房间"}
-                                        {p.roomVersion ? ` (v${p.roomVersion})` : ""}
-                                      </strong>
-                                      <code>{p.roomId}</code>
-                                      <span className="live-item-note num">
-                                        {p.reason || "已检出"}
-                                        {p.oldestMessageTs
-                                          ? `（最早消息 ${fmtDate(p.oldestMessageTs)} ～ 最新 ${fmtDate(p.newestEventTs)}）`
-                                          : ""}
-                                      </span>
-                                    </div>
-                                    <div className="live-item-meta">
-                                      <Badge
-                                        tone={
-                                          p.eligibleMessages > 0 ? "amber" : ""
-                                        }
-                                      >
-                                        {p.eligibleMessages > 0
-                                          ? `旧房间可删 ${p.eligibleMessages.toLocaleString()}${p.eligibleTruncated ? "+" : ""} 条`
-                                          : "旧房间 0 条可删"}
-                                      </Badge>
-                                      {scope === "include" && (
-                                        <Button
-                                          kind={alreadyAdded ? "text" : "primary"}
-                                          disabled={alreadyAdded}
-                                          onClick={() =>
-                                            toggleRoom(
-                                              p.roomId,
-                                              p.roomName || "前身旧房间",
-                                              p.roomVersion,
-                                            )
-                                          }
-                                        >
-                                          {alreadyAdded ? "已在列表" : "加入清理列表"}
-                                        </Button>
-                                      )}
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="panel-foot">
-            <Button
-              type="submit"
-              kind="primary"
-              disabled={value.running || missingIncludeRooms || needsCredential}
-            >
-              <Save size={15} />
-              保存策略
-            </Button>
-            <Button
-              disabled={
-                previewBusy ||
-                value.running ||
-                missingIncludeRooms ||
-                !retentionDays ||
-                Number(retentionDays) < 1
-              }
-              title="只读扫描目标房间真实时间线，查看当前设置下有哪些可清理消息（不会删除任何数据）"
-              onClick={() => void runPreview()}
-            >
-              {previewBusy ? (
-                <LoaderCircle size={15} className="spin" />
-              ) : (
-                <Eye size={15} />
-              )}
-              {previewBusy ? "正在预检…" : "预检待清理消息"}
-            </Button>
-            <Button
-              disabled={
-                value.running ||
-                missingIncludeRooms ||
-                needsCredential ||
-                !retentionDays ||
-                Number(retentionDays) < 1
-              }
-              title={
-                isDirty
-                  ? "将先保存当前修改后的策略，再立即在后台执行清理"
-                  : "按当前策略立即在后台执行一次消息清理"
-              }
-              onClick={() =>
-                operate({
-                  title: isDirty
-                    ? "保存并后台执行消息历史清理"
-                    : "后台执行消息历史清理",
-                  description: `${isDirty ? "检测到未保存修改，将先保存当前配置，再" : "将"}按策略（保留 ${retentionDays} 天，清理早于 ${previewCutoffTs ? fmtDate(previewCutoffTs) : "截止时间"} 的消息 · ${scopeSummary(scope, rooms)} · ${deleteLocalEvents ? "含本地消息" : "仅远端消息"}）在后台逐房间清理。${delivery}清理不可逆，请确认。`,
-                  danger: true,
-                  submitLabel: isDirty ? "保存并挂起执行" : "挂起至后台执行",
-                  run: async () => {
-                    if (isDirty) {
-                      const saved = await request("/history-policy", "PUT", {
-                        enabled,
-                        retentionDays: Number(retentionDays),
-                        intervalHours: Number(intervalHours || 24),
-                        scope,
-                        rooms,
-                        deleteLocalEvents,
-                        syncRedactions,
-                        confirm: true,
-                      });
-                      onUpdate(saved);
+            {draft.enabled ? (
+              <label className="ret-pair">
+                每隔
+                <div className="ret-unit">
+                  <input
+                    type="number"
+                    min={1}
+                    max={8760}
+                    value={draft.intervalHours || ""}
+                    disabled={locked}
+                    onChange={(e) =>
+                      edit({ intervalHours: Number(e.target.value) })
                     }
-                    const started = await request("/history-policy/run", "POST", {
-                      confirm: true,
-                      background: true,
-                    });
-                    onUpdate(started);
-                    notifyTasks();
-                    notifyAudit();
-                    toast("消息历史清理已挂起至后台执行", "success");
-                    return started;
-                  },
-                })
-              }
-            >
-              {value.running ? (
-                <LoaderCircle size={15} className="spin" />
-              ) : (
-                <Play size={15} />
-              )}
-              {value.running
-                ? "后台清理中…"
-                : isDirty
-                  ? "保存并立即执行（后台）"
-                  : "立即执行（后台）"}
-            </Button>
-          </div>
-        </form>
-      </Panel>
-
-      <div className="stack">
-        <div className="info-card">
-          <MessageSquareOff size={24} />
-          <h3>消息历史保留说明</h3>
-          <p>同步撤回会逐条发送 Matrix 撤回事件，覆盖过期的普通消息和加密消息。客户端在后续同步中处理撤回，可能保留占位提示。</p>
-          <p>系统核验撤回结果后才清理本机记录。权限不足或读取失败时，该房间会停止清理。已发出的撤回无法撤销。</p>
-          <p className="muted">房间状态和共享媒体文件会保留。已下载的副本和此前仅在本机删除的消息无法远程擦除。</p>
-          <Button
-            kind="text"
-            onClick={() => navigate("media", "lifecycle")}
-          >
-            <ShieldCheck size={14} />
-            配置媒体大小分级生命周期 →
-          </Button>
-        </div>
-
-        <Panel title="运行状态">
-          <div className="panel-body metadata">
-            <span>生效范围</span>
-            <strong>{scopeSummary(value.scope || "all", value.rooms || [])}</strong>
-            <span>保留周期</span>
-            <strong className="num">{value.retentionDays ?? 90} 天</strong>
-            <span>客户端撤回</span>
-            <strong>{value.syncRedactions !== false ? "已启用" : "未启用 · 仅本机"}</strong>
-            <span>本地消息</span>
-            <strong>
-              {value.deleteLocalEvents !== false ? "包含本地消息" : "仅清理远端消息"}
-            </strong>
-            <span>上次执行</span>
-            <strong>{fmtDate(value.lastRun)}</strong>
-            <span>下次定时</span>
-            <strong>
-              {value.enabled ? fmtDate(value.nextRun) : "定时未启用"}
-            </strong>
-            {value.lastResult && (
-              <>
-                <div
-                  className={`final-summary-card ${value.lastResult.ok ? "ok" : "err"}`}
-                >
-                  <div className="final-summary-top">
-                    <div className="final-summary-hero">
-                      <strong>
-                        {value.lastResult.counts?.eventsCountKnown
-                          ? `${(value.lastResult.counts.purgedEvents ?? 0).toLocaleString()} 条`
-                          : `${(value.lastResult.counts?.purgedRooms ?? 0).toLocaleString()} 房间`}
-                      </strong>
-                      <span>
-                        {value.lastResult.counts?.eventsCountKnown
-                          ? "本机清理事件数"
-                          : "本机清理房间数"}
-                      </span>
-                    </div>
-                    <div className="inline">
-                      <Badge
-                        tone={
-                          value.lastResult.ok
-                            ? "green"
-                            : value.lastResult.canceled
-                              ? "amber"
-                              : "red"
-                        }
-                      >
-                        {value.lastResult.ok
-                          ? "执行成功"
-                          : value.lastResult.canceled
-                            ? "已取消"
-                            : "部分失败 / 异常"}
-                      </Badge>
-                      {typeof value.lastResult.durationMs === "number" && (
-                        <small className="muted num">
-                          耗时 {fmtDuration(value.lastResult.durationMs)}
-                        </small>
-                      )}
-                    </div>
-                  </div>
-
-                  {value.lastResult.counts && (
-                    <div className="progress-stats">
-                      {typeof value.lastResult.cutoffTs === "number" && (
-                        <span className="progress-stat-chip">
-                          <span>清理截止时间</span>
-                          <strong>{fmtDate(value.lastResult.cutoffTs)}</strong>
-                        </span>
-                      )}
-                      <span className="progress-stat-chip">
-                        <span>扫描房间</span>
-                        <strong>
-                          {value.lastResult.counts.processed ?? 0} /{" "}
-                          {value.lastResult.counts.totalRooms ?? 0}
-                        </strong>
-                      </span>
-                      <span className="progress-stat-chip ok">
-                        <span>实际清理房间</span>
-                        <strong>
-                          {value.lastResult.counts.purgedRooms ?? 0}
-                        </strong>
-                      </span>
-                      <span className="progress-stat-chip">
-                        <span>无过期跳过</span>
-                        <strong>
-                          {value.lastResult.counts.skippedRooms ?? 0}
-                        </strong>
-                      </span>
-                      {(value.lastResult.counts.excludedRooms ?? 0) > 0 && (
-                        <span className="progress-stat-chip">
-                          <span>已排除</span>
-                          <strong>
-                            {value.lastResult.counts.excludedRooms}
-                          </strong>
-                        </span>
-                      )}
-                      {(value.lastResult.counts.failedRooms ?? 0) > 0 && (
-                        <span className="progress-stat-chip err">
-                          <span>失败</span>
-                          <strong>{value.lastResult.counts.failedRooms}</strong>
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  <p className="final-summary-note">
-                    {value.lastResult.syncRedactions
-                      ? `已提交 ${value.lastResult.counts?.redactedEvents ?? 0} 条撤回。客户端实际显示取决于后续同步。`
-                      : "本次仅清理本机历史，未向客户端发送撤回。"}
-                  </p>
-                  {value.lastResult.error && (
-                    <ErrorBox error={value.lastResult.error} />
-                  )}
-
-                  {Array.isArray(value.lastResult.roomDetails) &&
-                    value.lastResult.roomDetails.length > 0 && (
-                      <div className="live-items-wrap">
-                        <div className="live-items-head">
-                          <strong>本次清理房间明细</strong>
-                          <span className="num">
-                            共 {value.lastResult.roomDetails.length} 个房间
-                          </span>
-                        </div>
-                        <div className="live-items-list">
-                          {value.lastResult.roomDetails.map(
-                            (item: Data, idx: number) => (
-                              <div
-                                className={`live-item-row ${item.status || ""}`}
-                                key={`${item.roomId}-${idx}`}
-                              >
-                                <span className="live-item-icon">
-                                  {(item.status === "purged" || item.status === "redacted") ? (
-                                    <CheckCircle2 size={14} />
-                                  ) : item.status === "failed" ? (
-                                    <AlertCircle size={14} />
-                                  ) : (
-                                    <MinusCircle size={14} />
-                                  )}
-                                </span>
-                                <div className="live-item-main">
-                                  <strong title={item.roomName || item.roomId}>
-                                    {item.roomName || "未命名房间"}
-                                  </strong>
-                                  <code title={item.roomId}>{item.roomId}</code>
-                                  {item.reason && (
-                                    <span className="live-item-note">
-                                      {item.reason}
-                                      {item.oldestMessageTs
-                                        ? `（最早消息 ${fmtDate(item.oldestMessageTs)}）`
-                                        : ""}
-                                    </span>
-                                  )}
-                                  {item.error && (
-                                    <span className="live-item-err">
-                                      {item.error}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="live-item-meta">
-                                  {item.status === "failed" ? (
-                                    <Badge tone="red">失败</Badge>
-                                  ) : (item.status === "purged" || item.status === "redacted") ? (
-                                    <Badge tone="green">
-                                      {typeof item.purgedEvents === "number"
-                                        ? `撤回 ${item.redactedEvents ?? 0} · 本机 ${item.purgedEvents.toLocaleString()}`
-                                        : "已清理"}
-                                    </Badge>
-                                  ) : (
-                                    <Badge>已跳过</Badge>
-                                  )}
-                                  {typeof item.durationMs === "number" && (
-                                    <span>{fmtDuration(item.durationMs)}</span>
-                                  )}
-                                </div>
-                              </div>
-                            ),
-                          )}
-                        </div>
-                      </div>
-                    )}
+                  />
+                  小时
                 </div>
-
-                <details className="raw">
-                  <summary>查看原始执行结果</summary>
-                  <JsonView value={value.lastResult} />
-                </details>
-              </>
+              </label>
+            ) : (
+              <small>仅手动执行，保存规则不会立即清理。</small>
             )}
-          </div>
-        </Panel>
-
-        {Array.isArray(value.history) && value.history.length > 0 && (
-          <Panel title="最近执行历史" subtitle="保留最近 10 次消息历史清理记录">
-            <div className="history-list">
-              {value.history.map((h: Data, idx: number) => (
-                <div className="history-row" key={`${h.at || idx}-${idx}`}>
-                  <div className="history-head">
-                    <Badge
-                      tone={h.ok ? "green" : h.canceled ? "amber" : "red"}
-                    >
-                      {h.ok ? "成功" : h.canceled ? "已取消" : "异常"}
-                    </Badge>
-                    <span className="num muted">{fmtDate(h.at)}</span>
-                    <small className="num muted">
-                      {fmtDuration(h.durationMs)}
-                    </small>
-                  </div>
-                  <div className="history-meta">
-                    {h.ok ? (
-                      <span className="num">
-                        {h.counts?.eventsCountKnown
-                          ? `撤回 ${h.counts?.redactedEvents ?? 0} · 本机清理 ${h.counts?.purgedEvents ?? 0} 条事件（${h.counts?.purgedRooms ?? 0} 房间）`
-                          : `清理 ${h.counts?.purgedRooms ?? 0} 房间`}
-                        {" · "}跳过 {h.counts?.skippedRooms ?? 0}
-                        {(h.counts?.excludedRooms ?? 0) > 0
-                          ? ` · 排除 ${h.counts.excludedRooms}`
-                          : ""}
-                      </span>
-                    ) : (
-                      <span className="history-err">
-                        {h.error || "执行未完成"}
-                      </span>
-                    )}
-                  </div>
-                </div>
+            {draft.enabled && !dirty && (
+              <small>下次执行 {fmtDate(saved.nextRun)}</small>
+            )}
+            <div className="ret-heading ret-border">
+              <ShieldCheck size={18} />
+              <div>
+                <b>
+                  {saved.hasCredential
+                    ? saved.credentialType === "oauth"
+                      ? "OIDC 后台凭据"
+                      : "独立后台令牌"
+                    : "使用当前管理员会话"}
+                </b>
+                <small>
+                  {saved.hasCredential
+                    ? saved.owner || "已授权"
+                    : session.userId}
+                </small>
+              </div>
+            </div>
+            {needCred && <ErrorBox error="自动执行需要后台凭据，请先授权。" />}
+            <Button kind="text" onClick={() => navigate("media", "lifecycle")}>
+              {saved.hasCredential ? "管理后台凭据" : "配置后台凭据"}
+              <ArrowRight size={14} />
+            </Button>
+          </section>
+          <section className="ret-card">
+            <h3>
+              <Layers3 size={17} />
+              执行方式
+            </h3>
+            <div className="ret-flow">
+              {(sync
+                ? ["扫描消息", "发送撤回", "核验结果", "清理本机"]
+                : ["扫描消息", "仅清理本机"]
+              ).map((s, i) => (
+                <span key={s}>
+                  {i > 0 && <ChevronRight size={12} />}
+                  {s}
+                </span>
               ))}
             </div>
-          </Panel>
-        )}
+            <small>
+              {sync
+                ? "执行账号需加入房间并有撤回权限。核验失败将停止该房间的本机清理。"
+                : "仅本机模式不会通知任何客户端。已删除的消息需要原事件 ID 才可补发。"}
+            </small>
+            <small>核验统计反映服务器时间线，不代表所有设备已同步。</small>
+          </section>
+        </div>
       </div>
+      <ErrorBox error={error} />
+      {invalid && (
+        <ErrorBox error="请填写有效的保留天数、间隔和房间范围。指定房间时至少选择一个房间。" />
+      )}
+      <div className="ret-card ret-actions">
+        <span>
+          {range(draft)} · {draft.retentionDays || "—"} 天 ·{" "}
+          {sync ? "同步撤回" : "仅本机"}
+        </span>
+        {dirty && saved.homeserver && (
+          <Button
+            disabled={locked}
+            kind="text"
+            onClick={() => edit(settings(saved))}
+          >
+            <RotateCcw size={14} />
+            还原
+          </Button>
+        )}
+        <Button
+          disabled={!dirty || invalid || needCred || locked}
+          onClick={() => confirm(false)}
+        >
+          <Save size={15} />
+          保存策略
+        </Button>
+        <Button
+          kind={preview ? "" : "primary"}
+          disabled={locked || invalid}
+          onClick={inspect}
+        >
+          {busy ? (
+            <LoaderCircle className="spin" size={15} />
+          ) : (
+            <ScanSearch size={16} />
+          )}
+          {busy ? "扫描中…" : preview ? "重新预检" : "预检清理范围"}
+        </Button>
+      </div>
+      {preview && (
+        <section className="ret-card" ref={reviewRef}>
+          <div className="ret-head">
+            <h3>
+              <ScanSearch size={17} />
+              预检结果
+            </h3>
+            <Badge>只读预览</Badge>
+          </div>
+          <div className="ret-metrics">
+            {[
+              ["已检查房间", preview.inspectedRooms],
+              ["目标房间", preview.totalTargetRooms],
+              ["待撤回", sync ? preview.totalEligibleMessages : 0],
+              ["预计本机清理", preview.totalPurgeableEvents],
+            ].map(([name, n]) => (
+              <div key={name}>
+                <small>{name}</small>
+                <b>{fmt(n)}</b>
+              </div>
+            ))}
+          </div>
+          <small>
+            截止 {fmtDate(preview.cutoffTs)} · 10 分钟内有效 ·
+            执行时按该截止时间重新扫描
+          </small>
+          <div className="muted">
+            {preview.credentialType === "session" ? "当前登录账号" : "后台授权账号"} · {preview.executor || "身份待核实"}
+          </div>
+          {sync && preview.rooms.some((r: Data) => r.executorJoined == null) && (
+            <div className="notice warning">无法核实房间成员状态，请确认执行账号已加入并有撤回权限。</div>
+          )}
+          {membershipBlocked && (
+            <ErrorBox error="执行账号未加入部分目标房间。请在下方查看明细，这些房间的撤回和本机清理会失败。" />
+          )}
+          {preview.truncatedRooms && (
+            <div className="notice warning">
+              以上数量只统计前 20 个房间。执行将覆盖全部{" "}
+              {preview.totalTargetRooms} 个目标房间。
+            </div>
+          )}
+          {preview.anyEligibleTruncated && (
+            <ErrorBox error="部分房间未能读取，预检数量不完整。" />
+          )}
+          {roomRows(preview.rooms, preview.cutoffTs, true)}
+          <div className="ret-head">
+            <span>
+              {!actionable
+                ? "当前没有可执行的清理操作。"
+                : "已发出的撤回无法取消。"}
+            </span>
+            <Button
+              kind="danger"
+              disabled={locked || invalid || needCred || !actionable}
+              onClick={() => confirm(true)}
+            >
+              <Play size={14} />
+              {dirty ? "保存并执行" : "确认执行"}
+            </Button>
+          </div>
+        </section>
+      )}
+      {saved.history?.length > 0 && (
+        <section className="ret-card">
+          <h3>
+            <Clock3 size={17} />
+            最近执行
+          </h3>
+          {saved.history.map((h: Data, i: number) => (
+            <details key={h.at || i} className="ret-disclosure">
+              <summary>
+                <span>{fmtDate(h.at)}</span>
+                <span>{label(h)}</span>
+                <small>
+                  提交 {fmt(h.counts?.redactedEvents ?? 0)} · 本机{" "}
+                  {fmt(h.counts?.purgedEvents)} · 失败{" "}
+                  {fmt(h.counts?.failedRooms)}
+                </small>
+              </summary>
+              <small>
+                截止 {fmtDate(h.cutoffTs)} · {fmtDuration(h.durationMs)} ·{" "}
+                {h.credentialType}
+              </small>
+              {roomRows(h.roomDetails || [], h.cutoffTs)}
+              <ErrorBox error={h.error} />
+              <details>
+                <summary>原始报告</summary>
+                <JsonView value={h} />
+              </details>
+            </details>
+          ))}
+        </section>
+      )}
+      {picker && (
+        <RoomPicker
+          initial={draft.rooms}
+          session={session}
+          close={() => setPicker(false)}
+          done={(rooms, list) => {
+            setKnown((k) => ({
+              ...k,
+              ...Object.fromEntries(list.map((r) => [r.room_id, r])),
+            }));
+            edit({ rooms });
+            setPicker(false);
+          }}
+        />
+      )}
+      {replay && (
+        <Modal title="补发历史撤回" onClose={() => setReplay("")}>
+          <div className="modal-body">
+            <code>{replay}</code>
+            <RoomCleanup
+              key={replay}
+              roomId={replay}
+              initialKind="replay"
+              onStart={refresh}
+            />
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

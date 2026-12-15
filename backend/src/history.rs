@@ -56,6 +56,8 @@ struct RoomInspection {
     encrypted_skipped: u64,
     already_redacted: u64,
     redacted_ids: HashSet<String>,
+    receipts: HashSet<(String, String)>,
+    present_events: u64,
     purgeable: u64,
     tail_eligible: bool,
     fingerprint: String,
@@ -143,6 +145,7 @@ async fn inspect_room_for_cutoff(
         kind: Kind::Time,
         cutoff,
         event_id: None,
+        replay_ids: &[],
         delete_local,
         server,
     };
@@ -153,6 +156,24 @@ async fn inspect_room_for_cutoff(
             eligible_truncated: true,
             ..Default::default()
         })
+}
+
+// Query membership using the previewer's admin session. This avoids rotating
+// the scheduler's OAuth credentials during a read-only preview.
+async fn joined_rooms(matrix: &Matrix, token: &str, actor: &str) -> Option<HashSet<String>> {
+    let path = format!("/_synapse/admin/v1/users/{}/joined_rooms", encode(actor));
+    let response = matrix.request(token, Method::GET, &path, None).await.ok()?;
+    let rooms = response["joined_rooms"].as_array()?;
+    if response["total"]
+        .as_u64()
+        .is_some_and(|n| n != rooms.len() as u64)
+    {
+        return None;
+    }
+    rooms
+        .iter()
+        .map(|id| id.as_str().map(str::to_owned))
+        .collect()
 }
 
 pub async fn preview(
@@ -167,6 +188,20 @@ pub async fn preview(
     let cutoff = now_ts.saturating_sub(settings.retention_days * 86_400_000);
     let req_timeout = Some(state.config.limits.request_timeout_seconds.max(60));
     let local_server = local_server_name(actor, &matrix.origin);
+    let origin = matrix.origin.clone();
+    let (background, kind, owner) = store::access(&state.store, false, move |s| {
+        Ok(credential_summary(s.data.policies.get(&origin)))
+    })
+    .await?;
+    let executor = if background {
+        owner.as_deref()
+    } else {
+        Some(actor)
+    };
+    let joined = match executor {
+        Some(user) if settings.sync_redactions => joined_rooms(matrix, token, user).await,
+        _ => None,
+    };
 
     let mut room_names: HashMap<String, String> = HashMap::new();
     let server_rooms = match settings.scope {
@@ -284,6 +319,7 @@ pub async fn preview(
         }
         rooms_out.push(json!({
             "roomId": room_id,
+            "executorJoined": joined.as_ref().map(|ids| ids.contains(room_id)),
             "roomName": room_names.get(room_id).cloned(),
             "inspected": insp.inspected,
             "createTs": insp.create_ts,
@@ -309,6 +345,8 @@ pub async fn preview(
 
     Ok(json!({
         "nowTs": now_ts,
+        "executor": executor,
+        "credentialType": if background { kind } else { "session" },
         "cutoffTs": cutoff,
         "retentionDays": settings.retention_days,
         "deleteLocalEvents": settings.delete_local_events,
@@ -345,7 +383,7 @@ pub enum RoomScope {
     Exclude,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HistorySettings {
     pub enabled: bool,
@@ -481,6 +519,23 @@ pub fn public(
     {
         object.insert("owner".into(), json!(owner));
     }
+    // Legacy runs have no syncRedactions field. Counts are a historical clue,
+    // never proof that every previously deleted item still needs redaction.
+    let mut local_purges: HashMap<String, u64> = HashMap::new();
+    for h in history_policy.into_iter().flat_map(|p| &p.history) {
+        if h["syncRedactions"] == true {
+            continue;
+        }
+        for room in h["roomDetails"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(n)) = (room["roomId"].as_str(), room["purgedEvents"].as_u64())
+                && n > 0
+            {
+                let count = local_purges.entry(id.to_owned()).or_default();
+                *count = count.saturating_add(n);
+            }
+        }
+    }
+    object.insert("previousLocalPurges".into(), json!(local_purges));
     object.insert("running".into(), json!(running));
     object.insert("sweepTimeoutSeconds".into(), json!(sweep_timeout_seconds));
     if running && let Some(rt) = runtime {
@@ -644,8 +699,11 @@ async fn execute(
     mut policy: HistoryPolicy,
     _guard: OwnedMutexGuard<()>,
     fallback_token: Option<(String, String)>,
+    reviewed_cutoff: Option<u64>,
 ) -> Result<Value> {
     let started = now();
+    let cutoff_ts = reviewed_cutoff
+        .unwrap_or_else(|| started.saturating_sub(policy.settings.retention_days * 86_400_000));
     let mut counts = json!({
         "totalRooms": 0,
         "processed": 0,
@@ -755,6 +813,8 @@ async fn execute(
         let mut purged_events = 0u64;
         let mut counts_known = true;
         let mut redactions = 0u64;
+        let mut verified = 0u64;
+        let mut matched_events = 0u64;
         let mut redacted_rooms = 0usize;
         let mut skipped_rooms = 0usize;
         let mut failed_rooms = 0usize;
@@ -769,7 +829,7 @@ async fn execute(
             "excludedRooms": excluded_rooms,
             "failedRooms": 0,
         });
-        let cutoff = started.saturating_sub(policy.settings.retention_days * 86_400_000);
+        let cutoff = cutoff_ts;
         let local_server = local_server_name(&actor_name, &origin);
 
         for (idx, room_id) in targets.iter().enumerate() {
@@ -804,11 +864,13 @@ async fn execute(
                 kind: Kind::Time,
                 cutoff,
                 event_id: None,
+                replay_ids: &[],
                 delete_local: policy.settings.delete_local_events,
                 server: &local_server,
             };
             let mut insp = RoomInspection::default();
             let mut sent = 0;
+            let mut verified_here = 0;
             let sync = policy.settings.sync_redactions;
             let result = match scan(&matrix, &auth.token, room_id, &sel, req_timeout).await {
                 Err(e) => Err(e),
@@ -824,11 +886,17 @@ async fn execute(
                         timeout: req_timeout,
                     };
                     let matched = insp.targets.len();
+                    matched_events += matched as u64;
                     let state_ref = &state;
                     let origin_ref = &origin;
                     action
                         .perform(&mut auth, |n, stage| {
                             sent = n;
+                            if stage == apply::Phase::Verified {
+                                verified_here = n;
+                            }
+                            counts["verifiedRedactions"] = json!(verified + verified_here);
+                            counts["matchedEvents"] = json!(matched_events);
                             counts["redactedEvents"] = json!(redactions + n);
                             let update = if n.is_multiple_of(10) || n == matched as u64 {
                                 let item = json!({
@@ -850,6 +918,7 @@ async fn execute(
                 }
             };
             redactions += sent;
+            verified += verified_here;
             if sent > 0 {
                 redacted_rooms += 1;
             }
@@ -893,6 +962,7 @@ async fn execute(
                 "purgedEvents": item_purged,
                 "purgeMode": purge_mode,
                 "redactedEvents":sent,
+                "verifiedRedactions":verified_here,
                 "matched":insp.targets.len(),
                 "alreadyRedacted":insp.already_redacted,
                 "outOfOrderTs":insp.out_of_order_ts,
@@ -906,6 +976,19 @@ async fn execute(
                 "error": item_error,
                 "at": now(),
             });
+            if item_status == "failed" || item_status == "no_events" {
+                eprintln!(
+                    "history_room index={} status={} oldest_ms={:?} cutoff_ms={} matched={} submitted={} verified={} skipped_local={}",
+                    idx + 1,
+                    item_status,
+                    insp.oldest_message_ts,
+                    cutoff_ts,
+                    insp.targets.len(),
+                    sent,
+                    verified_here,
+                    insp.skipped_local_messages
+                );
+            }
             if room_details.len() < 60 {
                 room_details.push(detail_entry.clone());
             }
@@ -925,6 +1008,8 @@ async fn execute(
                 "purgedEvents": purged_events,
                 "eventsCountKnown": counts_known,
                 "redactedEvents":redactions,
+                "verifiedRedactions":verified,
+                "matchedEvents":matched_events,
                 "redactedRooms":redacted_rooms,
                 "skippedRooms": skipped_rooms,
                 "excludedRooms": excluded_rooms,
@@ -967,7 +1052,6 @@ async fn execute(
     let ok = result.is_ok() && failed_rooms == 0;
     let duration_ms = now().saturating_sub(started);
 
-    let cutoff_ts = started.saturating_sub(policy.settings.retention_days * 86_400_000);
     let (last_result, audit_detail_text) = match result {
         Ok(()) if failed_rooms == 0 => {
             let mut parts = if events_known {
@@ -1039,9 +1123,43 @@ async fn execute(
     };
 
     let mut last_result = last_result;
+    let no_change = ok && purged_rooms == 0 && counts["redactedEvents"].as_u64().unwrap_or(0) == 0;
+    last_result["outcome"] = json!(if canceled {
+        "canceled"
+    } else if !ok {
+        "failed"
+    } else if no_change {
+        "no_match"
+    } else if counts["redactedEvents"].as_u64().unwrap_or_default() > 0 {
+        "redacted"
+    } else {
+        "local_only"
+    });
     last_result["syncRedactions"] = json!(policy.settings.sync_redactions);
+    last_result["retentionDays"] = json!(policy.settings.retention_days);
+    eprintln!(
+        "history_policy outcome={} sync={} cutoff_ms={} rooms={} matched={} submitted={} verified={} purged={} failed={}",
+        last_result["outcome"],
+        policy.settings.sync_redactions,
+        cutoff_ts,
+        counts["totalRooms"],
+        counts["matchedEvents"],
+        counts["redactedEvents"],
+        counts["verifiedRedactions"],
+        if events_known {
+            json!(purged_events)
+        } else {
+            Value::Null
+        },
+        failed_rooms
+    );
     let audit_detail_text = format!(
-        "已提交撤回 {} 条 · {audit_detail_text}",
+        "{}已提交撤回 {} 条 · {audit_detail_text}",
+        if no_change {
+            "没有匹配事件 · "
+        } else {
+            ""
+        },
         counts["redactedEvents"].as_u64().unwrap_or_default()
     );
     let mut history_entry = last_result.clone();
@@ -1101,14 +1219,39 @@ pub async fn cancel(state: &AppState, origin: &str, actor: &str) -> Result<Value
     Ok(json!({"ok": true}))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Review {
+    settings: HistorySettings,
+    preview_at: u64,
+}
+
 pub async fn spawn(
     state: AppState,
     origin: String,
     force: bool,
     fallback_token: Option<(String, String)>,
+    review: Option<Review>,
 ) -> Result<Value> {
     let Some((guard, policy, media_policy)) = prepare(&state, &origin, force).await? else {
         return Ok(Value::Null);
+    };
+    let reviewed_cutoff = if let Some(mut review) = review {
+        review.settings.normalize_and_validate()?;
+        let ts = now();
+        if review.settings != policy.settings
+            || review.preview_at > ts
+            || ts - review.preview_at > 600_000
+        {
+            return Err(AppError::new(409, "策略已更改或预览已过期，请重新预检"));
+        }
+        Some(
+            review
+                .preview_at
+                .saturating_sub(policy.settings.retention_days * 86_400_000),
+        )
+    } else {
+        None
     };
     let runtime = RuntimeStatus {
         started_at: now(),
@@ -1139,7 +1282,15 @@ pub async fn spawn(
         state.config.limits.sweep_timeout_seconds,
     );
     tokio::spawn(async move {
-        let _ = execute(state, origin, policy, guard, fallback_token).await;
+        let _ = execute(
+            state,
+            origin,
+            policy,
+            guard,
+            fallback_token,
+            reviewed_cutoff,
+        )
+        .await;
     });
     Ok(response)
 }
@@ -1153,7 +1304,7 @@ pub async fn run(
     let Some((guard, policy, _)) = prepare(&state, &origin, force).await? else {
         return Ok(Value::Null);
     };
-    execute(state, origin, policy, guard, fallback_token).await
+    execute(state, origin, policy, guard, fallback_token, None).await
 }
 
 pub fn start(state: AppState) -> tokio::task::JoinHandle<()> {

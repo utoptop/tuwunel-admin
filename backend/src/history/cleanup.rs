@@ -21,6 +21,8 @@ pub struct Request {
     kind: Kind,
     before_ts: Option<u64>,
     event_id: Option<String>,
+    #[serde(default)]
+    event_ids: Vec<String>,
     delete_local_events: bool,
     #[serde(skip_serializing)]
     preview_at: Option<u64>,
@@ -32,6 +34,26 @@ pub struct Request {
 
 impl Request {
     fn select<'a>(&'a self, server: &'a str) -> Result<Selection<'a>> {
+        if self.kind == Kind::Replay {
+            let mut seen = HashSet::new();
+            if self.event_ids.is_empty()
+                || self.event_ids.len() > 400
+                || self.event_ids.iter().any(|id| {
+                    !scan::valid_event_id(id)
+                        || !id[1..]
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"+/-_=:.[]".contains(&c))
+                        || !seen.insert(id)
+                })
+            {
+                return Err(AppError::new(
+                    400,
+                    "每次补发需要 1 至 400 个不同的有效事件 ID",
+                ));
+            }
+        } else if !self.event_ids.is_empty() {
+            return Err(AppError::new(400, "只有补发撤回支持批量事件 ID"));
+        }
         if !valid_room_id(&self.room_id)
             || self.before_ts.is_some_and(|t| t == 0 || t > now())
             || match self.kind {
@@ -41,6 +63,9 @@ impl Request {
                 }
                 Kind::Time => self.before_ts.is_none() || self.event_id.is_some(),
                 Kind::Media => self.event_id.is_some(),
+                Kind::Replay => {
+                    self.event_id.is_some() || self.before_ts.is_some() || !self.delete_local_events
+                }
             }
         {
             return Err(AppError::new(
@@ -52,6 +77,7 @@ impl Request {
             kind: self.kind.clone(),
             cutoff: self.before_ts.unwrap_or(u64::MAX),
             event_id: self.event_id.as_deref(),
+            replay_ids: &self.event_ids,
             delete_local: self.delete_local_events,
             server,
         })
@@ -93,9 +119,12 @@ pub async fn preview(
 ) -> Result<Json<Value>> {
     let (sid, s) = auth(&state, &headers, true).await?;
     let plan = input.inspect(&state, &s).await?;
+    let joined = joined_rooms(&s.matrix, &s.token, &s.user_id).await;
     let ts = now();
     Ok(Json(json!({
+        "executor":s.user_id, "executorJoined":joined.map(|ids| ids.contains(&input.room_id)),
         "roomId":input.room_id,"kind":input.kind,"previewAt":ts,"planId":input.hash(&sid,ts,&plan),
+        "presentEvents":plan.present_events,
         "matched":plan.targets.len(),"encryptedSkipped":plan.encrypted_skipped,
         "alreadyRedacted":plan.already_redacted,"skippedLocal":plan.skipped_local_messages,
         "purgeableEvents":plan.expected_purge(true),"outOfOrderTs":plan.out_of_order_ts
@@ -178,6 +207,7 @@ pub async fn run(
             kind: input.kind.clone(),
             cutoff: input.before_ts.unwrap_or(u64::MAX),
             event_id: input.event_id.as_deref(),
+            replay_ids: &input.event_ids,
             delete_local: input.delete_local_events,
             server: &server,
         };
@@ -202,7 +232,7 @@ pub async fn run(
                 async move {
                     if let Some(job) = state_ref.room_cleanup.lock().await.get_mut(origin_ref) {
                         job.data["redactedEvents"] = json!(n);
-                        job.data["stage"] = json!(stage);
+                        job.data["stage"] = json!(stage.to_string());
                     }
                 }
             }) => res
@@ -219,11 +249,21 @@ pub async fn run(
                 .unwrap_or_else(|| "未知".into()),
             error.as_deref().unwrap_or("")
         );
-        let label = if input.kind == Kind::Media {
+        let label = if input.kind == Kind::Replay {
+            "补发历史撤回"
+        } else if input.kind == Kind::Media {
             "清理房间媒体消息"
         } else {
             "清理房间历史消息"
         };
+        eprintln!(
+            "room_cleanup kind={:?} ok={} matched={} submitted={} purged={:?}",
+            input.kind,
+            ok,
+            plan.targets.len(),
+            done,
+            purged
+        );
         let _ = audit_detail(
             &state,
             &s,
@@ -236,6 +276,7 @@ pub async fn run(
         if let Some(job) = state.room_cleanup.lock().await.get_mut(&origin) {
             job.data["running"] = json!(false);
             job.data["ok"] = json!(ok);
+            job.data["verifiedRedactions"] = if ok { json!(done) } else { Value::Null };
             job.data["stage"] = json!(if ok { "已完成" } else { "未完成" });
             job.data["purgedEvents"] = json!(purged);
             job.data["error"] = json!(error);

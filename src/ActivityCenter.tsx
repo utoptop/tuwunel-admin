@@ -445,7 +445,7 @@ export function ActivityDrawer({
                         {cleanup.running ? <LoaderCircle className="spin" size={16}/> : cleanup.ok ? <CheckCircle2 size={16}/> : <AlertCircle size={16}/>}
                       </span>
                       <div className="drawer-task-info">
-                        <strong>{cleanup.kind === "media" ? "房间媒体消息" : "单房间历史"} · {cleanup.stage}</strong>
+                        <strong>{cleanup.kind === "replay" ? "补发撤回" : cleanup.kind === "media" ? "房间媒体消息" : "单房间历史"} · {cleanup.stage}</strong>
                         <small title={cleanup.roomId}>{cleanup.roomId}</small>
                         <small>提交撤回 {cleanup.redactedEvents} / {cleanup.matched} · {fmtDate(cleanup.startedAt)}</small>
                       </div>
@@ -560,7 +560,7 @@ export function ActivityDrawer({
                       <div className="drawer-task-meta">
                         {historyPolicy.lastResult.ok ? (
                           <span>
-                            {historyPolicy.lastResult.counts?.eventsCountKnown
+                            {historyPolicy.lastResult.outcome === "no_match" ? "未命中过期消息 · 未发送撤回" : historyPolicy.lastResult.counts?.eventsCountKnown
                               ? `撤回 ${historyPolicy.lastResult.counts?.redactedEvents ?? 0} · 本机清理 ${historyPolicy.lastResult.counts?.purgedEvents ?? 0} 条消息（${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 房间）`
                               : `清理 ${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 房间`}{" "}
                             · 跳过{" "}

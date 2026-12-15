@@ -98,7 +98,7 @@
 
 采集器格式与 Docker 部署参见 [服务器监测](observability.md)。注册 IP 来自可信成功注册日志，而非 whois；读取配置再次使用字段白名单过滤，不向浏览器返回秘密配置。
 
-## 1.6 消息保留与单房间任务
+## 1.7 消息保留与单房间任务
 
 这些管理台接口需要已验证的管理员会话。写请求和预览均需要合法 Origin 与 `X-CSRF-Token`。单房间任务和消息保留策略共享同一 homeserver 的执行锁。任务运行中可通过 `/api/tasks/overview` 的 `roomCleanup` 查看进度。
 
@@ -123,6 +123,23 @@
 }
 ```
 
-`kind` 可选 `media`、`time` 或 `event`。`media` 可选传毫秒时间戳 `beforeTs`，缺省匹配全部可识别媒体消息。`time` 必须传 `beforeTs`，`event` 必须传本房间的 `eventId`。边界不包含在清理范围内。`deleteLocalEvents: false` 仅匹配远端用户。单房间任务使用当前会话发出撤回。媒体模式不会删除文件或提交整段历史清理。
+`kind` 可选 `media`、`time`、`event` 或 `replay`。`media` 可选传毫秒时间戳 `beforeTs`，缺省匹配全部可识别媒体消息。`time` 必须传 `beforeTs`，`event` 必须传本房间的 `eventId`。边界不包含在清理范围内。`deleteLocalEvents: false` 仅匹配远端用户。单房间任务使用当前会话发出撤回。媒体模式不会删除文件或提交整段历史清理。
 
 预览有效期 10 分钟。目标、事件边界或筛选条件变化会返回 409，需重新预览。单房间任务不会修改定时策略和下次运行时间。详情见 [消息保留与房间媒体清理](../README.md#16-消息保留与房间媒体清理)。
+
+### 补发撤回与预检凭据
+
+`POST /api/room-cleanup/preview` 接受以下补发请求。只传事件 ID，无需上传消息正文。
+
+```json
+{
+  "roomId": "!example:example.org",
+  "kind": "replay",
+  "eventIds": ["$missing1", "$missing2"],
+  "deleteLocalEvents": true
+}
+```
+
+`eventIds` 须为 1 至 400 个不同的有效 ID。禁止同时指定 `beforeTs` 或 `eventId`。预览中的 `presentEvents` 和 `alreadyRedacted` 均被跳过。执行时沿用单房间确认流程，再次检查范围，在时间线中核对每个撤回事件 ID 及目标 ID。补发不会调用 `purge_history`。
+
+预检返回 `executor`，单房间预览及策略预检中的每个房间包含 `executorJoined`。其值为 `null` 代表没有核实，加入状态也不能证明撤回权限。策略预检的 `credentialType` 区分 `oauth`、`token` 和 `session`。后台执行策略可同时提交 `confirm: true`、`background: true` 和 `review`，其中 `review.settings` 为完整保存的策略参数，`review.previewAt` 为预检返回的 `nowTs`。策略不匹配或超过 10 分钟返回 409。策略结果的 `counts.verifiedRedactions` 表示通过服务器时间线复核的数量，不代表每台客户端已同步。

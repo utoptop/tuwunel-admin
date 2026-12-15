@@ -183,6 +183,7 @@ try {
     return next;
   };
   const first = await preview({ kind: "media" });
+  assert.equal(first.plan.executorJoined, true);
   assert.equal(first.plan.matched, 1);
   assert.equal(first.plan.encryptedSkipped, 1);
   assert.equal((await execute(first)).redactedEvents, 1);
@@ -227,6 +228,45 @@ try {
   assert.equal((await execute(third)).redactedEvents, 1);
   assert.ok(!(await timeline()).some((e) => e.event_id === edge));
   console.log("Time-based cleanup passed with no newer messages.");
+  // Reproduce a legacy local-only purge before installing a sync-capable panel.
+  const deleted = await send("m.text", "already gone locally");
+  const keep = await send("m.text", "keep this newer one");
+  const cursor = await sync();
+  const endpoint = "/_synapse/admin/v1/purge_history";
+  const purge = await matrix(
+    endpoint + "/" + encodeURIComponent(roomId),
+    "POST",
+    { purge_up_to_event_id: keep, delete_local_events: true },
+    token,
+  );
+  assert.equal(purge.status, 200);
+  for (let i = 0; i < 50; i++) {
+    const st = await matrix(
+      endpoint + "_status/" + purge.data.purge_id,
+      "GET",
+      undefined,
+      token,
+    );
+    if (st.data.status === "complete") break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  assert.ok(!(await timeline()).some((e) => e.event_id === deleted));
+  const oldInput = { kind: "replay", eventIds: [deleted, keep] };
+  const legacy = await preview(oldInput);
+  assert.equal(legacy.plan.matched, 1);
+  assert.equal(legacy.plan.presentEvents, 1);
+  const job = await execute(legacy);
+  assert.equal(job.verifiedRedactions, 1);
+  assert.equal(job.purgedEvents, 0);
+  await checkSync(cursor, [deleted]);
+  assert.equal((await preview(oldInput)).plan.matched, 0);
+  assert.equal(
+    (await timeline()).find((e) => e.event_id === keep).content.body,
+    "keep this newer one",
+  );
+  console.log(
+    "Legacy replay after purge verified by another account. Retained messages and existing redactions skipped.",
+  );
   const privateRoom = (
     await client(
       "createRoom",
@@ -259,6 +299,7 @@ try {
     deleteLocalEvents: true,
   };
   const guarded = await api("/room-cleanup/preview", "POST", scope);
+  assert.equal(guarded.executorJoined, false);
   await api("/room-cleanup/run", "POST", {
     ...scope,
     confirmRoom: privateRoom,

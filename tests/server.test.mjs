@@ -57,6 +57,8 @@ async function fake(t) {
       return send({ access_token: "password-token", user_id: "@admin:test" });
     if (url.pathname.endsWith("/whoami"))
       return send({ user_id: "@admin:test" });
+    if (decodeURIComponent(url.pathname) === "/_synapse/admin/v1/users/@admin:test/joined_rooms")
+      return send({ joined_rooms: ["!diag_none:test"], total: 1 });
     if (
       decodeURIComponent(url.pathname) ===
       "/_synapse/admin/v2/users/@admin:test"
@@ -92,6 +94,16 @@ async function fake(t) {
       if (revoke[2] === "$slow") await new Promise((r) => setTimeout(r, 300));
       if (revoke[2] !== "$unverified")
         redacted.add(revoke[1] + "/" + revoke[2]);
+      if (revoke[2] === "$missing") {
+        timelines
+          .get(revoke[1])
+          .push(
+            event("receipt", "", {
+              type: "m.room.redaction",
+              content: { redacts: revoke[2] },
+            }),
+          );
+      }
       return send({ event_id: "$receipt" });
     }
     const msgMatch = decodeURIComponent(url.pathname).match(
@@ -1100,15 +1112,19 @@ test("history preview diagnoses timeline dates and execution uses exact purge_up
   });
   assert.equal(prev.status, 200, JSON.stringify(prev.data));
   assert.equal(prev.data.totalEligibleMessages, 1);
+  assert.equal(prev.data.executor, "@admin:test");
+  assert.equal(prev.data.credentialType, "session");
   assert.equal(prev.data.rooms.length, 2);
   const rOld = prev.data.rooms.find((r) => r.roomId === "!diag_old:test");
   assert.equal(rOld.eligibleMessages, 1);
+  assert.equal(rOld.executorJoined, false);
   assert.equal(rOld.stateEventsBeforeCutoff, 1);
   assert.equal(rOld.boundaryEventId, "$fresh1");
   assert.equal(rOld.oldestMessages.length, 2);
   assert.equal(rOld.totalPreviouslyPurged, 1);
   const rNone = prev.data.rooms.find((r) => r.roomId === "!diag_none:test");
   assert.equal(rNone.eligibleMessages, 0);
+  assert.equal(rNone.executorJoined, true);
   assert.equal(rNone.stateEventsBeforeCutoff, 1);
   assert.equal(rNone.roomVersion, "12");
   assert.equal(rNone.predecessorRoomId, "!diag_old:test");
@@ -1301,6 +1317,7 @@ test("policy redacts skewed old events without moving the exclusive purge fence 
   const result = await runPolicy(f, { deleteLocalEvents: false });
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.counts.redactedEvents, 2);
+  assert.equal(result.counts.verifiedRedactions, 2);
   assert.equal(result.roomDetails[0].outOfOrderTs, true);
   assert.deepEqual(
     redactCalls(f).map((c) => c.path.split("/").at(-2)),
@@ -1367,4 +1384,102 @@ test("cancel stops future writes and the shared per-server lock prevents overlap
   assert.equal((await finished(f)).ok, false);
   assert.ok(!redactCalls(f).some((c) => c.path.includes("$later")));
   assert.equal(purgeCalls(f).length, 0);
+});
+
+test("legacy replay sends only absent targets and verifies exact room redaction receipts without a purge", async (t) => {
+  const f = await setupRoom(t, [
+    event("keep"),
+    event("earlier", "", { type: "m.room.redaction", redacts: "$done" }),
+  ]);
+  const replay = { kind: "replay", eventIds: ["$missing", "$keep", "$done"] };
+  const { body, preview } = await prepareRoom(f, replay);
+  assert.equal(preview.presentEvents, 1);
+  assert.equal(preview.alreadyRedacted, 1);
+  assert.equal(preview.matched, 1);
+  assert.equal(
+    (
+      await f.call("/room-cleanup/run", "POST", {
+        ...body,
+        eventIds: ["$other"],
+      })
+    ).status,
+    409,
+  );
+  assert.equal((await f.call("/room-cleanup/run", "POST", body)).status, 200);
+  const result = await finished(f);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.verifiedRedactions, 1);
+  assert.equal((await prepareRoom(f, replay)).preview.matched, 0);
+  assert.equal(redactCalls(f).length, 1);
+  assert.equal(purgeCalls(f).length, 0);
+});
+test("legacy replay rejects malformed or duplicate ids and cannot succeed from an unrelated receipt", async (t) => {
+  const f = await setupRoom(t, [event("keep")]);
+  for (const eventIds of [
+    [],
+    ["plain"],
+    ["$a", "$a"],
+    ["$bad#id"],
+    Array.from({ length: 401 }, (_, i) => "$" + i),
+  ]) {
+    assert.equal(
+      (
+        await f.call("/room-cleanup/preview", "POST", {
+          ...roomRequest,
+          kind: "replay",
+          eventIds,
+        })
+      ).status,
+      400,
+    );
+  }
+  const { body } = await prepareRoom(f, {
+    kind: "replay",
+    eventIds: ["$unverified"],
+  });
+  await f.call("/room-cleanup/run", "POST", body);
+  const job = await finished(f);
+  assert.equal(job.ok, false);
+  assert.match(job.error, /补发事件/);
+  assert.equal(purgeCalls(f).length, 0);
+});
+test("zero matches report a distinct outcome, with no writes and a frozen manual preview cutoff", async (t) => {
+  const f = await setupRoom(t, [
+    event("recent", "m.text", { origin_server_ts: Date.now() - 59 * 86400000 }),
+  ]);
+  const settings = {
+    enabled: false,
+    retentionDays: 80,
+    intervalHours: 1,
+    scope: "include",
+    rooms: [roomRequest.roomId],
+    syncRedactions: true,
+    deleteLocalEvents: true,
+  };
+  const first = await runPolicy(f, settings);
+  assert.equal(first.outcome, "no_match");
+  assert.equal(first.counts.verifiedRedactions, 0);
+  assert.equal(first.counts.matchedEvents, 0);
+  const previewAt = Date.now() - 5000;
+  const start = (review) =>
+    f.call("/history-policy/run", "POST", {
+      confirm: true,
+      background: true,
+      review,
+    });
+  assert.equal(
+    (await start({ settings: { ...settings, retentionDays: 79 }, previewAt }))
+      .status,
+    409,
+  );
+  assert.equal((await start({ settings, previewAt: 1 })).status, 409);
+  assert.equal((await start({ settings, previewAt })).status, 200);
+  let r;
+  for (let i = 0; i < 80; i++) {
+    r = (await f.call("/history-policy")).data;
+    if (!r.running) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(r.lastResult.cutoffTs, previewAt - 80 * 86400000);
+  assert.equal(redactCalls(f).length + purgeCalls(f).length, 0);
 });

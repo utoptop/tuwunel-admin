@@ -7,12 +7,14 @@ pub(super) enum Kind {
     Media,
     Time,
     Event,
+    Replay,
 }
 
 pub(super) struct Selection<'a> {
     pub kind: Kind,
     pub cutoff: u64,
     pub event_id: Option<&'a str>,
+    pub replay_ids: &'a [String],
     pub delete_local: bool,
     pub server: &'a str,
 }
@@ -70,6 +72,7 @@ pub(super) async fn scan(
     let mut seen = HashSet::new();
     let mut last = None;
     let mut last_purgeable = false;
+    let replay: HashSet<&str> = sel.replay_ids.iter().map(String::as_str).collect();
     let mut fingerprint = Sha256::new();
     'pages: loop {
         let resp = matrix
@@ -112,6 +115,20 @@ pub(super) async fn scan(
             last = Some(id.to_owned());
             last_purgeable = false;
             out.newest_event_ts = Some(ts);
+            if sel.kind == Kind::Replay {
+                // Some room versions use a top-level redacts, others content.redacts.
+                if ty == "m.room.redaction"
+                    && !state
+                    && let Some(target) = content["redacts"]
+                        .as_str()
+                        .or_else(|| ev["redacts"].as_str())
+                    && replay.contains(target)
+                {
+                    out.redacted_ids.insert(target.to_owned());
+                    out.receipts.insert((target.to_owned(), id.to_owned()));
+                }
+                continue;
+            }
             if ty == "m.room.create" && state {
                 out.create_ts = Some(ts);
                 out.room_version = content["room_version"].as_str().map(str::to_owned);
@@ -202,6 +219,23 @@ pub(super) async fn scan(
             }
         }
     }
+    if sel.kind == Kind::Replay {
+        if seen.is_empty() {
+            return Err(AppError::new(
+                409,
+                "房间没有可读取的时间线，无法核对补发范围",
+            ));
+        }
+        for id in sel.replay_ids {
+            if seen.contains(id) {
+                out.present_events += 1;
+            } else if out.redacted_ids.contains(id) {
+                out.already_redacted += 1;
+            } else {
+                out.targets.push(id.clone());
+            }
+        }
+    }
     out.inspected = true;
     out.fingerprint = format!("{:x}", fingerprint.finalize());
     out.eligible_messages = out.targets.len() as u64;
@@ -227,7 +261,7 @@ pub(super) async fn redact(
     room: &str,
     event: &str,
     timeout: Option<u64>,
-) -> Result<()> {
+) -> Result<String> {
     let txn = format!("ta-{:x}", Sha256::digest(format!("{room}\0{event}")));
     let path = format!(
         "/_matrix/client/v3/rooms/{}/redact/{}/{txn}",
@@ -240,7 +274,9 @@ pub(super) async fn redact(
             .request_with_timeout(token, Method::PUT, &path, Some(&body), timeout)
             .await
         {
-            Ok(v) if v["event_id"].as_str().is_some_and(valid_event_id) => return Ok(()),
+            Ok(v) if v["event_id"].as_str().is_some_and(valid_event_id) => {
+                return Ok(v["event_id"].as_str().unwrap().to_owned());
+            }
             Ok(_) => return Err(AppError::new(502, "服务器未返回有效撤回事件 ID")),
             Err(e) if e.status == StatusCode::TOO_MANY_REQUESTS && attempt < 3 => {
                 tokio::time::sleep(Duration::from_secs(1 << attempt)).await;

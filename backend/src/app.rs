@@ -1198,7 +1198,13 @@ async fn run_history_policy(
     }
     let fallback = Some((s.token.clone(), s.user_id.clone()));
     if input["background"] == true {
-        return history::spawn(state, s.matrix.origin, true, fallback)
+        let review = input
+            .get("review")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|_| AppError::new(400, "无效的预检参数"))?;
+        return history::spawn(state, s.matrix.origin, true, fallback, review)
             .await
             .map(Json);
     }
