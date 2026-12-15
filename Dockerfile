@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 FROM --platform=$BUILDPLATFORM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS frontend
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -8,14 +7,20 @@ COPY public ./public
 COPY src ./src
 RUN npm run build
 
-FROM rust:1.93.1-bookworm AS backend
+FROM scratch AS webdist
+COPY --from=frontend /app/dist /
+
+FROM rust:bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS backend
 ARG TARGETARCH
+ARG BUILDARCH
 WORKDIR /app
+RUN test "$BUILDARCH" = "$TARGETARCH" && rustc --version
 COPY Cargo.toml Cargo.lock ./
 COPY backend ./backend
-RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
-    cargo build --release --locked --bins
+RUN --mount=type=cache,id=tuwunel-admin-crates-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=tuwunel-admin-deps-${TARGETARCH},target=/app/target,sharing=locked \
+    cargo clean --release --locked -p tuwunel-admin && cargo build --release --locked --bins \
+    && mkdir /out && cp target/release/tuwunel-admin target/release/tuwunel-observer /out/
 
 FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.title="Tuwunel Admin" \
@@ -26,9 +31,9 @@ LABEL org.opencontainers.image.title="Tuwunel Admin" \
 WORKDIR /app
 RUN groupadd --gid 1000 admin && useradd --uid 1000 --gid admin --no-create-home admin \
     && mkdir /app/data && chown admin:admin /app/data
-COPY --from=backend /app/target/release/tuwunel-admin /usr/local/bin/tuwunel-admin
-COPY --from=backend /app/target/release/tuwunel-observer /usr/local/bin/tuwunel-observer
-COPY --from=frontend /app/dist ./dist
+COPY --from=backend /out/tuwunel-admin /usr/local/bin/tuwunel-admin
+COPY --from=backend /out/tuwunel-observer /usr/local/bin/tuwunel-observer
+COPY --from=webdist / ./dist
 COPY config.example.toml ./config.toml
 USER 1000:1000
 EXPOSE 8080

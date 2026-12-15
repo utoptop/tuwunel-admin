@@ -322,7 +322,8 @@ user_prefix = "@telegrambot"
 ## 构建、发布与自动清理
 
 ```bash
-# 完成检查后发布 AMD64 / ARM64；需预先 docker login
+# 在 Apple Silicon Mac 上运行，先登录 Docker Hub
+python3 scripts/release.py --check-nodes
 npm run check
 python3 scripts/release.py --version 1.7.5
 
@@ -330,9 +331,27 @@ python3 scripts/release.py --version 1.7.5
 python3 scripts/release.py --version 1.7.5 --cleanup-only --dry-run
 ```
 
-发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.7.5`、`:1.7` 和 `:1.0`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
+发布脚本固定使用现有的 Docker Buildx 构建器 `hybrid`。两个原生节点并行工作，Mac 只编译一份前端。发布机需要安装 Tailscale CLI，SSH 别名 `utop` 指向在线节点的 Tailscale IP。
 
-以前在共享构建器留下的缓存，可追加 `--legacy-builder desktop-linux`；只清理描述明确包含 `tuwunel-admin` 且未被使用的记录，不推测其他缓存的归属。GitHub 发布工作流使用同一脚本。
+| 节点 | Docker 上下文 | 平台 |
+| --- | --- | --- |
+| `mac-arm` | `desktop-linux` 本机 Unix 套接字 | `linux/arm64` |
+| `utop-amd64` | `utop` 通过 `ssh://utop` 连接 | `linux/amd64` |
+
+首次设置时，如果缺少上述上下文和构建器，可依次运行以下命令。已有 `hybrid` 时只需运行节点检查。
+
+```bash
+docker context create utop --docker host=ssh://utop
+docker buildx create --name hybrid --node mac-arm --driver docker-container --platform linux/arm64 desktop-linux
+docker buildx create --name hybrid --append --node utop-amd64 --platform linux/amd64 utop
+docker buildx inspect hybrid --bootstrap
+```
+
+节点缺失、离线、平台绑定错误或编译主机与目标架构不同时，发布会停止。生产机 r 只拉取已发布的镜像。GitHub 的发布工作流只校验 Docker Hub 双架构清单。
+
+推送后核对 `:1.7.5`、`:1.7` 和 `:1.0` 的双架构清单是否一致。脚本清理 Mac 上本项目的旧镜像，保留当前版本、容器引用的镜像及其他项目标签。两个节点分架构复用 Rust 依赖缓存，每次后端源码变化时重新编译本项目。共享构建器、业务卷和远端历史镜像均保留。
+
+需要回收本项目的依赖缓存时，可追加 `--legacy-builder hybrid`，只清理描述明确包含 `tuwunel-admin` 且未被使用的记录。下次构建将重新下载相关依赖。
 
 ## 从 Rust 1.2 升级
 
@@ -374,7 +393,7 @@ cargo fmt --all -- --check
 
 真实联调使用独立临时 Tuwunel，操作流程见 [docs/TESTING.md](docs/TESTING.md)。生产运行目录只需 Rust 二进制、`dist/`、配置文件和可写数据目录。
 
-CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.7.5`、`:1.7` 和 `:1.0` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
+CI 验证 Rust、前端与 Docker 构建。发布时在 Mac 上登录 Docker Hub 并执行 `scripts/release.py`。推送版本标签或手动运行 GitHub 的验证工作流可再次检查公开镜像的平台清单。
 
 ## 排错
 
