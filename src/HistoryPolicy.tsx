@@ -13,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  admin,
   fmtDate,
   fmtDuration,
   notifyAudit,
@@ -49,6 +50,17 @@ const SCOPE_OPTIONS: {
 ];
 
 const RETENTION_PRESETS = [7, 14, 30, 90, 180, 365];
+
+function isValidRoomId(id: string): boolean {
+  if (!id.startsWith("!") || id.length < 2 || id.length > 255) return false;
+  if (/[\s/\\?#%]/.test(id)) return false;
+  const body = id.slice(1);
+  if (body.includes(":")) {
+    const idx = body.indexOf(":");
+    return idx > 0 && idx < body.length - 1;
+  }
+  return body.length > 0;
+}
 
 function scopeSummary(scope: string, rooms: string[]) {
   if (scope === "include") return `仅 ${rooms.length} 个指定房间`;
@@ -223,14 +235,22 @@ function HistoryPolicyForm({
   const [roomSearch, setRoomSearch] = useState("");
   const [roomMatches, setRoomMatches] = useState<Data[]>([]);
   const [roomNames, setRoomNames] = useState<Record<string, string>>({});
+  const [roomVersions, setRoomVersions] = useState<Record<string, string>>({});
   const [searching, setSearching] = useState(false);
+  const [searchedOnce, setSearchedOnce] = useState(false);
 
   const searchRooms = async (term: string) => {
     setSearching(true);
     try {
-      const res = await request("/rooms", "POST", { from: 0, search: term });
+      const res = await request("/rooms", "POST", {
+        from: 0,
+        search: term,
+        order_by: "joined_members",
+        dir: "b",
+      });
       const list = res.rooms || [];
       setRoomMatches(list);
+      setSearchedOnce(true);
       setRoomNames((prev) => {
         const next = { ...prev };
         for (const r of list) {
@@ -238,21 +258,30 @@ function HistoryPolicyForm({
         }
         return next;
       });
+      setRoomVersions((prev) => {
+        const next = { ...prev };
+        for (const r of list) {
+          if (r.room_id && r.version) next[r.room_id] = String(r.version);
+        }
+        return next;
+      });
     } catch {
       setRoomMatches([]);
+      setSearchedOnce(true);
     } finally {
       setSearching(false);
     }
   };
 
   useEffect(() => {
-    if (scope !== "all" && roomMatches.length === 0) {
+    if (scope !== "all" && !searchedOnce) {
       void searchRooms("");
     }
   }, [scope]);
 
-  const toggleRoom = (roomId: string, name?: string) => {
+  const toggleRoom = (roomId: string, name?: string, version?: string) => {
     if (name) setRoomNames((prev) => ({ ...prev, [roomId]: name }));
+    if (version) setRoomVersions((prev) => ({ ...prev, [roomId]: version }));
     setRooms((prev) =>
       prev.includes(roomId)
         ? prev.filter((id) => id !== roomId)
@@ -260,18 +289,31 @@ function HistoryPolicyForm({
     );
   };
 
-  const addManualRoom = () => {
+  const addManualRoom = async () => {
     setManualError("");
     const id = manualId.trim();
     if (!id) return;
-    if (!/^![^\s:/\\?#]+:[^\s/\\?#]+$/.test(id)) {
-      setManualError("请输入有效的房间 ID，例如 !abcdef:example.com");
+    if (!isValidRoomId(id)) {
+      setManualError(
+        "请输入有效的房间 ID（支持 Matrix v12 新版格式 !yB1w4A... 与传统格式 !abcdef:example.com）",
+      );
       return;
     }
     if (!rooms.includes(id)) {
       setRooms((prev) => [...prev, id]);
     }
     setManualId("");
+    try {
+      const details = await admin("room", { room_id: id });
+      if (details?.name) {
+        setRoomNames((prev) => ({ ...prev, [id]: details.name }));
+      }
+      if (details?.version) {
+        setRoomVersions((prev) => ({ ...prev, [id]: String(details.version) }));
+      }
+    } catch {
+      // Room may be unknown or transient error; keep added ID so admin can still exclude/configure it.
+    }
   };
 
   const credentialType =
@@ -436,6 +478,9 @@ function HistoryPolicyForm({
                       <span className="room-chip" key={id}>
                         <span className="room-chip-text">
                           {roomNames[id] && <strong>{roomNames[id]}</strong>}
+                          {roomVersions[id] && (
+                            <Badge>v{roomVersions[id]}</Badge>
+                          )}
                           <code title={id}>{id}</code>
                         </span>
                         <button
@@ -451,7 +496,7 @@ function HistoryPolicyForm({
                 ) : (
                   <p className="muted room-picker-empty">
                     {scope === "include"
-                      ? "请从下方搜索选择房间，或手动粘贴房间 ID（!roomid:server）。"
+                      ? "请从下方搜索选择房间，或手动粘贴房间 ID（支持 Matrix v12 新版 !id 与传统 !id:server）。"
                       : "暂未添加排除房间；添加后这些房间的历史消息将不会被定时清理。"}
                   </p>
                 )}
@@ -460,7 +505,7 @@ function HistoryPolicyForm({
                   <div className="room-manual-row">
                     <input
                       aria-label="手动添加房间 ID"
-                      placeholder="手动输入房间 ID，例如 !abcdef:example.com"
+                      placeholder="手动输入房间 ID，支持新版 v12（!yB1w4A...）或传统格式（!id:server）"
                       value={manualId}
                       onChange={(e) => {
                         setManualId(e.target.value);
@@ -469,11 +514,11 @@ function HistoryPolicyForm({
                       onKeyDown={(e) => {
                         if (e.key === "Enter") {
                           e.preventDefault();
-                          addManualRoom();
+                          void addManualRoom();
                         }
                       }}
                     />
-                    <Button onClick={addManualRoom}>
+                    <Button onClick={() => void addManualRoom()}>
                       <Plus size={14} />
                       添加 ID
                     </Button>
@@ -485,7 +530,7 @@ function HistoryPolicyForm({
                       <Search size={14} />
                       <input
                         aria-label="搜索服务器房间"
-                        placeholder="搜索服务器现有房间名称或 ID，点击勾选…"
+                        placeholder="按房间名称、别名或完整/部分房间 ID（支持 v12）查找…"
                         value={roomSearch}
                         onChange={(e) => setRoomSearch(e.target.value)}
                         onKeyDown={(e) => {
@@ -510,7 +555,7 @@ function HistoryPolicyForm({
                   </div>
                 </div>
 
-                {roomMatches.length > 0 && (
+                {roomMatches.length > 0 ? (
                   <div className="room-search-results">
                     {roomMatches.slice(0, 12).map((r: Data) => {
                       const picked = rooms.includes(r.room_id);
@@ -519,13 +564,20 @@ function HistoryPolicyForm({
                           type="button"
                           key={r.room_id}
                           className={`room-pick-row ${picked ? "picked" : ""}`}
-                          onClick={() => toggleRoom(r.room_id, r.name)}
+                          onClick={() =>
+                            toggleRoom(
+                              r.room_id,
+                              r.name,
+                              r.version ? String(r.version) : undefined,
+                            )
+                          }
                         >
                           <span className="room-pick-copy">
                             <strong>{r.name || "未命名房间"}</strong>
                             <code>{r.room_id}</code>
                           </span>
                           <span className="room-pick-meta">
+                            {r.version && <Badge>v{r.version}</Badge>}
                             {typeof r.joined_members === "number" && (
                               <small>{r.joined_members} 成员</small>
                             )}
@@ -544,6 +596,14 @@ function HistoryPolicyForm({
                       );
                     })}
                   </div>
+                ) : (
+                  searchedOnce &&
+                  !searching &&
+                  roomSearch.trim() && (
+                    <p className="muted room-picker-empty">
+                      未找到匹配「{roomSearch.trim()}」的房间；如为完整房间 ID（区分大小写），也可直接使用上方「添加 ID」加入列表。
+                    </p>
+                  )
                 )}
               </div>
             )}

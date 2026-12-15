@@ -50,7 +50,7 @@ fn public_network_filter_covers_mapped_and_special_addresses() {
 #[test]
 fn catalog_allows_aliases_but_blocks_traversal_and_credentials() {
     let entries = catalog::catalog();
-    assert_eq!(entries.len(), 73);
+    assert_eq!(entries.len(), 74);
     let request = serde_json::from_value(
         json!({"id":"joinRoom","params":{"room_id_or_alias":"#lounge:example.org"},"confirm":true}),
     )

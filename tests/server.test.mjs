@@ -69,14 +69,15 @@ async function fake(t) {
         {
           rooms: [
             { room_id: "!alpha:test", name: "Alpha" },
+            { room_id: "!yB1w4A_V12RoomNoColon", name: "V12 Room", version: "12" },
             { room_id: "!keep:test", name: "Protected" },
           ],
-          next_batch: 2,
-          total_rooms: 3,
+          next_batch: 3,
+          total_rooms: 4,
         },
         {
           rooms: [{ room_id: "!empty:test", name: "No Old Messages" }],
-          total_rooms: 3,
+          total_rooms: 4,
         },
       ];
       return send(from === 0 ? pages[0] : pages[1]);
@@ -180,7 +181,7 @@ const policy = {
   confirm: true,
 };
 
-test("Rust health, public config, 73-operation catalog and private session", async (t) => {
+test("Rust health, public config, 74-operation catalog and private session", async (t) => {
   const f = await fixture(t);
   assert.equal((await f.call("/health")).data.runtime, "rust");
   const config = (await f.call("/config")).data;
@@ -194,7 +195,7 @@ test("Rust health, public config, 73-operation catalog and private session", asy
   assert.equal(login.status, 200);
   assert.match(login.headers.get("set-cookie"), /HttpOnly; SameSite=Strict/);
   assert.ok(!JSON.stringify(login.data).includes("password-token"));
-  assert.equal((await f.call("/catalog")).data.length, 73);
+  assert.equal((await f.call("/catalog")).data.length, 74);
   assert.equal((await f.call("/session")).data.homeserver, f.upstream.origin);
   const disk = await readFile(join(f.app.directory, "state.json"), "utf8");
   assert.ok(!disk.includes("typed-password"));
@@ -773,7 +774,7 @@ test("message history retention supports exclude/include room scopes, skips 404 
   const runExc = await f.call("/history-policy/run", "POST", { confirm: true });
   assert.equal(runExc.status, 200, JSON.stringify(runExc.data));
   assert.equal(runExc.data.lastResult.ok, true);
-  assert.equal(runExc.data.lastResult.counts.purgedRooms, 1);
+  assert.equal(runExc.data.lastResult.counts.purgedRooms, 2);
   assert.equal(runExc.data.lastResult.counts.skippedRooms, 1);
   assert.equal(runExc.data.lastResult.counts.excludedRooms, 1);
   assert.equal(runExc.data.lastResult.counts.failedRooms, 0);
@@ -784,19 +785,20 @@ test("message history retention supports exclude/include room scopes, skips 404 
     purgeCalls.map((c) => c.path),
     [
       "/_synapse/admin/v1/purge_history/!alpha:test",
+      "/_synapse/admin/v1/purge_history/!yB1w4A_V12RoomNoColon",
       "/_synapse/admin/v1/purge_history/!empty:test",
     ],
   );
   assert.equal(purgeCalls[0].body.delete_local_events, true);
 
-  // Include scope: purge ONLY specified room without scanning server rooms list.
+  // Include scope with Matrix v12 room ID (no :server suffix): purge ONLY specified room.
   await f.call("/policy", "PUT", { ...policy, schedulerToken: "scheduler" });
   const saveInc = await f.call("/history-policy", "PUT", {
     enabled: true,
     retentionDays: 7,
     intervalHours: 12,
     scope: "include",
-    rooms: ["!alpha:test"],
+    rooms: ["!yB1w4A_V12RoomNoColon"],
     deleteLocalEvents: false,
     confirm: true,
   });
@@ -813,6 +815,10 @@ test("message history retention supports exclude/include room scopes, skips 404 
   );
   const incPurge = f.upstream.calls.find((c) =>
     c.path.startsWith("/_synapse/admin/v1/purge_history/"),
+  );
+  assert.equal(
+    incPurge.path,
+    "/_synapse/admin/v1/purge_history/!yB1w4A_V12RoomNoColon",
   );
   assert.equal(incPurge.body.delete_local_events, false);
 

@@ -70,17 +70,21 @@ impl Default for HistorySettings {
 }
 
 pub fn valid_room_id(id: &str) -> bool {
-    if !id.starts_with('!') || id.len() > 255 {
+    if !id.starts_with('!') || id.len() < 2 || id.len() > 255 {
         return false;
     }
-    let Some((local, server)) = id[1..].split_once(':') else {
+    if id
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '%'))
+    {
         return false;
-    };
-    !local.is_empty()
-        && !server.is_empty()
-        && !id
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#'))
+    }
+    let body = &id[1..];
+    // Support both Matrix v1–v11 (`!opaque:server`) and Matrix v12+ (`!opaque`, MSC4291).
+    match body.split_once(':') {
+        Some((local, server)) => !local.is_empty() && !server.is_empty(),
+        None => !body.is_empty(),
+    }
 }
 
 impl HistorySettings {
@@ -105,7 +109,9 @@ impl HistorySettings {
             if !valid_room_id(trimmed) {
                 return Err(AppError::new(
                     400,
-                    format!("房间 ID 格式无效（需形如 !roomid:server）：{trimmed}"),
+                    format!(
+                        "房间 ID 格式无效（支持新版 v12 格式 !id 或传统格式 !id:server）：{trimmed}"
+                    ),
                 ));
             }
             if seen.insert(trimmed.to_owned()) {
@@ -704,11 +710,21 @@ mod tests {
             retention_days: 30,
             interval_hours: 24,
             scope: RoomScope::Include,
-            rooms: vec![" !abc:example.com ".into(), "!abc:example.com".into()],
+            rooms: vec![
+                " !abc:example.com ".into(),
+                "!abc:example.com".into(),
+                "!yB1w4A_XkL9mN2pQrStUvWxYz0123456789-AbCdEf".into(),
+            ],
             delete_local_events: true,
         };
         s.normalize_and_validate().unwrap();
-        assert_eq!(s.rooms, vec!["!abc:example.com"]);
+        assert_eq!(
+            s.rooms,
+            vec![
+                "!abc:example.com",
+                "!yB1w4A_XkL9mN2pQrStUvWxYz0123456789-AbCdEf"
+            ]
+        );
 
         // Include with empty rooms must fail.
         let mut empty_include = HistorySettings {

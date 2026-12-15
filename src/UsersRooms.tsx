@@ -1121,6 +1121,11 @@ export function RoomsPage({
   );
   const [search, setSearch] = useState(""),
     [query, setQuery] = useState(""),
+    [orderBy, setOrderBy] = useState("joined_members"),
+    [publicFilter, setPublicFilter] = useState<"all" | "public" | "private">(
+      "all",
+    ),
+    [emptyFilter, setEmptyFilter] = useState<"all" | "active" | "empty">("all"),
     [selected, setSelected] = useState("");
   useEffect(() => {
     sessionStorage.removeItem("rooms_tab");
@@ -1135,11 +1140,23 @@ export function RoomsPage({
     return () => window.removeEventListener("rooms-tab", onTab);
   }, []);
   const result = useInfinite(
-    (from) => request("/rooms", "POST", { from, search: query }),
+    (from) =>
+      request("/rooms", "POST", {
+        from,
+        search: query,
+        order_by: orderBy,
+        dir: orderBy === "name" ? "f" : "b",
+        ...(publicFilter === "all"
+          ? {}
+          : { public_rooms: publicFilter === "public" }),
+        ...(emptyFilter === "all"
+          ? {}
+          : { empty_rooms: emptyFilter === "empty" }),
+      }),
     "rooms",
     "next_batch",
     "room_id",
-    [query],
+    [query, orderBy, publicFilter, emptyFilter],
   );
   return (
     <>
@@ -1188,7 +1205,7 @@ export function RoomsPage({
             <Search size={15} />
             <input
               aria-label="搜索房间"
-              placeholder="搜索房间名称、别名或完整房间 ID…"
+              placeholder="搜索房间名称、别名或完整/部分房间 ID（支持 Matrix v12）…"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -1207,10 +1224,43 @@ export function RoomsPage({
             )}
             <button type="submit">搜索</button>
           </form>
+          <select
+            aria-label="房间排序"
+            value={orderBy}
+            onChange={(e) => setOrderBy(e.target.value)}
+          >
+            <option value="joined_members">按成员数</option>
+            <option value="joined_local_members">按本地成员</option>
+            <option value="state_events">按状态事件数</option>
+            <option value="version">按房间版本</option>
+            <option value="name">按名称排序</option>
+          </select>
+          <select
+            aria-label="可见性筛选"
+            value={publicFilter}
+            onChange={(e) =>
+              setPublicFilter(e.target.value as "all" | "public" | "private")
+            }
+          >
+            <option value="all">全部可见性</option>
+            <option value="public">仅公开房间</option>
+            <option value="private">仅私密房间</option>
+          </select>
+          <select
+            aria-label="活跃度筛选"
+            value={emptyFilter}
+            onChange={(e) =>
+              setEmptyFilter(e.target.value as "all" | "active" | "empty")
+            }
+          >
+            <option value="all">全部房间</option>
+            <option value="active">仅含本地成员</option>
+            <option value="empty">仅空房间（0 本地）</option>
+          </select>
           <div className="toolbar-spacer" />
           <Badge>
             {result.data?.total_rooms === undefined
-              ? "按名称排序"
+              ? "读取中"
               : `共 ${result.data.total_rooms.toLocaleString()} 个房间`}
           </Badge>
         </div>
@@ -1241,9 +1291,10 @@ export function RoomsPage({
               <tbody>
                 {result.data.rooms.map((r: Data) => {
                   const roomTitle = r.name || "未命名房间";
-                  const subtitle = r.canonical_alias
-                    ? `${r.canonical_alias} · ${r.room_id}`
-                    : r.room_id;
+                  const verTag = r.version ? `v${r.version}` : "";
+                  const subtitle = [verTag, r.canonical_alias, r.room_id]
+                    .filter(Boolean)
+                    .join(" · ");
                   return (
                     <tr key={r.room_id}>
                       <td>
@@ -1395,6 +1446,7 @@ function RoomDetail({
             </div>
           </div>
           <div className="actions">
+            {room.version && <Badge>v{room.version}</Badge>}
             {room.public !== undefined && (
               <Badge tone={room.public ? "indigo" : ""}>
                 {room.public ? "公开" : "私密"}
@@ -1408,6 +1460,8 @@ function RoomDetail({
             ) : (
               room.name !== undefined && <Badge tone="muted">未加密</Badge>
             )}
+            {room.tombstoned && <Badge tone="amber">已升级迁移</Badge>}
+            {room.forgotten && <Badge tone="muted">本地已遗忘</Badge>}
           </div>
         </div>
         <div className="tabs">
@@ -1417,6 +1471,8 @@ function RoomDetail({
             ["roomState", "状态"],
             ["roomMessages", "事件"],
             ["roomMedia", "媒体"],
+            ["extremities", "前向极值"],
+            ["hierarchy", "空间层级"],
             ["roomBlock", "封禁状态"],
           ].map(([key, name]) => (
             <button
@@ -1455,10 +1511,11 @@ function RoomDetail({
                   <strong>{room.version || "—"}</strong>
                 </div>
                 <div>
-                  <small>成员 / 本地成员</small>
+                  <small>成员 / 本地成员 / 本地设备</small>
                   <strong className="num">
                     {room.joined_members ?? "—"} /{" "}
-                    {room.joined_local_members ?? "—"}
+                    {room.joined_local_members ?? "—"} /{" "}
+                    {room.joined_local_devices ?? "—"}
                   </strong>
                 </div>
                 <div>
@@ -1473,9 +1530,20 @@ function RoomDetail({
                   </strong>
                 </div>
                 <div>
-                  <small>历史可见性</small>
-                  <strong>{room.history_visibility || "—"}</strong>
+                  <small>历史可见性 / 状态事件</small>
+                  <strong className="num">
+                    {room.history_visibility || "—"}
+                    {room.state_events !== undefined
+                      ? ` · ${room.state_events} 条状态`
+                      : ""}
+                  </strong>
                 </div>
+                {room.replacement_room && (
+                  <div>
+                    <small>迁移目标房间</small>
+                    <code>{room.replacement_room}</code>
+                  </div>
+                )}
               </div>
               <h3>房间操作</h3>
               <div className="action-grid">
@@ -1552,8 +1620,9 @@ function RoomDetail({
                         },
                         {
                           key: "delete_local_events",
-                          label: "同时删除本地事件",
+                          label: "同时删除本地用户发送的事件",
                           type: "checkbox",
+                          value: true,
                         },
                       ],
                       run: (v) => {
@@ -1566,7 +1635,7 @@ function RoomDetail({
                           {},
                           {
                             purge_up_to_ts: ts,
-                            delete_local_events: v.delete_local_events,
+                            delete_local_events: Boolean(v.delete_local_events),
                           },
                           true,
                         );
@@ -1575,7 +1644,51 @@ function RoomDetail({
                     })
                   }
                 >
-                  清理历史
+                  按时间清理历史
+                </Button>
+                <Button
+                  kind="danger-soft"
+                  onClick={() =>
+                    operate({
+                      title: "按事件 ID 清理房间历史",
+                      description:
+                        "以指定事件 ID 为边界异步删除其之前的历史消息，保留房间状态事件。",
+                      danger: true,
+                      fields: [
+                        {
+                          key: "event_id",
+                          label: "边界事件 ID（$...）",
+                          required: true,
+                        },
+                        {
+                          key: "delete_local_events",
+                          label: "同时删除本地用户发送的事件",
+                          type: "checkbox",
+                          value: true,
+                        },
+                      ],
+                      run: (v) =>
+                        admin(
+                          "purgeHistoryByEvent",
+                          { room_id: id, event_id: String(v.event_id).trim() },
+                          {},
+                          {
+                            delete_local_events: Boolean(v.delete_local_events),
+                          },
+                          true,
+                        ),
+                      showResult: true,
+                    })
+                  }
+                >
+                  按事件清理历史
+                </Button>
+                <Button
+                  onClick={() =>
+                    action("清理房间前向极值", "deleteExtremities", {}, true)
+                  }
+                >
+                  清理前向极值
                 </Button>
                 <Button
                   kind="danger-soft"
@@ -1739,6 +1852,34 @@ function RoomDetail({
             )}
             <details className="raw">
               <summary>查看原始媒体 JSON</summary>
+              <JsonView value={data.data} />
+            </details>
+          </>
+        ) : tab === "extremities" ? (
+          <>
+            <div className="detail-grid">
+              <div>
+                <small>前向极值数量</small>
+                <strong className="num">
+                  {data.data.count ?? data.data.results?.length ?? 0}
+                </strong>
+              </div>
+              <div>
+                <small>操作</small>
+                <div>
+                  <Button
+                    kind="danger-soft"
+                    onClick={() =>
+                      action("清理房间前向极值", "deleteExtremities", {}, true)
+                    }
+                  >
+                    压缩清理前向极值
+                  </Button>
+                </div>
+              </div>
+            </div>
+            <details className="raw" open>
+              <summary>前向极值明细 JSON</summary>
               <JsonView value={data.data} />
             </details>
           </>

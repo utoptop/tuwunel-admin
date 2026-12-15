@@ -357,9 +357,11 @@
       "limit": 20,
       "search_term": "",
       "order_by": "joined_members",
-      "dir": "b"
+      "dir": "b",
+      "public_rooms": "",
+      "empty_rooms": ""
     },
-    "note": ""
+    "note": "支持按 public_rooms / empty_rooms 过滤及多种字段排序；支持 Matrix v1–v12 房间 ID。"
   },
   {
     "group": "房间",
@@ -381,7 +383,7 @@
       "block": true,
       "purge": true
     },
-    "note": "移出本地成员并清理本地存储，不会删除其他服务器的副本。"
+    "note": "同步移出本地成员并按 purge/block 清理本地存储与封禁（Tuwunel 忽略替换房间与 force_purge 字段，不会删除其他服务器副本）。"
   },
   {
     "group": "房间",
@@ -510,7 +512,7 @@
       "block": true,
       "purge": true
     },
-    "note": ""
+    "note": "后台异步删除房间并返回 delete_id，可在删除任务状态端点或任务中心查看结果。"
   },
   {
     "group": "房间",
@@ -545,15 +547,27 @@
   {
     "group": "房间",
     "id": "purgeHistory",
-    "label": "清理房间历史",
+    "label": "按时间清理房间历史",
     "method": "POST",
     "path": "/_synapse/admin/v1/purge_history/{room_id}",
     "query": {},
     "body": {
       "purge_up_to_ts": 0,
-      "delete_local_events": false
+      "delete_local_events": true
     },
-    "note": ""
+    "note": "后台异步删除截止时间之前的消息并保留所有房间状态事件；若该时间前无事件返回 404。"
+  },
+  {
+    "group": "房间",
+    "id": "purgeHistoryByEvent",
+    "label": "按事件 ID 清理房间历史",
+    "method": "POST",
+    "path": "/_synapse/admin/v1/purge_history/{room_id}/{event_id}",
+    "query": {},
+    "body": {
+      "delete_local_events": true
+    },
+    "note": "以指定 event_id 为边界异步删除其之前的历史消息，保留房间状态事件。"
   },
   {
     "group": "房间",

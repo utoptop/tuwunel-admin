@@ -154,17 +154,28 @@ async function fixture(t, extraConfig = () => "") {
     if (path === "/_synapse/admin/v1/rooms")
       return send({
         rooms: [
-          { room_id: "!named:test", name: "测试房间" },
-          { room_id: "!gone:test", name: null },
+          { room_id: "!named:test", name: "测试房间", version: "11" },
+          { room_id: "!gone:test", name: null, version: "11" },
+          { room_id: "!yB1w4A_UpperCaseV12", name: "V12 新版房间", version: "12" },
         ],
         total_rooms: 42,
         next_batch: 20,
       });
     if (path === "/_synapse/admin/v1/rooms/!named:test")
       return send({
+        room_id: "!named:test",
         name: "测试房间",
         avatar: "mxc://test/room",
         joined_members: 3,
+      });
+    if (path === "/_synapse/admin/v1/rooms/!yB1w4A_UpperCaseV12")
+      return send({
+        room_id: "!yB1w4A_UpperCaseV12",
+        name: "V12 新版房间",
+        version: "12",
+        public: false,
+        joined_members: 2,
+        joined_local_members: 2,
       });
     if (path === "/_synapse/admin/v1/rooms/!gone:test")
       return send({ error: "Room gone", errcode: "M_NOT_FOUND" }, 404);
@@ -845,4 +856,45 @@ test("room directory preserves pagination and retains rooms whose metadata is un
   const upstream = f.calls.find((c) => c.path === "/_synapse/admin/v1/rooms");
   assert.equal(upstream.query.search_term, "test");
   assert.equal(upstream.query.limit, "20");
+
+  // Empty search omits search_term (so Tuwunel does not hide unnamed rooms) and forwards filters.
+  f.calls.length = 0;
+  const filtered = await f.call("/rooms", "POST", {
+    from: 0,
+    search: "",
+    order_by: "joined_members",
+    dir: "b",
+    public_rooms: false,
+    empty_rooms: false,
+  });
+  assert.equal(filtered.status, 200);
+  const listCall = f.calls.find((c) => c.path === "/_synapse/admin/v1/rooms");
+  assert.equal("search_term" in listCall.query, false);
+  assert.equal(listCall.query.order_by, "joined_members");
+  assert.equal(listCall.query.dir, "b");
+  assert.equal(listCall.query.public_rooms, "false");
+  assert.equal(listCall.query.empty_rooms, "false");
+
+  // Exact Matrix v12 Room ID (with uppercase, no :server) resolves directly via /rooms/{id}.
+  f.calls.length = 0;
+  const v12Exact = await f.call("/rooms", "POST", {
+    from: 0,
+    search: "!yB1w4A_UpperCaseV12",
+  });
+  assert.equal(v12Exact.status, 200);
+  assert.equal(v12Exact.data.total_rooms, 1);
+  assert.equal(v12Exact.data.rooms[0].room_id, "!yB1w4A_UpperCaseV12");
+  assert.equal(v12Exact.data.rooms[0].version, "12");
+  assert.ok(
+    !f.calls.some((c) => c.path === "/_synapse/admin/v1/rooms"),
+  );
+
+  // Partial lowercase Matrix v12 Room ID prefix falls back to case-insensitive scan.
+  const v12Prefix = await f.call("/rooms", "POST", {
+    from: 0,
+    search: "!yb1w4a",
+  });
+  assert.equal(v12Prefix.status, 200);
+  assert.equal(v12Prefix.data.total_rooms, 1);
+  assert.equal(v12Prefix.data.rooms[0].room_id, "!yB1w4A_UpperCaseV12");
 });

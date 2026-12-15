@@ -201,19 +201,159 @@ pub async fn token_result(
 pub struct RoomsRequest {
     from: usize,
     search: String,
+    order_by: String,
+    dir: String,
+    public_rooms: Option<bool>,
+    empty_rooms: Option<bool>,
 }
+const ALLOWED_ROOM_ORDERS: &[&str] = &[
+    "name",
+    "canonical_alias",
+    "joined_members",
+    "joined_local_members",
+    "version",
+    "creator",
+    "encryption",
+    "federatable",
+    "public",
+    "join_rules",
+    "guest_access",
+    "history_visibility",
+    "state_events",
+];
 pub async fn rooms(
     State(state): State<AppState>,
     headers: HeaderMap,
     Payload(input): Payload<RoomsRequest>,
 ) -> Result<Json<Value>> {
     let (_, s) = auth(&state, &headers, true).await?;
-    let query = url::form_urlencoded::Serializer::new(String::new())
-        .append_pair("from", &input.from.to_string())
-        .append_pair("limit", "20")
-        .append_pair("search_term", &input.search)
-        .append_pair("order_by", "name")
-        .finish();
+    let trimmed = input.search.trim();
+
+    // Direct lookup & case-insensitive ID search for Room IDs (both Matrix v1–v11 and v12+).
+    // Upstream Tuwunel lowercases `search_term` before exact-comparing `room_id`, which fails
+    // on uppercase characters in standard & v12 base64url room IDs.
+    if trimmed.starts_with('!') && input.from == 0 {
+        if crate::history::valid_room_id(trimmed) {
+            if let Ok(details) = cached_room(&state, &s, trimmed).await {
+                let mut row = details;
+                if row.get("room_id").is_none() {
+                    row["room_id"] = json!(trimmed);
+                }
+                let matches_pub = input
+                    .public_rooms
+                    .is_none_or(|want| row["public"].as_bool() == Some(want));
+                let matches_empty = input
+                    .empty_rooms
+                    .is_none_or(|want| (row["joined_local_members"].as_u64() == Some(0)) == want);
+                if matches_pub && matches_empty {
+                    return Ok(Json(json!({
+                        "rooms": [row],
+                        "offset": 0,
+                        "total_rooms": 1,
+                    })));
+                }
+                return Ok(Json(json!({
+                    "rooms": [],
+                    "offset": 0,
+                    "total_rooms": 0,
+                })));
+            }
+        }
+        // Fallback for partial or differently-cased Room ID prefix search.
+        let needle = trimmed.to_lowercase();
+        let mut matched = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut cursor = 0usize;
+        for _ in 0..20 {
+            let page_query = {
+                let mut ser = url::form_urlencoded::Serializer::new(String::new());
+                ser.append_pair("from", &cursor.to_string())
+                    .append_pair("limit", "100");
+                if let Some(p) = input.public_rooms {
+                    ser.append_pair("public_rooms", if p { "true" } else { "false" });
+                }
+                if let Some(e) = input.empty_rooms {
+                    ser.append_pair("empty_rooms", if e { "true" } else { "false" });
+                }
+                ser.finish()
+            };
+            let page = s
+                .matrix
+                .request(
+                    &s.token,
+                    Method::GET,
+                    &format!("/_synapse/admin/v1/rooms?{page_query}"),
+                    None,
+                )
+                .await?;
+            let list = page["rooms"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                break;
+            }
+            for row in list {
+                let Some(id) = row["room_id"].as_str() else {
+                    continue;
+                };
+                if id.to_lowercase().contains(&needle) && seen_ids.insert(id.to_owned()) {
+                    matched.push(row);
+                    if matched.len() >= 20 {
+                        break;
+                    }
+                }
+            }
+            if matched.len() >= 20 {
+                break;
+            }
+            let Some(next) = page
+                .get("next_batch")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            else {
+                break;
+            };
+            if next as usize <= cursor {
+                break;
+            }
+            cursor = next as usize;
+        }
+        let enriched = enrich_room_avatars(&state, &s, matched).await?;
+        let total = enriched.len();
+        return Ok(Json(json!({
+            "rooms": enriched,
+            "offset": 0,
+            "total_rooms": total,
+        })));
+    }
+
+    let order_by = if ALLOWED_ROOM_ORDERS.contains(&input.order_by.as_str()) {
+        input.order_by.as_str()
+    } else {
+        "name"
+    };
+    let dir = match input.dir.as_str() {
+        "b" => Some("b"),
+        "f" => Some("f"),
+        _ => None,
+    };
+    let query = {
+        let mut ser = url::form_urlencoded::Serializer::new(String::new());
+        ser.append_pair("from", &input.from.to_string())
+            .append_pair("limit", "20")
+            .append_pair("order_by", order_by);
+        // Omit empty search_term so Tuwunel does not filter out unnamed rooms & DMs.
+        if !trimmed.is_empty() {
+            ser.append_pair("search_term", trimmed);
+        }
+        if let Some(d) = dir {
+            ser.append_pair("dir", d);
+        }
+        if let Some(p) = input.public_rooms {
+            ser.append_pair("public_rooms", if p { "true" } else { "false" });
+        }
+        if let Some(e) = input.empty_rooms {
+            ser.append_pair("empty_rooms", if e { "true" } else { "false" });
+        }
+        ser.finish()
+    };
     let mut data = s
         .matrix
         .request(
@@ -225,9 +365,19 @@ pub async fn rooms(
         .await?;
     let rows = data["rooms"]
         .as_array()
+        .cloned()
         .ok_or_else(|| AppError::new(502, "房间列表格式无效"))?;
+    let out = enrich_room_avatars(&state, &s, rows).await?;
+    data["rooms"] = json!(out);
+    Ok(Json(data))
+}
+async fn enrich_room_avatars(
+    state: &AppState,
+    s: &Session,
+    rows: Vec<Value>,
+) -> Result<Vec<Value>> {
     let mut tasks = tokio::task::JoinSet::new();
-    for (index, row) in rows.iter().cloned().enumerate() {
+    for (index, row) in rows.into_iter().enumerate() {
         let state = state.clone();
         let s = s.clone();
         tasks.spawn(async move {
@@ -250,6 +400,5 @@ pub async fn rooms(
         out.push(row.map_err(AppError::internal)?);
     }
     out.sort_by_key(|(i, _)| *i);
-    data["rooms"] = json!(out.into_iter().map(|(_, v)| v).collect::<Vec<_>>());
-    Ok(Json(data))
+    Ok(out.into_iter().map(|(_, v)| v).collect())
 }
