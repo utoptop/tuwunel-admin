@@ -21,7 +21,11 @@ use tokio::sync::OwnedMutexGuard;
 const MAX_EXPLICIT_ROOMS: usize = 500;
 const MAX_SERVER_ROOMS: usize = 50_000;
 const MAX_RECORDED_ERRORS: usize = 40;
-const MAX_SCAN_PAGES: usize = 5;
+mod apply;
+use apply::{Action, Outcome};
+pub mod cleanup;
+mod scan;
+use scan::{Kind, Selection, scan};
 const MAX_PREVIEW_ROOMS: usize = 20;
 
 fn local_server_name(actor: &str, origin: &str) -> String {
@@ -48,6 +52,13 @@ fn sender_is_local(sender: &str, local_server: &str) -> bool {
 #[derive(Default)]
 struct RoomInspection {
     inspected: bool,
+    targets: Vec<String>,
+    encrypted_skipped: u64,
+    already_redacted: u64,
+    redacted_ids: HashSet<String>,
+    purgeable: u64,
+    tail_eligible: bool,
+    fingerprint: String,
     boundary_event_id: Option<String>,
     all_before_cutoff: bool,
     create_ts: Option<u64>,
@@ -62,6 +73,14 @@ struct RoomInspection {
     state_events_before_cutoff: u64,
     out_of_order_ts: bool,
     reason: Option<String>,
+}
+
+impl RoomInspection {
+    fn expected_purge(&self, sync: bool) -> u64 {
+        // When the latest event is expired, a new redaction can serve
+        // as the exclusive boundary after verification.
+        self.purgeable + u64::from(sync && self.tail_eligible && !self.targets.is_empty())
+    }
 }
 
 async fn fetch_room_purge_history(
@@ -111,250 +130,29 @@ async fn fetch_room_purge_history(
     rows.into_iter().take(8).map(|(_, v)| v).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn inspect_room_for_cutoff(
     matrix: &Matrix,
     token: &str,
-    room_id: &str,
+    room: &str,
     cutoff: u64,
-    delete_local_events: bool,
-    local_server: &str,
-    fetch_newest: bool,
+    delete_local: bool,
+    server: &str,
     timeout: Option<u64>,
 ) -> RoomInspection {
-    let mut out = RoomInspection::default();
-    let mut from: Option<String> = None;
-    let mut seen_tokens = HashSet::new();
-    let mut last_seen_event_id: Option<String> = None;
-    let mut last_seen_ts: Option<u64> = None;
-    let mut last_seen_was_eligible = false;
-    let mut exhausted = false;
-    let mut post_cutoff_events = 0usize;
-
-    for page_idx in 0..MAX_SCAN_PAGES {
-        let path = match &from {
-            Some(tok) => format!(
-                "/_synapse/admin/v1/rooms/{}/messages?dir=f&limit=100&from={}",
-                encode(room_id),
-                encode(tok)
-            ),
-            None => format!(
-                "/_synapse/admin/v1/rooms/{}/messages?dir=f&limit=100",
-                encode(room_id)
-            ),
-        };
-        let Ok(resp) = matrix
-            .request_with_timeout(token, Method::GET, &path, None, timeout)
-            .await
-        else {
-            return if page_idx == 0 {
-                RoomInspection::default()
-            } else {
-                out
-            };
-        };
-        let Some(chunk) = resp.get("chunk").and_then(Value::as_array) else {
-            return if page_idx == 0 {
-                RoomInspection::default()
-            } else {
-                out
-            };
-        };
-        out.inspected = true;
-        if chunk.is_empty() {
-            exhausted = true;
-            break;
-        }
-        for ev in chunk {
-            let ts = ev.get("origin_server_ts").and_then(Value::as_u64);
-            let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
-            let is_state = ev.get("state_key").is_some();
-            let sender = ev.get("sender").and_then(Value::as_str).unwrap_or("");
-            let ev_id = ev
-                .get("event_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-
-            if ev_type == "m.room.create" && is_state {
-                if out.create_ts.is_none() {
-                    out.create_ts = ts;
-                }
-                if let Some(content) = ev.get("content") {
-                    if out.room_version.is_none() {
-                        out.room_version = content
-                            .get("room_version")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                    }
-                    if out.predecessor_room_id.is_none() {
-                        out.predecessor_room_id = content
-                            .get("predecessor")
-                            .and_then(|p| p.get("room_id"))
-                            .and_then(Value::as_str)
-                            .filter(|id| valid_room_id(id))
-                            .map(str::to_owned);
-                    }
-                }
-            }
-
-            if !is_state {
-                if out.oldest_message_ts.is_none() {
-                    out.oldest_message_ts = ts;
-                }
-                if out.oldest_messages.len() < 3
-                    && let Some(t) = ts
-                {
-                    out.oldest_messages.push(json!({
-                        "ts": t,
-                        "type": ev_type,
-                        "sender": sender,
-                        "expired": t < cutoff,
-                    }));
-                }
-            }
-
-            if let Some(t) = ts {
-                last_seen_ts = Some(t);
-                last_seen_event_id = ev_id.clone();
-                if t >= cutoff {
-                    if out.boundary_event_id.is_none() {
-                        out.boundary_event_id = ev_id;
-                    }
-                    post_cutoff_events += 1;
-                    // Keep scanning the rest of this page (up to 40 events past cutoff) so any
-                    // slightly out-of-order timestamp event after an early state/skewed event
-                    // is still caught and included before the purge boundary.
-                    if post_cutoff_events >= 40 && out.oldest_messages.len() >= 3 {
-                        break;
-                    }
-                    continue;
-                }
-                // Found an event strictly older than cutoff.
-                if out.boundary_event_id.is_some() {
-                    // Out-of-order timestamp detected: advance boundary past this older event.
-                    out.out_of_order_ts = true;
-                    out.boundary_event_id = None;
-                    post_cutoff_events = 0;
-                }
-                if is_state {
-                    out.state_events_before_cutoff += 1;
-                    last_seen_was_eligible = false;
-                } else if !delete_local_events && sender_is_local(sender, local_server) {
-                    out.skipped_local_messages += 1;
-                    last_seen_was_eligible = false;
-                } else {
-                    out.eligible_messages += 1;
-                    last_seen_was_eligible = true;
-                }
-            }
-        }
-        if out.boundary_event_id.is_some() {
-            break;
-        }
-        let next = resp
-            .get("end")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let Some(next) = next else {
-            exhausted = true;
-            break;
-        };
-        if !seen_tokens.insert(next.clone()) {
-            exhausted = true;
-            break;
-        }
-        from = Some(next);
-    }
-
-    if out.boundary_event_id.is_none() {
-        if exhausted {
-            out.all_before_cutoff = true;
-            out.newest_event_ts = last_seen_ts;
-            if last_seen_was_eligible {
-                // Tuwunel's purge_history deletes strictly before the boundary event and preserves
-                // forward extremities, so the very latest event in the room remains.
-                out.eligible_messages = out.eligible_messages.saturating_sub(1);
-            }
-            out.boundary_event_id = last_seen_event_id;
-        } else {
-            out.eligible_truncated = true;
-            let ts_path = format!(
-                "/_synapse/admin/v1/rooms/{}/timestamp_to_event?ts={cutoff}&dir=f",
-                encode(room_id)
-            );
-            if let Ok(ts_resp) = matrix
-                .request_with_timeout(token, Method::GET, &ts_path, None, timeout)
-                .await
-                && let Some(ev_id) = ts_resp.get("event_id").and_then(Value::as_str)
-            {
-                let ev_ts = ts_resp.get("origin_server_ts").and_then(Value::as_u64);
-                out.boundary_event_id = Some(ev_id.to_owned());
-                if ev_ts.is_some_and(|t| t < cutoff) {
-                    out.all_before_cutoff = true;
-                    out.newest_event_ts = ev_ts;
-                }
-            }
-        }
-    }
-
-    if fetch_newest && out.newest_event_ts.is_none() {
-        let latest_path = format!(
-            "/_synapse/admin/v1/rooms/{}/messages?dir=b&limit=1",
-            encode(room_id)
-        );
-        if let Ok(latest) = matrix
-            .request_with_timeout(token, Method::GET, &latest_path, None, timeout)
-            .await
-            && let Some(ev) = latest
-                .get("chunk")
-                .and_then(Value::as_array)
-                .and_then(|c| c.first())
-        {
-            out.newest_event_ts = ev.get("origin_server_ts").and_then(Value::as_u64);
-            if out.oldest_message_ts.is_none() && ev.get("state_key").is_none() {
-                out.oldest_message_ts = out.newest_event_ts;
-            }
-        }
-    }
-
-    out.reason = Some(if out.eligible_messages > 0 {
-        if out.eligible_truncated {
-            format!(
-                "已检测到 {}+ 条早于截止时间的可清理聊天消息（将按精确事件边界执行清理）",
-                out.eligible_messages
-            )
-        } else if out.all_before_cutoff {
-            format!(
-                "可清理 {} 条历史消息（另保留 {} 条房间状态事件及最后 1 条最新极值事件）",
-                out.eligible_messages, out.state_events_before_cutoff
-            )
-        } else {
-            format!(
-                "检测到 {} 条早于截止时间的可清理聊天消息",
-                out.eligible_messages
-            )
-        }
-    } else if out.skipped_local_messages > 0 {
-        format!(
-            "截止时间前有 {} 条本地用户消息，但未开启「同时删除本地用户发送的消息」",
-            out.skipped_local_messages
-        )
-    } else if out.all_before_cutoff && last_seen_was_eligible {
-        "截止时间前仅剩最后 1 条消息（Tuwunel 需保留房间最新极值事件以维持时间线完整）".into()
-    } else if out.oldest_message_ts.is_some_and(|t| t >= cutoff) {
-        "服务端当前最早的普通聊天消息晚于截止时间，90 天前（截止时间前）已无普通聊天消息（若客户端仍可见，请清除客户端缓存或检查是否由旧房间升级而来）"
-            .into()
-    } else if out.state_events_before_cutoff > 0 {
-        format!(
-            "截止时间前仅有 {} 条房间状态事件（建房/成员/权限/加密配置），无普通聊天消息可清理",
-            out.state_events_before_cutoff
-        )
-    } else {
-        "房间内暂无早于截止时间的普通聊天消息".into()
-    });
-
-    out
+    let sel = Selection {
+        kind: Kind::Time,
+        cutoff,
+        event_id: None,
+        delete_local,
+        server,
+    };
+    scan(matrix, token, room, &sel, timeout)
+        .await
+        .unwrap_or_else(|e| RoomInspection {
+            reason: Some(format!("无法完整读取时间线，已阻止清理。{}", e.message)),
+            eligible_truncated: true,
+            ..Default::default()
+        })
 }
 
 pub async fn preview(
@@ -406,6 +204,7 @@ pub async fn preview(
     }
 
     let mut total_eligible = 0u64;
+    let mut total_purgeable = 0u64;
     let mut any_truncated = false;
     let mut rooms_out = Vec::with_capacity(sample_targets.len());
     for room_id in &sample_targets {
@@ -416,7 +215,6 @@ pub async fn preview(
             cutoff,
             settings.delete_local_events,
             &local_server,
-            true,
             req_timeout,
         )
         .await;
@@ -460,7 +258,6 @@ pub async fn preview(
                 cutoff,
                 settings.delete_local_events,
                 &local_server,
-                true,
                 req_timeout,
             )
             .await;
@@ -481,6 +278,7 @@ pub async fn preview(
         }
 
         total_eligible = total_eligible.saturating_add(insp.eligible_messages);
+        total_purgeable += insp.expected_purge(settings.sync_redactions);
         if insp.eligible_truncated {
             any_truncated = true;
         }
@@ -496,6 +294,8 @@ pub async fn preview(
             "oldestMessages": insp.oldest_messages,
             "newestEventTs": insp.newest_event_ts,
             "eligibleMessages": insp.eligible_messages,
+            "purgeableEvents": insp.expected_purge(settings.sync_redactions),
+            "alreadyRedacted": insp.already_redacted,
             "eligibleTruncated": insp.eligible_truncated,
             "skippedLocalMessages": insp.skipped_local_messages,
             "stateEventsBeforeCutoff": insp.state_events_before_cutoff,
@@ -512,11 +312,13 @@ pub async fn preview(
         "cutoffTs": cutoff,
         "retentionDays": settings.retention_days,
         "deleteLocalEvents": settings.delete_local_events,
+        "syncRedactions":settings.sync_redactions,
         "totalTargetRooms": total_target_rooms,
         "excludedRooms": excluded_rooms,
         "inspectedRooms": rooms_out.len(),
         "truncatedRooms": truncated_rooms,
         "totalEligibleMessages": total_eligible,
+        "totalPurgeableEvents":total_purgeable,
         "anyEligibleTruncated": any_truncated,
         "rooms": rooms_out,
     }))
@@ -557,6 +359,9 @@ pub struct HistorySettings {
     pub rooms: Vec<String>,
     #[serde(default = "default_true")]
     pub delete_local_events: bool,
+    // Older persisted schedules only authorized a local purge.
+    #[serde(default)]
+    pub sync_redactions: bool,
 }
 
 impl Default for HistorySettings {
@@ -568,6 +373,7 @@ impl Default for HistorySettings {
             scope: RoomScope::All,
             rooms: Vec::new(),
             delete_local_events: true,
+            sync_redactions: true,
         }
     }
 }
@@ -901,7 +707,6 @@ async fn execute(
         if let Some(owner) = &auth.owner {
             actor_name = owner.clone();
         }
-        let sweep_timeout = Some(state.config.limits.sweep_timeout_seconds);
         let req_timeout = Some(state.config.limits.request_timeout_seconds.max(60));
 
         set_stage(
@@ -948,7 +753,9 @@ async fn execute(
         let mut processed = 0usize;
         let mut purged_rooms = 0usize;
         let mut purged_events = 0u64;
-        let mut known_any = false;
+        let mut counts_known = true;
+        let mut redactions = 0u64;
+        let mut redacted_rooms = 0usize;
         let mut skipped_rooms = 0usize;
         let mut failed_rooms = 0usize;
         counts = json!({
@@ -993,206 +800,90 @@ async fn execute(
             )
             .await;
 
-            // Inspect room timeline directly via /messages so we can use an exact exclusive
-            // event boundary (`purge_up_to_event_id`) rather than relying solely on Tuwunel's
-            // timestamp index (`purge_up_to_ts`), which has an off-by-one boundary and can miss
-            // events if `roomid_tscount_pducount` is incomplete.
-            let insp = inspect_room_for_cutoff(
-                &matrix,
-                &auth.token,
-                room_id,
+            let sel = Selection {
+                kind: Kind::Time,
                 cutoff,
-                policy.settings.delete_local_events,
-                &local_server,
-                total_rooms <= MAX_PREVIEW_ROOMS,
-                req_timeout,
-            )
-            .await;
-
-            let purge_path = format!("/_synapse/admin/v1/purge_history/{}", encode(room_id));
-            let item_status;
-            let item_purged: Option<u64>;
-            let mut item_error: Option<String> = None;
-            let mut item_reason: Option<String> = insp.reason.clone();
-            let purge_mode: &'static str;
-
-            if insp.inspected && insp.eligible_messages == 0 && !insp.eligible_truncated {
-                known_any = true;
-                skipped_rooms += 1;
-                item_status = "no_events";
-                item_purged = Some(0);
-                purge_mode = "precheck_skip";
-            } else {
-                let body = if let Some(ev_id) = &insp.boundary_event_id {
-                    purge_mode = "event_boundary";
-                    json!({
-                        "purge_up_to_event_id": ev_id,
-                        "delete_local_events": policy.settings.delete_local_events,
-                    })
-                } else {
-                    purge_mode = "timestamp";
-                    json!({
-                        "purge_up_to_ts": cutoff,
-                        "delete_local_events": policy.settings.delete_local_events,
-                    })
-                };
-
-                match matrix
-                    .request_with_timeout(
-                        &auth.token,
-                        Method::POST,
-                        &purge_path,
-                        Some(&body),
-                        req_timeout,
-                    )
-                    .await
-                {
-                    Ok(resp) => {
-                        if let Some(purge_id) = resp.get("purge_id").and_then(Value::as_str) {
-                            let purge_id = purge_id.to_owned();
-                            let status_path = format!(
-                                "/_synapse/admin/v1/purge_history_status/{}",
-                                encode(&purge_id)
-                            );
-                            let deadline = tokio::time::Instant::now()
-                                + Duration::from_secs(sweep_timeout.unwrap_or(600));
-                            loop {
-                                match matrix
-                                    .request_with_timeout(
-                                        &auth.token,
-                                        Method::GET,
-                                        &status_path,
-                                        None,
-                                        req_timeout,
-                                    )
-                                    .await
-                                {
-                                    Ok(st) => match st.get("status").and_then(Value::as_str) {
-                                        Some("complete") => {
-                                            if let Some(n) = fetch_room_purged_count(
-                                                &matrix,
-                                                &auth.token,
-                                                room_id,
-                                                &purge_id,
-                                                req_timeout,
-                                            )
-                                            .await
-                                            {
-                                                known_any = true;
-                                                purged_events = purged_events.saturating_add(n);
-                                                item_purged = Some(n);
-                                                if n > 0 {
-                                                    purged_rooms += 1;
-                                                    item_status = "purged";
-                                                    item_reason = Some(format!(
-                                                        "已从服务端物理清除 {n} 条过期消息"
-                                                    ));
-                                                } else {
-                                                    skipped_rooms += 1;
-                                                    item_status = "no_events";
-                                                    if item_reason.is_none() {
-                                                        item_reason = Some(
-                                                            "截止时间前实际删除 0 条聊天消息（可能仅剩房间状态事件或消息均在保留期内）"
-                                                                .into(),
-                                                        );
-                                                    }
-                                                }
-                                            } else {
-                                                purged_rooms += 1;
-                                                item_status = "purged";
-                                                item_purged = None;
-                                            }
-                                            break;
-                                        }
-                                        Some("failed") => {
-                                            failed_rooms += 1;
-                                            item_status = "failed";
-                                            item_purged = Some(0);
-                                            let msg = st
-                                                .get("error")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("历史清理任务失败")
-                                                .to_owned();
-                                            item_error = Some(msg.clone());
-                                            if errors.len() < MAX_RECORDED_ERRORS {
-                                                errors.push(json!({
-                                                    "roomId": room_id,
-                                                    "roomName": room_name,
-                                                    "error": msg,
-                                                }));
-                                            }
-                                            break;
-                                        }
-                                        _ => {
-                                            if tokio::time::Instant::now() >= deadline {
-                                                failed_rooms += 1;
-                                                item_status = "failed";
-                                                item_purged = Some(0);
-                                                let msg = "等待房间历史清理完成超时".to_owned();
-                                                item_error = Some(msg.clone());
-                                                if errors.len() < MAX_RECORDED_ERRORS {
-                                                    errors.push(json!({
-                                                        "roomId": room_id,
-                                                        "roomName": room_name,
-                                                        "error": msg,
-                                                    }));
-                                                }
-                                                break;
-                                            }
-                                            tokio::time::sleep(Duration::from_millis(350)).await;
-                                        }
-                                    },
-                                    Err(err) if err.status == StatusCode::UNAUTHORIZED => {
-                                        return Err(err);
-                                    }
-                                    Err(err) => {
-                                        failed_rooms += 1;
-                                        item_status = "failed";
-                                        item_purged = Some(0);
-                                        item_error = Some(err.message.clone());
-                                        if errors.len() < MAX_RECORDED_ERRORS {
-                                            errors.push(json!({
-                                                "roomId": room_id,
-                                                "roomName": room_name,
-                                                "error": err.message,
-                                            }));
-                                        }
-                                        break;
-                                    }
+                event_id: None,
+                delete_local: policy.settings.delete_local_events,
+                server: &local_server,
+            };
+            let mut insp = RoomInspection::default();
+            let mut sent = 0;
+            let sync = policy.settings.sync_redactions;
+            let result = match scan(&matrix, &auth.token, room_id, &sel, req_timeout).await {
+                Err(e) => Err(e),
+                Ok(plan) => {
+                    insp = plan;
+                    let action = Action {
+                        state: &state,
+                        matrix: &matrix,
+                        room: room_id,
+                        sel: &sel,
+                        plan: &insp,
+                        sync,
+                        timeout: req_timeout,
+                    };
+                    let matched = insp.targets.len();
+                    let state_ref = &state;
+                    let origin_ref = &origin;
+                    action
+                        .perform(&mut auth, |n, stage| {
+                            sent = n;
+                            counts["redactedEvents"] = json!(redactions + n);
+                            let update = if n.is_multiple_of(10) || n == matched as u64 {
+                                let item = json!({
+                                    "roomId":room_id, "roomName":room_name, "status":"running",
+                                    "redactedEvents":n, "matched":matched, "at":room_start
+                                });
+                                let message = format!("{stage} · {n}/{matched} · {display_room}");
+                                Some((message, build_live(&counts, Some(item), &live_items)))
+                            } else {
+                                None
+                            };
+                            async move {
+                                if let Some((message, info)) = update {
+                                    set_stage(state_ref, origin_ref, &message, &info).await;
                                 }
                             }
-                        } else {
-                            purged_rooms += 1;
-                            item_status = "purged";
-                            item_purged = None;
-                        }
-                    }
-                    Err(err) if err.status == StatusCode::NOT_FOUND => {
-                        // Tuwunel returns 404 M_NOT_FOUND when a room has no events older than cutoff.
-                        skipped_rooms += 1;
-                        item_status = "no_events";
-                        item_purged = Some(0);
-                        if item_reason.is_none() {
-                            item_reason = Some("房间在截止时间之前无任何事件".into());
-                        }
-                    }
-                    Err(err) if err.status == StatusCode::UNAUTHORIZED => return Err(err),
-                    Err(err) => {
-                        failed_rooms += 1;
-                        item_status = "failed";
-                        item_purged = Some(0);
-                        item_error = Some(err.message.clone());
-                        if errors.len() < MAX_RECORDED_ERRORS {
-                            errors.push(json!({
-                                "roomId": room_id,
-                                "roomName": room_name,
-                                "error": err.message,
-                            }));
-                        }
-                    }
+                        })
+                        .await
                 }
+            };
+            redactions += sent;
+            if sent > 0 {
+                redacted_rooms += 1;
             }
-
+            let purge_mode = if sync {
+                "redact_then_purge"
+            } else {
+                "event_boundary"
+            };
+            let mut item_error = None;
+            let mut item_reason = insp.reason.clone();
+            let (item_status, item_purged) = match result {
+                Ok(Outcome::Purged(n)) if n != Some(0) => {
+                    purged_rooms += 1;
+                    counts_known &= n.is_some();
+                    purged_events += n.unwrap_or_default();
+                    ("purged", n)
+                }
+                Ok(_) if sent > 0 => ("redacted", Some(0)),
+                Ok(_) => {
+                    skipped_rooms += 1;
+                    ("no_events", Some(0))
+                }
+                Err(e) if e.status == StatusCode::UNAUTHORIZED => return Err(e),
+                Err(e) => {
+                    failed_rooms += 1;
+                    if errors.len() < MAX_RECORDED_ERRORS {
+                        errors
+                            .push(json!({"roomId":room_id,"roomName":room_name,"error":e.message}));
+                    }
+                    item_error = Some(e.message);
+                    item_reason = None;
+                    ("failed", None)
+                }
+            };
             processed += 1;
             let room_dur = now().saturating_sub(room_start);
             let detail_entry = json!({
@@ -1201,6 +892,10 @@ async fn execute(
                 "status": item_status,
                 "purgedEvents": item_purged,
                 "purgeMode": purge_mode,
+                "redactedEvents":sent,
+                "matched":insp.targets.len(),
+                "alreadyRedacted":insp.already_redacted,
+                "outOfOrderTs":insp.out_of_order_ts,
                 "predecessorRoomId": insp.predecessor_room_id,
                 "oldestMessageTs": insp.oldest_message_ts,
                 "newestEventTs": insp.newest_event_ts,
@@ -1228,7 +923,9 @@ async fn execute(
                 "percent": percent,
                 "purgedRooms": purged_rooms,
                 "purgedEvents": purged_events,
-                "eventsCountKnown": known_any,
+                "eventsCountKnown": counts_known,
+                "redactedEvents":redactions,
+                "redactedRooms":redacted_rooms,
                 "skippedRooms": skipped_rooms,
                 "excludedRooms": excluded_rooms,
                 "failedRooms": failed_rooms,
@@ -1237,7 +934,7 @@ async fn execute(
                 &state,
                 &origin,
                 &format!(
-                    "已扫描 {processed}/{total_rooms} 个房间（{percent}%）· 已删除 {purged_events} 条消息"
+                    "已扫描 {processed}/{total_rooms} 个房间（{percent}%）· 已提交撤回 {redactions} 条 · 本机清理 {purged_events} 条"
                 ),
                 &build_live(&counts, None, &live_items),
             )
@@ -1260,7 +957,6 @@ async fn execute(
         }
     };
     state.history_cancel.lock().await.remove(&origin);
-    state.history_runtime.lock().await.remove(&origin);
 
     let failed_rooms = counts["failedRooms"].as_u64().unwrap_or(0);
     let purged_rooms = counts["purgedRooms"].as_u64().unwrap_or(0);
@@ -1276,13 +972,13 @@ async fn execute(
         Ok(()) if failed_rooms == 0 => {
             let mut parts = if events_known {
                 vec![
-                    format!("删除 {purged_events} 条消息（{purged_rooms} 个房间）"),
-                    format!("无过期消息跳过 {skipped_rooms} 个"),
+                    format!("本机清理 {purged_events} 条事件（{purged_rooms} 个房间）"),
+                    format!("跳过 {skipped_rooms} 个"),
                 ]
             } else {
                 vec![
                     format!("清理 {purged_rooms} 个房间"),
-                    format!("无过期跳过 {skipped_rooms} 个"),
+                    format!("跳过 {skipped_rooms} 个"),
                 ]
             };
             if excluded_rooms > 0 {
@@ -1305,7 +1001,7 @@ async fn execute(
         }
         Ok(()) => {
             let msg = format!(
-                "部分房间清理失败：成功 {purged_rooms} · 跳过 {skipped_rooms} · 失败 {failed_rooms}"
+                "本机清理 {purged_rooms} 个房间 · 跳过 {skipped_rooms} 个 · 失败 {failed_rooms} 个"
             );
             let detail = format!("{msg}（耗时 {:.1}s）", duration_ms as f64 / 1000.0);
             (
@@ -1342,6 +1038,12 @@ async fn execute(
         }
     };
 
+    let mut last_result = last_result;
+    last_result["syncRedactions"] = json!(policy.settings.sync_redactions);
+    let audit_detail_text = format!(
+        "已提交撤回 {} 条 · {audit_detail_text}",
+        counts["redactedEvents"].as_u64().unwrap_or_default()
+    );
     let mut history_entry = last_result.clone();
     history_entry["at"] = json!(started);
     policy.history.insert(0, history_entry);
@@ -1350,6 +1052,7 @@ async fn execute(
     policy.last_run = Some(started);
     policy.next_run = now() + policy.settings.interval_hours * 3_600_000;
     let sweep_timeout = state.config.limits.sweep_timeout_seconds;
+    let runtime_origin = origin.clone();
     let response = store::access(&state.store, true, move |s| {
         let media_policy = s.data.policies.get(&origin).cloned();
         let response = public(
@@ -1370,8 +1073,9 @@ async fn execute(
         s.data.history_policies.insert(origin, policy);
         Ok(response)
     })
-    .await?;
-    Ok(response)
+    .await;
+    state.history_runtime.lock().await.remove(&runtime_origin);
+    response
 }
 
 pub async fn cancel(state: &AppState, origin: &str, actor: &str) -> Result<Value> {
@@ -1489,6 +1193,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn existing_local_schedules_do_not_gain_federated_writes_on_upgrade() {
+        let old: HistoryPolicy =
+            serde_json::from_value(json!({"homeserver":"https://test","enabled":true})).unwrap();
+        assert!(!old.settings.sync_redactions);
+        assert!(HistorySettings::default().sync_redactions);
+    }
+
+    #[test]
     fn history_settings_validate_scopes_and_room_ids() {
         let mut s = HistorySettings {
             enabled: true,
@@ -1501,6 +1213,7 @@ mod tests {
                 "!yB1w4A_XkL9mN2pQrStUvWxYz0123456789-AbCdEf".into(),
             ],
             delete_local_events: true,
+            sync_redactions: true,
         };
         s.normalize_and_validate().unwrap();
         assert_eq!(

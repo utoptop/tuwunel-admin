@@ -1,0 +1,277 @@
+//! One-off room jobs share the policy execution lock, but never overwrite
+//! the scheduled policy, its history, or its execution credentials.
+use super::*;
+use crate::{
+    app::{Payload, Session, audit_detail, auth},
+    policy::BackgroundAuth,
+};
+use axum::{Json, extract::State, http::HeaderMap};
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+
+pub struct Job {
+    pub(crate) data: Value,
+    cancel: watch::Sender<bool>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Request {
+    room_id: String,
+    kind: Kind,
+    before_ts: Option<u64>,
+    event_id: Option<String>,
+    delete_local_events: bool,
+    #[serde(skip_serializing)]
+    preview_at: Option<u64>,
+    #[serde(skip_serializing)]
+    plan_id: Option<String>,
+    #[serde(skip_serializing)]
+    confirm_room: Option<String>,
+}
+
+impl Request {
+    fn select<'a>(&'a self, server: &'a str) -> Result<Selection<'a>> {
+        if !valid_room_id(&self.room_id)
+            || self.before_ts.is_some_and(|t| t == 0 || t > now())
+            || match self.kind {
+                Kind::Event => {
+                    self.before_ts.is_some()
+                        || !self.event_id.as_deref().is_some_and(scan::valid_event_id)
+                }
+                Kind::Time => self.before_ts.is_none() || self.event_id.is_some(),
+                Kind::Media => self.event_id.is_some(),
+            }
+        {
+            return Err(AppError::new(
+                400,
+                "请提供有效的房间 ID 和清理范围，截止时间不得晚于当前时间",
+            ));
+        }
+        Ok(Selection {
+            kind: self.kind.clone(),
+            cutoff: self.before_ts.unwrap_or(u64::MAX),
+            event_id: self.event_id.as_deref(),
+            delete_local: self.delete_local_events,
+            server,
+        })
+    }
+
+    fn hash(&self, session: &str, ts: u64, plan: &RoomInspection) -> String {
+        let mut digest = Sha256::new();
+        digest.update(session.as_bytes());
+        digest.update(ts.to_be_bytes());
+        digest.update(serde_json::to_vec(self).expect("serializable room request"));
+        digest.update(plan.fingerprint.as_bytes());
+        if let Some(boundary) = &plan.boundary_event_id {
+            digest.update(boundary.as_bytes());
+        }
+        for target in &plan.targets {
+            digest.update([0]);
+            digest.update(target.as_bytes());
+        }
+        format!("{:x}", digest.finalize())
+    }
+
+    async fn inspect(&self, state: &AppState, session: &Session) -> Result<RoomInspection> {
+        let server = local_server_name(&session.user_id, &session.matrix.origin);
+        scan(
+            &session.matrix,
+            &session.token,
+            &self.room_id,
+            &self.select(&server)?,
+            Some(state.config.limits.request_timeout_seconds.max(60)),
+        )
+        .await
+    }
+}
+
+pub async fn preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Payload(input): Payload<Request>,
+) -> Result<Json<Value>> {
+    let (sid, s) = auth(&state, &headers, true).await?;
+    let plan = input.inspect(&state, &s).await?;
+    let ts = now();
+    Ok(Json(json!({
+        "roomId":input.room_id,"kind":input.kind,"previewAt":ts,"planId":input.hash(&sid,ts,&plan),
+        "matched":plan.targets.len(),"encryptedSkipped":plan.encrypted_skipped,
+        "alreadyRedacted":plan.already_redacted,"skippedLocal":plan.skipped_local_messages,
+        "purgeableEvents":plan.expected_purge(true),"outOfOrderTs":plan.out_of_order_ts
+    })))
+}
+
+pub async fn run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Payload(input): Payload<Request>,
+) -> Result<Json<Value>> {
+    let (sid, s) = auth(&state, &headers, true).await?;
+    if input.confirm_room.as_ref() != Some(&input.room_id) || input.plan_id.is_none() {
+        return Err(AppError::new(400, "请先预览并输入完整的房间 ID 确认清理"));
+    }
+    let origin = s.matrix.origin.clone();
+    let guard = state
+        .history_lock(&origin)
+        .await
+        .try_lock_owned()
+        .map_err(|_| AppError::new(409, "已有房间清理或消息保留策略正在执行"))?;
+    let ts = input.preview_at.unwrap_or_default();
+    if now().saturating_sub(ts) > 600_000 {
+        return Err(AppError::new(409, "预览已过期，请重新预览"));
+    }
+    let plan = input.inspect(&state, &s).await?;
+    let checked_at = now();
+    if ts > checked_at
+        || checked_at.saturating_sub(ts) > 600_000
+        || input.plan_id.as_deref() != Some(&input.hash(&sid, ts, &plan))
+    {
+        return Err(AppError::new(409, "预览已过期或清理范围已变化，请重新预览"));
+    }
+    if plan.targets.is_empty() && plan.purgeable == 0 {
+        return Err(AppError::new(400, "没有符合条件的消息"));
+    }
+    let (tx, mut rx) = watch::channel(false);
+    let data = json!({"roomId":input.room_id,"kind":input.kind,"jobId":input.plan_id,
+        "running":true,"startedAt":now(),"matched":plan.targets.len(),"redactedEvents":0,
+        "encryptedSkipped":plan.encrypted_skipped,"stage":"正在启动"});
+    audit_detail(
+        &state,
+        &s,
+        "开始房间消息清理",
+        &input.room_id,
+        "success",
+        &format!(
+            "待撤回 {} 条，跳过密文 {} 条",
+            plan.targets.len(),
+            plan.encrypted_skipped
+        ),
+    )
+    .await?;
+    {
+        let mut jobs = state.room_cleanup.lock().await;
+        if jobs.len() >= 128 && !jobs.contains_key(&origin) {
+            jobs.retain(|_, j| j.data["running"] == true);
+            if jobs.len() >= 128 {
+                return Err(AppError::new(429, "同时运行的任务过多"));
+            }
+        }
+        jobs.insert(
+            origin.clone(),
+            Job {
+                data: data.clone(),
+                cancel: tx,
+            },
+        );
+    }
+    tokio::spawn(async move {
+        let _guard = guard;
+        let mut credentials = BackgroundAuth {
+            token: s.token.clone(),
+            owner: Some(s.user_id.clone()),
+            oauth: None,
+            credential_type: "session",
+        };
+        let server = local_server_name(&s.user_id, &origin);
+        let sel = Selection {
+            kind: input.kind.clone(),
+            cutoff: input.before_ts.unwrap_or(u64::MAX),
+            event_id: input.event_id.as_deref(),
+            delete_local: input.delete_local_events,
+            server: &server,
+        };
+        let action = Action {
+            state: &state,
+            matrix: &s.matrix,
+            room: &input.room_id,
+            sel: &sel,
+            plan: &plan,
+            sync: true,
+            timeout: Some(state.config.limits.request_timeout_seconds.max(60)),
+        };
+        let state_ref = &state;
+        let origin_ref = &origin;
+        let mut done = 0;
+        let result = tokio::select! {
+            biased;
+            _ = rx.changed() => Err(AppError::new(409,
+                "已停止，已发送的撤回和已提交的服务器任务无法取消")),
+            res = action.perform(&mut credentials, |n, stage| {
+                done = n;
+                async move {
+                    if let Some(job) = state_ref.room_cleanup.lock().await.get_mut(origin_ref) {
+                        job.data["redactedEvents"] = json!(n);
+                        job.data["stage"] = json!(stage);
+                    }
+                }
+            }) => res
+        };
+        let (ok, purged, error) = match result {
+            Ok(Outcome::Purged(n)) => (true, n, None),
+            Ok(_) => (true, Some(0), None),
+            Err(e) => (false, None, Some(e.message)),
+        };
+        let detail = format!(
+            "已提交撤回 {done} 条，本机清理 {} 条。{}",
+            purged
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "未知".into()),
+            error.as_deref().unwrap_or("")
+        );
+        let label = if input.kind == Kind::Media {
+            "清理房间媒体消息"
+        } else {
+            "清理房间历史消息"
+        };
+        let _ = audit_detail(
+            &state,
+            &s,
+            label,
+            &input.room_id,
+            if ok { "success" } else { "failed" },
+            &detail,
+        )
+        .await;
+        if let Some(job) = state.room_cleanup.lock().await.get_mut(&origin) {
+            job.data["running"] = json!(false);
+            job.data["ok"] = json!(ok);
+            job.data["stage"] = json!(if ok { "已完成" } else { "未完成" });
+            job.data["purgedEvents"] = json!(purged);
+            job.data["error"] = json!(error);
+            job.data["finishedAt"] = json!(now());
+        }
+    });
+    Ok(Json(data))
+}
+
+pub async fn status(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, false).await?;
+    Ok(Json(
+        state
+            .room_cleanup
+            .lock()
+            .await
+            .get(&s.matrix.origin)
+            .map(|j| j.data.clone())
+            .unwrap_or(Value::Null),
+    ))
+}
+
+pub async fn cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Payload(input): Payload<Value>,
+) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, true).await?;
+    let tx = state
+        .room_cleanup
+        .lock()
+        .await
+        .get(&s.matrix.origin)
+        .filter(|j| j.data["running"] == true && j.data["jobId"] == input["jobId"])
+        .map(|j| j.cancel.clone())
+        .ok_or_else(|| AppError::new(409, "指定的房间清理任务未在运行"))?;
+    let _ = tx.send(true);
+    Ok(Json(json!({"ok":true})))
+}

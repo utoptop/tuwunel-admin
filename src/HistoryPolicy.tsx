@@ -110,8 +110,8 @@ export function HistoryPolicyPanel({
             toast(
               last?.ok
                 ? last.counts?.eventsCountKnown
-                  ? `消息历史清理完成：共删除 ${(last.counts.purgedEvents ?? 0).toLocaleString()} 条消息（${last.counts.purgedRooms ?? 0} 个房间）`
-                  : `消息历史清理完成：处理 ${last.counts?.processed ?? 0} 个房间`
+                  ? `已提交撤回 ${last.counts.redactedEvents ?? 0} 条，本机清理 ${(last.counts.purgedEvents ?? 0).toLocaleString()} 条事件（${last.counts.purgedRooms ?? 0} 个房间）`
+                  : `已提交撤回 ${last.counts?.redactedEvents ?? 0} 条，处理 ${last.counts?.processed ?? 0} 个房间`
                 : last?.canceled
                   ? "消息历史清理已停止"
                   : "消息历史清理未全部完成，请查看详情",
@@ -216,9 +216,9 @@ export function HistoryPolicyPanel({
               </strong>
             </span>
             <span className="progress-stat-chip accent">
-              <span>累计删除消息</span>
+              <span>提交撤回 / 本机清理</span>
               <strong>
-                {(liveCounts?.purgedEvents ?? 0).toLocaleString()} 条
+                {(liveCounts?.redactedEvents ?? 0).toLocaleString()} / {(liveCounts?.purgedEvents ?? 0).toLocaleString()} 条
               </strong>
             </span>
             <span className="progress-stat-chip ok">
@@ -258,7 +258,7 @@ export function HistoryPolicyPanel({
                     <span className="live-item-icon">
                       {item.status === "running" ? (
                         <LoaderCircle size={14} className="spin" />
-                      ) : item.status === "purged" ? (
+                      ) : (item.status === "purged" || item.status === "redacted") ? (
                         <CheckCircle2 size={14} />
                       ) : item.status === "failed" ? (
                         <AlertCircle size={14} />
@@ -283,14 +283,14 @@ export function HistoryPolicyPanel({
                         <Badge tone="amber">清理中…</Badge>
                       ) : item.status === "failed" ? (
                         <Badge tone="red">失败</Badge>
-                      ) : item.status === "purged" ? (
+                      ) : (item.status === "purged" || item.status === "redacted") ? (
                         <Badge tone="green">
                           {typeof item.purgedEvents === "number"
-                            ? `删除 ${item.purgedEvents.toLocaleString()} 条`
+                            ? `撤回 ${item.redactedEvents ?? 0} · 本机 ${item.purgedEvents.toLocaleString()}`
                             : "已清理"}
                         </Badge>
                       ) : (
-                        <Badge>0 条 · 无过期</Badge>
+                        <Badge>已跳过</Badge>
                       )}
                       {typeof item.durationMs === "number" && (
                         <span>{fmtDuration(item.durationMs)}</span>
@@ -316,6 +316,7 @@ export function HistoryPolicyPanel({
               current.scope,
               current.rooms,
               current.deleteLocalEvents,
+              current.syncRedactions,
               current.hasCredential,
               current.credentialType,
             ])}
@@ -358,6 +359,10 @@ function HistoryPolicyForm({
   const [deleteLocalEvents, setDeleteLocalEvents] = useState<boolean>(
     value.deleteLocalEvents !== false,
   );
+  const [syncRedactions, setSyncRedactions] = useState(value.syncRedactions !== false);
+  const delivery = syncRedactions
+    ? "将向客户端和联邦房间发送撤回，核验成功后再清理本机历史。"
+    : "仅清理本机历史，客户端可能继续显示原消息。";
   const [manualId, setManualId] = useState("");
   const [manualError, setManualError] = useState("");
   const [roomSearch, setRoomSearch] = useState("");
@@ -370,6 +375,11 @@ function HistoryPolicyForm({
   const [previewBusy, setPreviewBusy] = useState(false);
   const [previewError, setPreviewError] = useState("");
 
+  useEffect(() => {
+    setPreview(null);
+    setPreviewError("");
+  }, [retentionDays, scope, rooms, deleteLocalEvents, syncRedactions]);
+
   const runPreview = async () => {
     setPreviewBusy(true);
     setPreviewError("");
@@ -381,6 +391,7 @@ function HistoryPolicyForm({
         scope,
         rooms,
         deleteLocalEvents,
+        syncRedactions,
       });
       setPreview(res);
     } catch (e) {
@@ -478,6 +489,7 @@ function HistoryPolicyForm({
     Number(retentionDays) !== Number(value.retentionDays ?? 90) ||
     Number(intervalHours) !== Number(value.intervalHours ?? 24) ||
     scope !== (value.scope || "all") ||
+    syncRedactions !== (value.syncRedactions !== false) ||
     deleteLocalEvents !== (value.deleteLocalEvents !== false) ||
     JSON.stringify(rooms) !== JSON.stringify(value.rooms || []);
   const previewCutoffTs =
@@ -518,8 +530,8 @@ function HistoryPolicyForm({
             operate({
               title: "保存消息历史保留策略",
               description: enabled
-                ? `启用定时清理：保留最近 ${retentionDays} 天消息，作用范围「${scopeSummary(scope, rooms)}」，${deleteLocalEvents ? "包含本地与远端用户消息" : "仅清理远端联邦消息"}，每 ${intervalHours} 小时执行一次。清理不可逆，请确认。`
-                : `保存配置（暂停自动定时清理）：保留 ${retentionDays} 天，范围「${scopeSummary(scope, rooms)}」。保存后仍可手动点击「立即执行（后台）」。`,
+                ? `启用定时清理：保留最近 ${retentionDays} 天消息，作用范围「${scopeSummary(scope, rooms)}」，${deleteLocalEvents ? "包含本地与远端用户消息" : "仅清理远端联邦消息"}，每 ${intervalHours} 小时执行一次。${delivery}清理不可逆，请确认。`
+                : `保存配置（暂停自动定时清理）：保留 ${retentionDays} 天，范围「${scopeSummary(scope, rooms)}」。${delivery}保存后仍可手动点击「立即执行（后台）」。`,
               danger: enabled,
               run: async () => {
                 const saved = await request("/history-policy", "PUT", {
@@ -529,6 +541,7 @@ function HistoryPolicyForm({
                   scope,
                   rooms,
                   deleteLocalEvents,
+                  syncRedactions,
                   confirm: true,
                 });
                 onUpdate(saved);
@@ -780,7 +793,19 @@ function HistoryPolicyForm({
 
             <label className="switch-row">
               <span>
-                <strong>同时删除本地用户发送的消息</strong>
+                <strong>同步撤回客户端消息</strong>
+                <small>{delivery}执行账号需要加入目标房间并拥有撤回他人消息的权限。</small>
+              </span>
+              <input type="checkbox" role="switch" checked={syncRedactions}
+                onChange={e => setSyncRedactions(e.target.checked)} />
+            </label>
+            {!syncRedactions && <div className="notice warning">
+              当前仅清理本机历史。要向客户端同步撤回，请开启上方选项并保存。已从服务器删除的消息无法补发撤回。
+            </div>}
+
+            <label className="switch-row">
+              <span>
+                <strong>包含本地用户发送的消息</strong>
                 <small>
                   开启后同时清理本服务器用户与远端联邦用户的历史消息；关闭时仅清理远端用户消息。房间状态事件（成员、权限、加密配置）始终保留。
                 </small>
@@ -836,9 +861,10 @@ function HistoryPolicyForm({
                 <div className="preview-box-head">
                   <div>
                     <strong>
-                      清理预检结果：预计可清理{" "}
+                      {preview.syncRedactions ? "预计提交撤回 " : "匹配未撤回消息 "}
                       {(preview.totalEligibleMessages ?? 0).toLocaleString()}
-                      {preview.anyEligibleTruncated ? "+" : ""} 条消息
+                      条 · 预计本机清理 {(preview.totalPurgeableEvents ?? 0).toLocaleString()} 条事件
+                      {preview.anyEligibleTruncated && "（部分房间无法读取，未纳入统计）"}
                     </strong>
                     <small className="num">
                       截止时间：{fmtDate(preview.cutoffTs)}（保留近{" "}
@@ -898,6 +924,7 @@ function HistoryPolicyForm({
                                 {r.newestEventTs
                                   ? fmtDate(r.newestEventTs)
                                   : "无"}
+                                {r.inspected && ` · 可清理 ${r.purgeableEvents ?? 0} 条本机事件`}
                                 {r.stateEventsBeforeCutoff > 0
                                   ? ` · 截止前状态事件 ${r.stateEventsBeforeCutoff} 条`
                                   : ""}
@@ -906,8 +933,8 @@ function HistoryPolicyForm({
                             <div className="live-item-meta">
                               <Badge tone={r.eligibleMessages > 0 ? "green" : ""}>
                                 {r.eligibleMessages > 0
-                                  ? `可删 ${r.eligibleMessages.toLocaleString()}${r.eligibleTruncated ? "+" : ""} 条`
-                                  : "0 条可删"}
+                                  ? `匹配 ${r.eligibleMessages.toLocaleString()}${r.eligibleTruncated ? "+" : ""} 条`
+                                  : r.inspected ? "无待撤回消息" : "读取失败"}
                               </Badge>
                             </div>
                           </div>
@@ -919,7 +946,7 @@ function HistoryPolicyForm({
                                 {oldestSample.map((m: Data, i: number) => (
                                   <span className="preview-sample-pill num" key={i}>
                                     {fmtDate(m.ts)} · <code>{m.type}</code> ·{" "}
-                                    {m.expired ? "早于截止(可清理)" : "保留期内"}
+                                    {m.expired ? "早于截止时间" : "保留期内"}
                                   </span>
                                 ))}
                               </div>
@@ -946,7 +973,7 @@ function HistoryPolicyForm({
                               {(r.totalPreviouslyPurged ?? 0) > 0 &&
                                 (r.eligibleMessages ?? 0) === 0 && (
                                   <small>
-                                    服务端数据库中的过期消息已在早先清理中物理清除；若客户端仍能看到这些旧消息，属于客户端本地离线缓存，请在客户端设置中「清除缓存并重载」或在隐身窗口重新登录核实。
+                                    早先已从本机删除的事件无法补发撤回。可检查升级前房间的历史消息。
                                   </small>
                                 )}
                             </div>
@@ -1059,7 +1086,7 @@ function HistoryPolicyForm({
                   title: isDirty
                     ? "保存并后台执行消息历史清理"
                     : "后台执行消息历史清理",
-                  description: `${isDirty ? "检测到未保存修改，将先保存当前配置，再" : "将"}按策略（保留 ${retentionDays} 天，清理早于 ${previewCutoffTs ? fmtDate(previewCutoffTs) : "截止时间"} 的消息 · ${scopeSummary(scope, rooms)} · ${deleteLocalEvents ? "含本地消息" : "仅远端消息"}）在后台逐房间清理。清理不可逆，请确认。`,
+                  description: `${isDirty ? "检测到未保存修改，将先保存当前配置，再" : "将"}按策略（保留 ${retentionDays} 天，清理早于 ${previewCutoffTs ? fmtDate(previewCutoffTs) : "截止时间"} 的消息 · ${scopeSummary(scope, rooms)} · ${deleteLocalEvents ? "含本地消息" : "仅远端消息"}）在后台逐房间清理。${delivery}清理不可逆，请确认。`,
                   danger: true,
                   submitLabel: isDirty ? "保存并挂起执行" : "挂起至后台执行",
                   run: async () => {
@@ -1071,6 +1098,7 @@ function HistoryPolicyForm({
                         scope,
                         rooms,
                         deleteLocalEvents,
+                        syncRedactions,
                         confirm: true,
                       });
                       onUpdate(saved);
@@ -1107,17 +1135,9 @@ function HistoryPolicyForm({
         <div className="info-card">
           <MessageSquareOff size={24} />
           <h3>消息历史保留说明</h3>
-          <p>
-            基于 Tuwunel 原生{" "}
-            <code>POST /_synapse/admin/v1/purge_history/&#123;room_id&#125;</code>{" "}
-            接口按时间戳精确清理，同步移除过期消息文本、全文搜索索引与消息关联记录。
-          </p>
-          <p>
-            <strong>安全保障与生效说明：</strong>Tuwunel 始终保留所有房间状态事件（创建、成员、权限、端到端加密配置）和前向极值，不会破坏房间结构。
-          </p>
-          <p className="muted">
-            <strong>客户端仍看到旧消息？</strong>Matrix 客户端（Element / Cinny / FluffyChat 等）会在本地缓存历史时间线，服务端清理后需在客户端清除缓存或新设备登录刷新（可在「房间列表 → 查看 → 事件」直接查看 Tuwunel 服务端真实剩余事件）。联邦房间向上翻看历史时，可能触发从远端服务器回填。
-          </p>
+          <p>同步撤回会逐条发送 Matrix 撤回事件，覆盖过期的普通消息和加密消息。客户端在后续同步中处理撤回，可能保留占位提示。</p>
+          <p>系统核验撤回结果后才清理本机记录。权限不足或读取失败时，该房间会停止清理。已发出的撤回无法撤销。</p>
+          <p className="muted">房间状态和共享媒体文件会保留。已下载的副本和此前仅在本机删除的消息无法远程擦除。</p>
           <Button
             kind="text"
             onClick={() => navigate("media", "lifecycle")}
@@ -1133,9 +1153,11 @@ function HistoryPolicyForm({
             <strong>{scopeSummary(value.scope || "all", value.rooms || [])}</strong>
             <span>保留周期</span>
             <strong className="num">{value.retentionDays ?? 90} 天</strong>
+            <span>客户端撤回</span>
+            <strong>{value.syncRedactions !== false ? "已启用" : "未启用 · 仅本机"}</strong>
             <span>本地消息</span>
             <strong>
-              {value.deleteLocalEvents !== false ? "同步清理" : "仅清理远端消息"}
+              {value.deleteLocalEvents !== false ? "包含本地消息" : "仅清理远端消息"}
             </strong>
             <span>上次执行</span>
             <strong>{fmtDate(value.lastRun)}</strong>
@@ -1157,8 +1179,8 @@ function HistoryPolicyForm({
                       </strong>
                       <span>
                         {value.lastResult.counts?.eventsCountKnown
-                          ? "最终清理消息条目数"
-                          : "最终清理房间数"}
+                          ? "本机清理事件数"
+                          : "本机清理房间数"}
                       </span>
                     </div>
                     <div className="inline">
@@ -1229,20 +1251,11 @@ function HistoryPolicyForm({
                     </div>
                   )}
 
-                  {value.lastResult.ok &&
-                    value.lastResult.counts?.eventsCountKnown &&
-                    (value.lastResult.counts.purgedEvents ?? 0) === 0 && (
-                      <p className="final-summary-note">
-                        该截止时间之前实际删除了 0 条聊天消息（可能早于截止时间的仅有房间状态事件，或消息均在保留天数以内）。
-                      </p>
-                    )}
-                  {value.lastResult.ok &&
-                    value.lastResult.counts?.eventsCountKnown &&
-                    (value.lastResult.counts.purgedEvents ?? 0) > 0 && (
-                      <p className="final-summary-note">
-                        服务端数据库已物理清除上述消息；客户端需清除本地缓存或重登以刷新显示，联邦房间翻看历史时可能由远端回填。
-                      </p>
-                    )}
+                  <p className="final-summary-note">
+                    {value.lastResult.syncRedactions
+                      ? `已提交 ${value.lastResult.counts?.redactedEvents ?? 0} 条撤回。客户端实际显示取决于后续同步。`
+                      : "本次仅清理本机历史，未向客户端发送撤回。"}
+                  </p>
                   {value.lastResult.error && (
                     <ErrorBox error={value.lastResult.error} />
                   )}
@@ -1264,7 +1277,7 @@ function HistoryPolicyForm({
                                 key={`${item.roomId}-${idx}`}
                               >
                                 <span className="live-item-icon">
-                                  {item.status === "purged" ? (
+                                  {(item.status === "purged" || item.status === "redacted") ? (
                                     <CheckCircle2 size={14} />
                                   ) : item.status === "failed" ? (
                                     <AlertCircle size={14} />
@@ -1294,14 +1307,14 @@ function HistoryPolicyForm({
                                 <div className="live-item-meta">
                                   {item.status === "failed" ? (
                                     <Badge tone="red">失败</Badge>
-                                  ) : item.status === "purged" ? (
+                                  ) : (item.status === "purged" || item.status === "redacted") ? (
                                     <Badge tone="green">
                                       {typeof item.purgedEvents === "number"
-                                        ? `删除 ${item.purgedEvents.toLocaleString()} 条`
+                                        ? `撤回 ${item.redactedEvents ?? 0} · 本机 ${item.purgedEvents.toLocaleString()}`
                                         : "已清理"}
                                     </Badge>
                                   ) : (
-                                    <Badge>0 条 · 无过期</Badge>
+                                    <Badge>已跳过</Badge>
                                   )}
                                   {typeof item.durationMs === "number" && (
                                     <span>{fmtDuration(item.durationMs)}</span>
@@ -1344,7 +1357,7 @@ function HistoryPolicyForm({
                     {h.ok ? (
                       <span className="num">
                         {h.counts?.eventsCountKnown
-                          ? `删除 ${h.counts?.purgedEvents ?? 0} 条消息（${h.counts?.purgedRooms ?? 0} 房间）`
+                          ? `撤回 ${h.counts?.redactedEvents ?? 0} · 本机清理 ${h.counts?.purgedEvents ?? 0} 条事件（${h.counts?.purgedRooms ?? 0} 房间）`
                           : `清理 ${h.counts?.purgedRooms ?? 0} 房间`}
                         {" · "}跳过 {h.counts?.skippedRooms ?? 0}
                         {(h.counts?.excludedRooms ?? 0) > 0

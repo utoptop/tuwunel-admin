@@ -1,0 +1,121 @@
+use super::*;
+use crate::policy::BackgroundAuth;
+
+pub(super) enum Outcome {
+    NoEvents,
+    RedactedOnly,
+    Purged(Option<u64>),
+}
+
+pub(super) struct Action<'a> {
+    pub state: &'a AppState,
+    pub matrix: &'a Matrix,
+    pub room: &'a str,
+    pub sel: &'a Selection<'a>,
+    pub plan: &'a RoomInspection,
+    pub sync: bool,
+    pub timeout: Option<u64>,
+}
+
+impl Action<'_> {
+    pub async fn perform<F: Future<Output = ()> + Send>(
+        &self,
+        auth: &mut BackgroundAuth,
+        mut progress: impl FnMut(u64, &'static str) -> F + Send,
+    ) -> Result<Outcome> {
+        let Self {
+            state,
+            matrix,
+            room,
+            sel,
+            plan,
+            sync,
+            timeout,
+        } = *self;
+        let mut boundary = plan.boundary_event_id.clone();
+        let mut purgeable = plan.purgeable;
+        let count = plan.targets.len() as u64;
+        if sync && count > 0 {
+            progress(0, "正在撤回").await;
+            for (i, event) in plan.targets.iter().enumerate() {
+                if i % 25 == 0 {
+                    auth.ensure_fresh(state, &matrix.origin).await?;
+                }
+                scan::redact(matrix, &auth.token, room, event, timeout).await?;
+                progress(i as u64 + 1, "正在撤回").await;
+            }
+            progress(count, "正在核验撤回").await;
+            auth.ensure_fresh(state, &matrix.origin).await?;
+            let checked = scan(matrix, &auth.token, room, sel, timeout).await?;
+            if !plan
+                .targets
+                .iter()
+                .all(|id| checked.redacted_ids.contains(id))
+            {
+                return Err(AppError::new(
+                    502,
+                    "未能在时间线核实全部撤回，已阻止本机清理",
+                ));
+            }
+            if sel.kind != Kind::Media {
+                if checked.fingerprint != plan.fingerprint || !checked.targets.is_empty() {
+                    return Err(AppError::new(
+                        409,
+                        "执行中时间线已变化，已停止本机清理，请重新预览",
+                    ));
+                }
+                // In a fully expired room the first new redaction is a safe
+                // exclusive boundary only after rechecking the entire prefix.
+                if plan.all_before_cutoff {
+                    boundary = checked.boundary_event_id;
+                    purgeable = checked.purgeable;
+                }
+            }
+        }
+        if sel.kind == Kind::Media || purgeable == 0 {
+            return Ok(if sync && count > 0 {
+                Outcome::RedactedOnly
+            } else {
+                Outcome::NoEvents
+            });
+        }
+        let boundary = boundary.ok_or_else(|| AppError::new(409, "无法确定安全清理边界"))?;
+        progress(if sync { count } else { 0 }, "正在清理本机历史").await;
+        let path = format!("/_synapse/admin/v1/purge_history/{}", encode(room));
+        let body = json!({"purge_up_to_event_id":boundary,"delete_local_events":sel.delete_local});
+        let reply = matrix
+            .request_with_timeout(&auth.token, Method::POST, &path, Some(&body), timeout)
+            .await?;
+        let id = reply["purge_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::new(502, "服务器没有返回历史清理任务 ID"))?;
+        let status_path = format!("/_synapse/admin/v1/purge_history_status/{}", encode(id));
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(state.config.limits.sweep_timeout_seconds);
+        loop {
+            let response = matrix
+                .request_with_timeout(&auth.token, Method::GET, &status_path, None, timeout)
+                .await?;
+            match response["status"].as_str() {
+                Some("complete") => {
+                    let n = fetch_room_purged_count(matrix, &auth.token, room, id, timeout).await;
+                    return Ok(Outcome::Purged(n));
+                }
+                Some("failed") => {
+                    return Err(AppError::new(
+                        502,
+                        response["error"].as_str().unwrap_or("历史清理任务失败"),
+                    ));
+                }
+                _ if tokio::time::Instant::now() >= deadline => {
+                    return Err(AppError::new(
+                        504,
+                        "等待清理超时，已提交给服务器的任务可能仍在执行",
+                    ));
+                }
+                _ => tokio::time::sleep(Duration::from_millis(350)).await,
+            }
+        }
+    }
+}

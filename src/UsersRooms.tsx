@@ -3,6 +3,7 @@ import Avatar from "./Avatar";
 import { MediaCleanup } from "./MediaJobs";
 import { useInfinite, InfiniteEnd } from "./infinite";
 import { BridgeCleanup, BridgeJobs } from "./BridgeCleanup";
+import { RoomCleanup, type CleanupKind } from "./RoomCleanup";
 import { HistoryPolicyPanel } from "./HistoryPolicy";
 import {
   ArrowUpRight,
@@ -1389,11 +1390,13 @@ function RoomDetail({
 }) {
   const [tab, setTab] = useState("room"),
     [cursor, setCursor] = useState("");
+  const [cleanupKind,setCleanupKind]= useState<CleanupKind>("media");
+  const openCleanup=(kind:CleanupKind)=>{setCleanupKind(kind);setCursor("");setTab("roomCleanup");};
   const mutated = useRef(false);
   const overview = useLoad(() => admin("room", { room_id: id }), [id]);
   const data = useLoad(
     () =>
-      tab === "room"
+      tab === "room" || tab === "roomCleanup"
         ? Promise.resolve(null)
         : admin(
             tab,
@@ -1471,6 +1474,7 @@ function RoomDetail({
             ["roomState", "状态"],
             ["roomMessages", "事件"],
             ["roomMedia", "媒体"],
+            ["roomCleanup", "消息清理"],
             ["extremities", "前向极值"],
             ["hierarchy", "空间层级"],
             ["roomBlock", "封禁状态"],
@@ -1488,7 +1492,13 @@ function RoomDetail({
           ))}
         </div>
         <ErrorBox error={overview.error || data.error} />
-        {tab === "room" ? (
+        {tab === "roomMedia" && <div className="room-media-tools">
+          <span>删除文件可能影响其他房间的引用。仅移除此处的消息可使用撤回。</span>
+          <Button kind="primary" onClick={()=>openCleanup("media")}>清理媒体消息</Button>
+        </div>}
+        {tab === "roomCleanup" ? (
+          <RoomCleanup key={id} roomId={id} initialKind={cleanupKind} onStart={()=>{mutated.current=true;}}/>
+        ) : tab === "room" ? (
           overview.loading && !overview.data ? (
             <Loading />
           ) : (
@@ -1603,86 +1613,9 @@ function RoomDetail({
                 >
                   解除封禁
                 </Button>
-                <Button
-                  kind="danger-soft"
-                  onClick={() =>
-                    operate({
-                      title: "清理房间历史",
-                      description:
-                        "删除指定时间之前的历史，结果以后台任务状态为准。",
-                      danger: true,
-                      fields: [
-                        {
-                          key: "before",
-                          label: "截止时间",
-                          type: "datetime-local",
-                          required: true,
-                        },
-                        {
-                          key: "delete_local_events",
-                          label: "同时删除本地用户发送的事件",
-                          type: "checkbox",
-                          value: true,
-                        },
-                      ],
-                      run: (v) => {
-                        const ts = new Date(v.before).getTime();
-                        if (!Number.isFinite(ts))
-                          throw new Error("请选择有效的截止时间");
-                        return admin(
-                          "purgeHistory",
-                          { room_id: id },
-                          {},
-                          {
-                            purge_up_to_ts: ts,
-                            delete_local_events: Boolean(v.delete_local_events),
-                          },
-                          true,
-                        );
-                      },
-                      showResult: true,
-                    })
-                  }
-                >
-                  按时间清理历史
-                </Button>
-                <Button
-                  kind="danger-soft"
-                  onClick={() =>
-                    operate({
-                      title: "按事件 ID 清理房间历史",
-                      description:
-                        "以指定事件 ID 为边界异步删除其之前的历史消息，保留房间状态事件。",
-                      danger: true,
-                      fields: [
-                        {
-                          key: "event_id",
-                          label: "边界事件 ID（$...）",
-                          required: true,
-                        },
-                        {
-                          key: "delete_local_events",
-                          label: "同时删除本地用户发送的事件",
-                          type: "checkbox",
-                          value: true,
-                        },
-                      ],
-                      run: (v) =>
-                        admin(
-                          "purgeHistoryByEvent",
-                          { room_id: id, event_id: String(v.event_id).trim() },
-                          {},
-                          {
-                            delete_local_events: Boolean(v.delete_local_events),
-                          },
-                          true,
-                        ),
-                      showResult: true,
-                    })
-                  }
-                >
-                  按事件清理历史
-                </Button>
+                <Button kind="danger-soft" onClick={()=>openCleanup("media")}>清理媒体消息</Button>
+                <Button kind="danger-soft" onClick={()=>openCleanup("time")}>按时间清理历史</Button>
+                <Button kind="danger-soft" onClick={()=>openCleanup("event")}>按事件清理历史</Button>
                 <Button
                   onClick={() =>
                     action("清理房间前向极值", "deleteExtremities", {}, true)
@@ -1822,8 +1755,8 @@ function RoomDetail({
                           kind="danger-soft"
                           onClick={() =>
                             operate({
-                              title: "删除房间本地媒体",
-                              description: mxc,
+                              title: "删除本机媒体文件",
+                              description: `删除 ${mxc} 会影响所有引用此文件的房间，不会撤回消息。`,
                               danger: true,
                               run: () =>
                                 admin(
@@ -1840,7 +1773,7 @@ function RoomDetail({
                             })
                           }
                         >
-                          删除
+                          删除文件
                         </Button>
                       )}
                     </div>

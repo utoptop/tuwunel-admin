@@ -2,7 +2,7 @@ name: Publish Docker image
 on:
   workflow_dispatch:
   push:
-    tags: ['v1.5', 'v1.5.*']
+    tags: ['v1.6', 'v1.6.*']
 permissions:
   contents: read
 jobs:
@@ -23,4 +23,4 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - run: python3 scripts/release.py --version 1.5
+      - run: python3 scripts/release.py --version 1.6

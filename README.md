@@ -2,9 +2,26 @@
 
 中文 Tuwunel / Matrix 管理中心。**Rust + Tokio + Axum 后端，React / TypeScript 前端**。生产镜像不再需要 Node.js，所有运行设置通过 `config.toml` 管理，不读取 `.env`。
 
-当前版本 **1.5.0**；双架构镜像 `utoptop/tuwunel-admin:1.5`，同时更新原约定的 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+当前版本 **1.6.0**。双架构镜像 `utoptop/tuwunel-admin:1.6`，同时更新原约定的 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
 
-## 本次改进（1.5.0）
+## 1.6 消息保留与房间媒体清理
+
+**升级后请先检查「房间管理 → 消息保留 → 同步撤回客户端消息」。** 新建策略默认开启同步撤回，旧策略保留原来的仅本机清理设置。开启并保存后才会向客户端和联邦房间发送撤回。原 TOML 和数据卷可以继续使用。
+
+1. 在「房间管理 → 消息保留」配置保留天数和房间范围，先预检。预检最多展示 20 个目标房间，实际执行覆盖所选范围。建议先选一个测试房间。
+2. 执行账号需要已加入房间，并有权撤回相应消息。定时任务和手动运行策略优先使用已配置的后台凭据。未配置时可用当前管理员会话手动执行。面板不会自动加入房间或提升权限。
+3. 在「房间管理 → 房间列表 → 查看 → 消息清理」可按时间、事件 ID 或媒体类型单独处理一个房间。选择「媒体消息」并留空时间即可扫描全部历史媒体消息。预览后输入完整房间 ID 确认。任务在后台执行，可从活动中心查看或停止。已发出的撤回和已提交的本机任务无法取消。
+4. 媒体模式识别图片、视频、音频、语音、文件、贴纸及媒体编辑。无法从 `m.room.encrypted` 确定类型时跳过并计数。按时间或事件边界清理历史则会包含范围内的密文。仅撤回媒体消息会保留 MXC 文件，避免影响其他引用。要释放文件空间，请单独评估「媒体与存储」的清理范围。
+
+### 撤回和本机清理如何配合
+
+Tuwunel 的 [历史清理实现](https://github.com/matrix-construct/tuwunel/blob/main/src/service/rooms/timeline/purge.rs) 只处理本机记录。开启同步后，面板分页读取 [房间事件](https://matrix-construct.github.io/tuwunel/development/compliance/synapse-admin.html#rooms)，通过 [Matrix 撤回接口](https://github.com/matrix-construct/tuwunel/blob/main/src/api/client/redact.rs) 逐条发出撤回，再读取时间线核验。时间线读取失败、权限不足或核验未通过时，不提交该房间的历史删除。已撤回事件、撤回通知及房间状态不会重复撤回。
+
+本机删除使用排他事件边界，保留边界本身和房间状态。时间戳乱序时，只清理第一条未过期事件之前的连续历史，后面的过期消息仍可单独撤回。单次扫描超过 100 万个事件或 2 万页会停止，不会以不完整的预览执行删除。大房间可按较早的事件 ID 分段处理。
+
+客户端在后续 `/sync` 中接收撤回通知，具体显示由各客户端决定。撤回计数表示服务器接受的请求数，不能证明每个设备已处理。长期离线设备、已下载的副本、远端服务器及之前已由本机直接删除的消息都无法保证清除。原始 API 工具中的 `purgeHistory` 和 `purgeHistoryByEvent` 仍直接调用本机接口。
+
+## 1.5.0 改进
 
 - **桥接用户清理与归档优化**：区分「待清理」与「已擦除归档」桥接账号（清理后自动归档并标示 `已擦除`，不再与未清理账号混淆）；加固停用后的资料清空、设备注销、逐项媒体删除回退与历史封禁房间账户数据兼容。
 - **用户媒体清理默认保护头像**：清理单个或批量用户媒体时默认开启「保留用户当前头像」，自动读取 `avatar_url` 并逐项精准跳过头像 MXC；用户媒体列表高亮标记「当前头像」防止误删。
@@ -258,13 +275,13 @@ user_prefix = "@telegrambot"
 ```bash
 # 完成检查后发布 AMD64 / ARM64；需预先 docker login
 npm run check
-python3 scripts/release.py --version 1.5
+python3 scripts/release.py --version 1.6
 
 # 仅预览将清理的旧镜像
-python3 scripts/release.py --version 1.5 --cleanup-only --dry-run
+python3 scripts/release.py --version 1.6 --cleanup-only --dry-run
 ```
 
-发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.0` 与 `:1.5`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
+发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.0` 与 `:1.6`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
 
 以前在共享构建器留下的缓存，可追加 `--legacy-builder desktop-linux`；只清理描述明确包含 `tuwunel-admin` 且未被使用的记录，不推测其他缓存的归属。GitHub 发布工作流使用同一脚本。
 
@@ -308,7 +325,7 @@ cargo fmt --all -- --check
 
 真实联调使用独立临时 Tuwunel，操作流程见 [docs/TESTING.md](docs/TESTING.md)。生产运行目录只需 Rust 二进制、`dist/`、配置文件和可写数据目录。
 
-CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.0` 和 `:1.5` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
+CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.0` 和 `:1.6` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
 
 ## 排错
 

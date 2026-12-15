@@ -87,6 +87,7 @@ pub struct Inner {
     pub policy_runtime: Mutex<HashMap<String, policy::RuntimeStatus>>,
     pub policy_cancel: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     policy_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub room_cleanup: Mutex<HashMap<String, history::cleanup::Job>>,
     pub history_runtime: Mutex<HashMap<String, policy::RuntimeStatus>>,
     pub history_cancel: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     history_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -153,6 +154,7 @@ impl Inner {
             policy_runtime: Mutex::new(HashMap::new()),
             policy_cancel: Mutex::new(HashMap::new()),
             policy_locks: Mutex::new(HashMap::new()),
+            room_cleanup: Mutex::new(HashMap::new()),
             history_runtime: Mutex::new(HashMap::new()),
             history_cancel: Mutex::new(HashMap::new()),
             history_locks: Mutex::new(HashMap::new()),
@@ -451,6 +453,10 @@ pub fn router(state: AppState) -> Router {
             "/api/history-policy",
             get(get_history_policy).put(save_history_policy),
         )
+        .route("/api/room-cleanup", get(history::cleanup::status))
+        .route("/api/room-cleanup/preview", post(history::cleanup::preview))
+        .route("/api/room-cleanup/run", post(history::cleanup::run))
+        .route("/api/room-cleanup/cancel", post(history::cleanup::cancel))
         .route("/api/history-policy/preview", post(preview_history_policy))
         .route("/api/history-policy/run", post(run_history_policy))
         .route("/api/history-policy/cancel", post(cancel_history_policy))
@@ -766,6 +772,7 @@ async fn admin(
             | "deleteUserMedia"
             | "deactivate"
             | "purgeHistory"
+            | "purgeHistoryByEvent"
             | "redactUser"
     )
     .then_some(state.config.limits.sweep_timeout_seconds);
@@ -804,9 +811,14 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
     let mutex = state.policy_lock(&origin).await;
     let policy_running = mutex.try_lock().is_err();
     let runtime = state.policy_runtime.lock().await.get(&origin).cloned();
-    let history_mutex = state.history_lock(&origin).await;
-    let history_running = history_mutex.try_lock().is_err();
     let history_runtime = state.history_runtime.lock().await.get(&origin).cloned();
+    let history_running = history_runtime.is_some();
+    let room_cleanup = state
+        .room_cleanup
+        .lock()
+        .await
+        .get(&origin)
+        .map(|job| job.data.clone());
     let (media_sweep_running, media_sweep) =
         crate::media_sweep::overview_snapshot(&state, &origin).await;
     let sweep_timeout = state.config.limits.sweep_timeout_seconds;
@@ -855,6 +867,11 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
 
         let active_count = usize::from(policy_running)
             + usize::from(history_running)
+            + usize::from(
+                room_cleanup
+                    .as_ref()
+                    .is_some_and(|job| job["running"] == true),
+            )
             + usize::from(media_sweep_running)
             + media_running
             + bridge_running;
@@ -862,6 +879,7 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
             "activeCount": active_count,
             "policy": policy,
             "historyPolicy": history_policy,
+            "roomCleanup":room_cleanup,
             "mediaSweep": media_sweep,
             "mediaJobs": media_jobs,
             "bridgeJobs": bridge_jobs
@@ -1063,9 +1081,8 @@ async fn get_history_policy(
 ) -> Result<Json<Value>> {
     let (_, s) = auth(&state, &headers, false).await?;
     let origin = s.matrix.origin;
-    let mutex = state.history_lock(&origin).await;
-    let running = mutex.try_lock().is_err();
     let runtime = state.history_runtime.lock().await.get(&origin).cloned();
+    let running = runtime.is_some();
     let sweep_timeout = state.config.limits.sweep_timeout_seconds;
     let value = store::access(&state.store, false, move |store| {
         Ok(history::public(
@@ -1087,6 +1104,10 @@ async fn save_history_policy(
     let (_, s) = auth(&state, &headers, true).await?;
     if input["confirm"] != true {
         return Err(AppError::new(400, "保存消息保留策略需要明确确认"));
+    }
+    let mut input = input;
+    if input.get("syncRedactions").is_none() {
+        input["syncRedactions"] = json!(true);
     }
     let mut settings: HistorySettings =
         serde_json::from_value(input).map_err(|_| AppError::new(400, "无效的消息保留策略字段"))?;
@@ -1158,6 +1179,7 @@ async fn preview_history_policy(
         .cloned()
         .ok_or_else(|| AppError::new(400, "请求格式无效"))?;
     obj.entry("enabled").or_insert(json!(false));
+    obj.entry("syncRedactions").or_insert(json!(true));
     obj.entry("intervalHours").or_insert(json!(24));
     let settings: history::HistorySettings = serde_json::from_value(Value::Object(obj))
         .map_err(|_| AppError::new(400, "消息保留预览参数格式无效"))?;

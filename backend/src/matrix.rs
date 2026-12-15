@@ -301,7 +301,7 @@ pub fn safe_client(config: &Config, url: &Url, trusted: bool) -> Result<Client> 
         .timeout(Duration::from_secs(config.limits.request_timeout_seconds))
         .connect_timeout(Duration::from_secs(10))
         .pool_max_idle_per_host(8)
-        .user_agent("Tuwunel-Admin/1.5");
+        .user_agent(concat!("Tuwunel-Admin/", env!("CARGO_PKG_VERSION")));
     if !trusted {
         builder = builder.dns_resolver(Arc::new(PublicDns));
     }

@@ -831,7 +831,7 @@ export function TasksPage({
                 </div>
                 <small>
                   {historyPolicy.running
-                    ? `${historyPolicy.stage || "执行中…"}${historyPolicy.liveCounts?.totalRooms ? ` · 已处理 ${historyPolicy.liveCounts.processed ?? 0}/${historyPolicy.liveCounts.totalRooms} 房间 · 已删 ${(historyPolicy.liveCounts.purgedEvents ?? 0).toLocaleString()} 条消息` : ""}`
+                    ? `${historyPolicy.stage || "执行中…"}${historyPolicy.liveCounts?.totalRooms ? ` · 已处理 ${historyPolicy.liveCounts.processed ?? 0}/${historyPolicy.liveCounts.totalRooms} 房间 · 撤回 ${historyPolicy.liveCounts.redactedEvents ?? 0} · 本机清理 ${(historyPolicy.liveCounts.purgedEvents ?? 0).toLocaleString()} 条消息` : ""}`
                     : `上次执行：${fmtDate(historyPolicy.lastRun)} · 下次计划：${historyPolicy.enabled ? fmtDate(historyPolicy.nextRun) : "未启用"}`}
                 </small>
                 {historyPolicy.running && (() => {
@@ -862,7 +862,7 @@ export function TasksPage({
                   <small className="num">
                     上次最终清理：
                     {historyPolicy.lastResult.counts?.eventsCountKnown
-                      ? `删除 ${(historyPolicy.lastResult.counts?.purgedEvents ?? 0).toLocaleString()} 条消息（${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 个房间）`
+                      ? `撤回 ${historyPolicy.lastResult.counts?.redactedEvents ?? 0} · 本机清理 ${(historyPolicy.lastResult.counts?.purgedEvents ?? 0).toLocaleString()} 条消息（${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 个房间）`
                       : `${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 个房间`}
                     {" · "}跳过{" "}
                     {historyPolicy.lastResult.counts?.skippedRooms ?? 0} 个 · 耗时{" "}

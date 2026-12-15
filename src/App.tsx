@@ -150,7 +150,7 @@ export default function App() {
   const name =
     context.data?.profile?.displayname || session.userId.slice(1).split(":")[0];
   const activeCount = tasksOverview?.activeCount || 0;
-  const appVersion = publicConfig.data?.version || "1.5.0";
+  const appVersion = publicConfig.data?.version || "1.6.0";
 
   return (
     <div className="app-shell">

@@ -97,3 +97,32 @@
 媒体任务默认开启 `keepAvatar: true`：清理前先读取 `GET /_synapse/admin/v2/users/{user_id}` 提取用户当前 `avatar_url`，再分页枚举并并发调用 `DELETE /_synapse/admin/v1/media/{server_name}/{media_id}` 精准跳过头像文件（读取资料失败则直接中止以防误删）；显式关闭 `keepAvatar` 或用户无本地头像时，使用批量 `DELETE /_synapse/admin/v1/users/{user_id}/media?from=0&limit=100` 循环清空。文件总量不设 100 个上限，最多并行 3 位用户。当前服务器只允许一个批量媒体或桥接清理任务运行。失败保留已删除计数，重试只处理仍存在的文件；退出/权限失效或服务重启会中断任务，重启不自动恢复不可逆操作。任务完成、部分失败、取消与中断均有不同状态。
 
 采集器格式与 Docker 部署参见 [服务器监测](observability.md)。注册 IP 来自可信成功注册日志，而非 whois；读取配置再次使用字段白名单过滤，不向浏览器返回秘密配置。
+
+## 1.6 消息保留与单房间任务
+
+这些管理台接口需要已验证的管理员会话。写请求和预览均需要合法 Origin 与 `X-CSRF-Token`。单房间任务和消息保留策略共享同一 homeserver 的执行锁。任务运行中可通过 `/api/tasks/overview` 的 `roomCleanup` 查看进度。
+
+| 方法 | 路径 | 用途 |
+|---|---|---|
+| GET / PUT | `/api/history-policy` | 读取或保存消息保留策略。保存时传 `confirm: true`，`syncRedactions` 决定是否在本机清理前发送并验证撤回。新请求默认开启，旧数据中缺失该字段时按关闭读取 |
+| POST | `/api/history-policy/preview` | 返回扫描房间的待撤回数、可清理本机事件数、前身房间和乱序标志 |
+| POST | `/api/history-policy/run` | 传 `confirm: true`，可传 `background: true`。结果在 `lastResult`，区分 `counts.redactedEvents` 与 `counts.purgedEvents`，仅当 `eventsCountKnown` 为真时本机事件总数完整 |
+| POST | `/api/history-policy/cancel` | 请求停止当前策略执行 |
+| POST | `/api/room-cleanup/preview` | 只读预览，返回 `planId`、`previewAt`、`matched`、`encryptedSkipped`、`skippedLocal`、`alreadyRedacted`、`purgeableEvents` 和 `outOfOrderTs` |
+| POST | `/api/room-cleanup/run` | 提交原预览参数及 `planId`、`previewAt`、`confirmRoom`。确认值须为完整房间 ID。校验会话和目标范围后后台执行 |
+| GET | `/api/room-cleanup` | 当前服务器最近一次单房间任务。运行状态只保存在内存中，结束后保留审计。`redactedEvents` 为服务器接受数，`purgedEvents` 为本机清理统计，未知时为 null |
+| POST | `/api/room-cleanup/cancel` | 传当前任务 `jobId` 停止后续操作，不会回滚已提交的操作 |
+
+单房间媒体预览的请求示例如下。
+
+```json
+{
+  "roomId": "!example:example.org",
+  "kind": "media",
+  "deleteLocalEvents": true
+}
+```
+
+`kind` 可选 `media`、`time` 或 `event`。`media` 可选传毫秒时间戳 `beforeTs`，缺省匹配全部可识别媒体消息。`time` 必须传 `beforeTs`，`event` 必须传本房间的 `eventId`。边界不包含在清理范围内。`deleteLocalEvents: false` 仅匹配远端用户。单房间任务使用当前会话发出撤回。媒体模式不会删除文件或提交整段历史清理。
+
+预览有效期 10 分钟。目标、事件边界或筛选条件变化会返回 409，需重新预览。单房间任务不会修改定时策略和下次运行时间。详情见 [消息保留与房间媒体清理](../README.md#16-消息保留与房间媒体清理)。

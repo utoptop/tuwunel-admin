@@ -30,6 +30,7 @@ export type TasksOverview = {
   activeCount: number;
   policy: Data;
   historyPolicy?: Data;
+  roomCleanup?: Data;
   mediaSweep?: Data;
   mediaJobs: Data[];
   bridgeJobs: Data[];
@@ -176,6 +177,7 @@ export function ActivityDrawer({
 
   const policy = overview?.policy;
   const historyPolicy = overview?.historyPolicy;
+  const cleanup = overview?.roomCleanup;
   const mediaSweep = overview?.mediaSweep;
   const mediaJobs = overview?.mediaJobs || [];
   const bridgeJobs = overview?.bridgeJobs || [];
@@ -436,6 +438,27 @@ export function ActivityDrawer({
                     <ArrowRight size={12} />
                   </button>
                 </div>
+                {cleanup && (
+                  <div className={`drawer-task-card ${cleanup.running ? "running" : cleanup.ok ? "" : "failed"}`}>
+                    <div className="drawer-task-top">
+                      <span className="job-state-icon">
+                        {cleanup.running ? <LoaderCircle className="spin" size={16}/> : cleanup.ok ? <CheckCircle2 size={16}/> : <AlertCircle size={16}/>}
+                      </span>
+                      <div className="drawer-task-info">
+                        <strong>{cleanup.kind === "media" ? "房间媒体消息" : "单房间历史"} · {cleanup.stage}</strong>
+                        <small title={cleanup.roomId}>{cleanup.roomId}</small>
+                        <small>提交撤回 {cleanup.redactedEvents} / {cleanup.matched} · {fmtDate(cleanup.startedAt)}</small>
+                      </div>
+                      {cleanup.running && <Button kind="danger-soft" onClick={async () => {
+                        try {
+                          await request("/room-cleanup/cancel","POST",{jobId:cleanup.jobId});
+                          notifyTasks();
+                        } catch(e) {toast((e as Error).message,"error");}
+                      }}>停止</Button>}
+                    </div>
+                    <ErrorBox error={cleanup.error}/>
+                  </div>
+                )}
                 {historyPolicy ? (
                   <div
                     className={`drawer-task-card ${historyPolicy.running ? "running" : historyPolicy.lastResult?.ok === false ? "failed" : ""}`}
@@ -509,7 +532,7 @@ export function ActivityDrawer({
                           <div className="drawer-task-meta drawer-task-actions">
                             <span className="num">
                               {total > 0
-                                ? `${pct}% · ${processed}/${total} 房间 · 已删 ${(lc?.purgedEvents ?? 0).toLocaleString()} 条`
+                                ? `${pct}% · ${processed}/${total} 房间 · 撤回 ${lc?.redactedEvents ?? 0} · 本机清理 ${(lc?.purgedEvents ?? 0).toLocaleString()} 条`
                                 : "正在获取目标房间…"}
                             </span>
                             <Button
@@ -538,7 +561,7 @@ export function ActivityDrawer({
                         {historyPolicy.lastResult.ok ? (
                           <span>
                             {historyPolicy.lastResult.counts?.eventsCountKnown
-                              ? `删除 ${historyPolicy.lastResult.counts?.purgedEvents ?? 0} 条消息（${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 房间）`
+                              ? `撤回 ${historyPolicy.lastResult.counts?.redactedEvents ?? 0} · 本机清理 ${historyPolicy.lastResult.counts?.purgedEvents ?? 0} 条消息（${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 房间）`
                               : `清理 ${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 房间`}{" "}
                             · 跳过{" "}
                             {historyPolicy.lastResult.counts?.skippedRooms ?? 0} ·
@@ -984,10 +1007,12 @@ export function FloatingTaskPill({
             )
           : null;
 
-  const summary = overview.policy?.running
+  const summary = overview.roomCleanup?.running
+    ? `房间消息清理 · ${overview.roomCleanup.stage} · ${overview.roomCleanup.redactedEvents}/${overview.roomCleanup.matched}`
+    : overview.policy?.running
     ? `媒体清理${typeof overview.policy.liveCounts?.totalSteps === "number" && overview.policy.liveCounts.totalSteps > 1 ? ` ${overview.policy.liveCounts.completedSteps ?? 0}/${overview.policy.liveCounts.totalSteps} 步` : ""}${typeof overview.policy.liveCounts?.totalDeleted === "number" && overview.policy.liveCounts.totalDeleted > 0 ? ` · 已删 ${overview.policy.liveCounts.totalDeleted} 个` : ""}${elapsed !== null ? ` · ${elapsed}s` : ""}`
     : overview.historyPolicy?.running
-      ? `消息历史清理${overview.historyPolicy.liveCounts?.totalRooms > 0 ? ` ${overview.historyPolicy.liveCounts.percent ?? 0}%（${overview.historyPolicy.liveCounts.processed ?? 0}/${overview.historyPolicy.liveCounts.totalRooms}）· 已删 ${overview.historyPolicy.liveCounts.purgedEvents ?? 0} 条` : ""}${elapsed !== null ? ` · ${elapsed}s` : ""}`
+      ? `消息历史清理${overview.historyPolicy.liveCounts?.totalRooms > 0 ? ` ${overview.historyPolicy.liveCounts.percent ?? 0}%（${overview.historyPolicy.liveCounts.processed ?? 0}/${overview.historyPolicy.liveCounts.totalRooms}）· 撤回 ${overview.historyPolicy.liveCounts.redactedEvents ?? 0} · 本机清理 ${overview.historyPolicy.liveCounts.purgedEvents ?? 0} 条` : ""}${elapsed !== null ? ` · ${elapsed}s` : ""}`
       : overview.mediaSweep?.running
         ? `${overview.mediaSweep.stage || "手动媒体后台清理中"}${elapsed !== null ? ` · ${elapsed}s` : ""}`
         : `${overview.activeCount} 项后台任务运行中`;

@@ -369,12 +369,12 @@ pub async fn resolve_background_auth(
     };
 
     match matrix.verify(&auth.token).await {
-        Ok(_) => {}
+        Ok(id) => auth.owner = Some(id),
         Err(err) if err.status == StatusCode::UNAUTHORIZED => {
             if let Some(oauth) = auth.oauth.as_mut().filter(|o| o.has_refresh()) {
                 auth.token = oauth.force_refresh(&state.config, origin).await?;
                 let _ = persist_rotated_oauth(state, origin, oauth).await?;
-                matrix.verify(&auth.token).await?;
+                auth.owner = Some(matrix.verify(&auth.token).await?);
             } else {
                 return Err(err);
             }

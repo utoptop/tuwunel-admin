@@ -8,6 +8,18 @@ import { startRust } from "./helpers.mjs";
 
 async function fake(t) {
   const calls = [];
+  const redacted = new Set();
+  const timelines = new Map();
+  const page = (room, events) =>
+    events.map((event) =>
+      redacted.has(room + "/" + event.event_id)
+        ? {
+            ...event,
+            content: {},
+            unsigned: { redacted_because: { type: "m.room.redaction" } },
+          }
+        : event,
+    );
   let isAdmin = true,
     failRemote = false,
     timeoutRemote = false,
@@ -71,12 +83,34 @@ async function fake(t) {
         deleted_media: [`${prefix}-1`, `${prefix}-2`],
       });
     }
+    const revoke = decodeURIComponent(url.pathname).match(
+      /^\/_matrix\/client\/v3\/rooms\/([^/]+)\/redact\/([^/]+)\/([^/]+)$/,
+    );
+    if (revoke && req.method === "PUT") {
+      if (revoke[2] === "$denied")
+        return send({ errcode: "M_FORBIDDEN", error: "No power" }, 403);
+      if (revoke[2] === "$slow") await new Promise((r) => setTimeout(r, 300));
+      if (revoke[2] !== "$unverified")
+        redacted.add(revoke[1] + "/" + revoke[2]);
+      return send({ event_id: "$receipt" });
+    }
     const msgMatch = decodeURIComponent(url.pathname).match(
       /^\/_synapse\/admin\/v1\/rooms\/([^/]+)\/messages$/,
     );
     if (msgMatch && req.method === "GET") {
       const roomId = msgMatch[1];
       const nowMs = Date.now();
+      if (roomId === "!cycle:test") return send({ chunk: [], end: "same" });
+      if (timelines.has(roomId)) {
+        const events = timelines.get(roomId);
+        const from = Number(url.searchParams.get("from")?.split("+")[1] || 0);
+        const limit = Math.min(100, Number(url.searchParams.get("limit")));
+        const chunk = events.slice(from, from + limit);
+        return send({
+          chunk: page(roomId, chunk),
+          ...(chunk.length ? { end: "next+" + (from + chunk.length) } : {}),
+        });
+      }
       if (roomId === "!diag_old:test") {
         const events = [
           {
@@ -101,7 +135,8 @@ async function fake(t) {
         ];
         const dir = url.searchParams.get("dir") || "f";
         return send({
-          chunk: dir === "b" ? [events[events.length - 1]] : events,
+          chunk:
+            dir === "b" ? [events[events.length - 1]] : page(roomId, events),
         });
       }
       if (roomId === "!diag_none:test") {
@@ -126,7 +161,29 @@ async function fake(t) {
         ];
         const dir = url.searchParams.get("dir") || "f";
         return send({
-          chunk: dir === "b" ? [events[events.length - 1]] : events,
+          chunk:
+            dir === "b" ? [events[events.length - 1]] : page(roomId, events),
+        });
+      }
+      if (roomId === "!empty:test") return send({ chunk: [] });
+      if (["!alpha:test", "!yB1w4A_V12RoomNoColon"].includes(roomId)) {
+        return send({
+          chunk: page(roomId, [
+            {
+              type: "m.room.message",
+              sender: "@user:remote",
+              event_id: "$first",
+              origin_server_ts: 1,
+              content: { msgtype: "m.text" },
+            },
+            {
+              type: "m.room.message",
+              sender: "@user:remote",
+              event_id: "$last",
+              origin_server_ts: nowMs,
+              content: { msgtype: "m.text" },
+            },
+          ]),
         });
       }
     }
@@ -149,7 +206,11 @@ async function fake(t) {
         {
           rooms: [
             { room_id: "!alpha:test", name: "Alpha" },
-            { room_id: "!yB1w4A_V12RoomNoColon", name: "V12 Room", version: "12" },
+            {
+              room_id: "!yB1w4A_V12RoomNoColon",
+              name: "V12 Room",
+              version: "12",
+            },
             { room_id: "!keep:test", name: "Protected" },
           ],
           next_batch: 3,
@@ -242,6 +303,7 @@ async function fake(t) {
   return {
     origin: `http://127.0.0.1:${server.address().port}`,
     calls,
+    timelines,
     setAdmin: (v) => (isAdmin = v),
     setRemoteFailure: (v) => (failRemote = v),
     setRemoteTimeout: (v) => (timeoutRemote = v),
@@ -833,7 +895,7 @@ test("tiered local media lifecycle sorts descending, rejects conflicts, and runs
       Number(mediaCalls[2].query.before_ts),
   );
 });
-test("message history retention supports exclude/include room scopes, skips 404 rooms, and audits", async (t) => {
+test("message history retention supports exclude/include room scopes, skips empty rooms, and audits", async (t) => {
   const f = await fixture(t);
   await f.call("/login", "POST", { accessToken: "test" });
 
@@ -868,7 +930,7 @@ test("message history retention supports exclude/include room scopes, skips 404 
   );
 
   // Exclude scope: save disabled policy (no scheduler token needed for manual run),
-  // paginate all rooms, skip !keep:test, treat !empty:test 404 as skipped, purge !alpha:test.
+  // paginate all rooms, skip !keep:test, skip !empty:test without a write, purge !alpha:test.
   const saveExc = await f.call("/history-policy", "PUT", {
     enabled: false,
     retentionDays: 30,
@@ -885,13 +947,19 @@ test("message history retention supports exclude/include room scopes, skips 404 
   const runExc = await f.call("/history-policy/run", "POST", { confirm: true });
   assert.equal(runExc.status, 200, JSON.stringify(runExc.data));
   assert.equal(runExc.data.lastResult.ok, true);
-  // !alpha:test had result.purged=0 -> reclassified to skipped; !empty:test returned 404 -> skipped;
+  // !alpha:test had a successful redaction and zero local deletions; !empty:test had no events -> skipped;
   // !yB1w4A_V12RoomNoColon had result.purged=14 -> 1 purged room, 14 purged events!
   assert.equal(runExc.data.lastResult.counts.eventsCountKnown, true);
   assert.equal(runExc.data.lastResult.counts.percent, 100);
   assert.equal(runExc.data.lastResult.counts.purgedRooms, 1);
   assert.equal(runExc.data.lastResult.counts.purgedEvents, 14);
-  assert.equal(runExc.data.lastResult.counts.skippedRooms, 2);
+  assert.equal(runExc.data.lastResult.counts.skippedRooms, 1);
+  assert.equal(runExc.data.lastResult.counts.redactedEvents, 2);
+  assert.equal(
+    runExc.data.lastResult.roomDetails.find((d) => d.roomId === "!alpha:test")
+      .status,
+    "redacted",
+  );
   assert.equal(runExc.data.lastResult.counts.excludedRooms, 1);
   assert.equal(runExc.data.lastResult.counts.failedRooms, 0);
   assert.equal(runExc.data.lastResult.roomDetails.length, 3);
@@ -909,7 +977,6 @@ test("message history retention supports exclude/include room scopes, skips 404 
     [
       "/_synapse/admin/v1/purge_history/!alpha:test",
       "/_synapse/admin/v1/purge_history/!yB1w4A_V12RoomNoColon",
-      "/_synapse/admin/v1/purge_history/!empty:test",
     ],
   );
   assert.equal(purgeCalls[0].body.delete_local_events, true);
@@ -1072,8 +1139,232 @@ test("history preview diagnoses timeline dates and execution uses exact purge_up
     c.path.startsWith("/_synapse/admin/v1/purge_history/"),
   );
   assert.equal(purgeCalls.length, 1);
-  assert.equal(purgeCalls[0].path, "/_synapse/admin/v1/purge_history/!diag_old:test");
+  assert.equal(
+    purgeCalls[0].path,
+    "/_synapse/admin/v1/purge_history/!diag_old:test",
+  );
   assert.equal(purgeCalls[0].body.purge_up_to_event_id, "$fresh1");
   assert.equal(purgeCalls[0].body.purge_up_to_ts, undefined);
   assert.equal(purgeCalls[0].body.delete_local_events, true);
+});
+
+function event(id, msgtype = "m.text", extra = {}) {
+  return {
+    type: "m.room.message",
+    sender: "@other:remote",
+    event_id: "$" + id,
+    origin_server_ts: 100,
+    content: { msgtype },
+    ...extra,
+  };
+}
+const roomRequest = {
+  roomId: "!cleanup:test",
+  kind: "media",
+  deleteLocalEvents: true,
+};
+const redactCalls = (f) =>
+  f.upstream.calls.filter((c) => c.path.includes("/redact/"));
+const purgeCalls = (f) =>
+  f.upstream.calls.filter((c) => c.path.includes("/purge_history/"));
+async function setupRoom(t, events) {
+  const f = await fixture(t);
+  await f.call("/login", "POST", { accessToken: "test" });
+  f.upstream.timelines.set(roomRequest.roomId, events);
+  return f;
+}
+async function prepareRoom(f, changes = {}) {
+  const body = { ...roomRequest, ...changes };
+  const { status, data } = await f.call("/room-cleanup/preview", "POST", body);
+  assert.equal(status, 200, JSON.stringify(data));
+  return {
+    preview: data,
+    body: {
+      ...body,
+      previewAt: data.previewAt,
+      planId: data.planId,
+      confirmRoom: body.roomId,
+    },
+  };
+}
+async function finished(f) {
+  for (let i = 0; i < 200; i++) {
+    const { data } = await f.call("/room-cleanup");
+    if (data && !data.running) return data;
+    await new Promise((r) => setTimeout(r, 12));
+  }
+  assert.fail("room job timed out");
+}
+test("room cleanup traverses all pages, targets typed media only, and preserves shared files", async (t) => {
+  const f = await setupRoom(t, [
+    ...Array.from({ length: 522 }, (_, i) => event(i)),
+    event("link", "m.text", {
+      content: { msgtype: "m.text", url: "mxc://test/x" },
+    }),
+    event("pic", "m.image"),
+    event("voice", "m.audio"),
+    event("vid", "m.video"),
+    event("doc", "m.file"),
+    event("sticker", "", {
+      type: "m.sticker",
+      content: { url: "mxc://test/sticker" },
+    }),
+    event("edit", "", { content: { "m.new_content": { msgtype: "m.image" } } }),
+    event("state", "m.image", { state_key: "" }),
+    event("cipher", "m.image", { type: "m.room.encrypted" }),
+    event("gone", "m.image", { unsigned: { redacted_because: {} } }),
+    event("notice", "m.image", { type: "m.room.redaction" }),
+  ]);
+  const { preview, body } = await prepareRoom(f);
+  assert.equal(preview.matched, 6);
+  assert.equal(preview.encryptedSkipped, 1);
+  assert.equal(preview.alreadyRedacted, 1);
+  assert.equal(redactCalls(f).length, 0);
+  assert.equal(
+    (await f.call("/room-cleanup/run", "POST", { ...body, confirmRoom: "!" }))
+      .status,
+    400,
+  );
+  assert.equal((await f.call("/room-cleanup/run", "POST", body)).status, 200);
+  const job = await finished(f);
+  assert.equal(job.ok, true, JSON.stringify(job));
+  assert.equal(job.redactedEvents, 6);
+  assert.deepEqual(
+    redactCalls(f).map((c) => c.path.split("/").at(-2)),
+    ["$pic", "$voice", "$vid", "$doc", "$sticker", "$edit"],
+  );
+  assert.equal(purgeCalls(f).length, 0);
+  assert.ok(!f.upstream.calls.some((c) => c.path.includes("/media/")));
+  assert.equal((await prepareRoom(f)).preview.matched, 0);
+  assert.equal((await f.call("/history-policy")).data.lastResult, undefined);
+});
+test("changed scope, new messages, missing event and cyclic cursor fail closed", async (t) => {
+  const events = [event("a", "m.file")];
+  const f = await setupRoom(t, events);
+  const { body } = await prepareRoom(f);
+  for (const changes of [
+    { deleteLocalEvents: false },
+    { previewAt: 1 },
+    { kind: "time", beforeTs: 200 },
+  ])
+    assert.equal(
+      (await f.call("/room-cleanup/run", "POST", { ...body, ...changes }))
+        .status,
+      409,
+    );
+  events.push(event("b", "m.video"));
+  assert.equal((await f.call("/room-cleanup/run", "POST", body)).status, 409);
+  assert.equal(
+    (
+      await f.call("/room-cleanup/preview", "POST", {
+        ...roomRequest,
+        kind: "event",
+        eventId: "$foreign",
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (
+      await f.call("/room-cleanup/preview", "POST", {
+        ...roomRequest,
+        roomId: "!cycle:test",
+      })
+    ).status,
+    502,
+  );
+  assert.equal(redactCalls(f).length + purgeCalls(f).length, 0);
+});
+async function runPolicy(f, extra = {}) {
+  const saved = await f.call("/history-policy", "PUT", {
+    enabled: false,
+    retentionDays: 1,
+    scope: "include",
+    rooms: [roomRequest.roomId],
+    confirm: true,
+    ...extra,
+  });
+  assert.equal(saved.status, 200);
+  return (await f.call("/history-policy/run", "POST", { confirm: true })).data
+    .lastResult;
+}
+test("policy redacts skewed old events without moving the exclusive purge fence or touching local senders", async (t) => {
+  const f = await setupRoom(t, [
+    event("local", "m.text", { sender: "@a:test" }),
+    event("old"),
+    event("keep", "m.text", { origin_server_ts: Date.now() }),
+    event("skew", "", {
+      type: "m.room.encrypted",
+      content: { ciphertext: "opaque" },
+    }),
+  ]);
+  const result = await runPolicy(f, { deleteLocalEvents: false });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.counts.redactedEvents, 2);
+  assert.equal(result.roomDetails[0].outOfOrderTs, true);
+  assert.deepEqual(
+    redactCalls(f).map((c) => c.path.split("/").at(-2)),
+    ["$old", "$skew"],
+  );
+  assert.deepEqual(purgeCalls(f)[0].body, {
+    purge_up_to_event_id: "$keep",
+    delete_local_events: false,
+  });
+  assert.ok(
+    f.upstream.calls.indexOf(redactCalls(f)[1]) <
+      f.upstream.calls.indexOf(purgeCalls(f)[0]),
+  );
+});
+test("partial rejection, false acknowledgement and unreadable history never fall back to local purge", async (t) => {
+  const f = await setupRoom(t, [event("one"), event("denied"), event("later")]);
+  const rejected = await runPolicy(f);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.counts.redactedEvents, 1);
+  assert.match(rejected.errors[0].error, /撤回权限/);
+  assert.equal((await runPolicy(f)).ok, false);
+  assert.equal(redactCalls(f)[1].path, redactCalls(f)[2].path);
+  f.upstream.timelines.set(roomRequest.roomId, [
+    event("unverified"),
+    event("fresh", "", { origin_server_ts: Date.now() }),
+  ]);
+  const unverified = await runPolicy(f);
+  assert.equal(unverified.ok, false);
+  assert.match(unverified.errors[0].error, /核实/);
+  assert.equal((await runPolicy(f, { rooms: ["!unknown:test"] })).ok, false);
+  assert.equal(purgeCalls(f).length, 0);
+});
+test("explicit local-only opt-out does not emit federated redactions", async (t) => {
+  const f = await setupRoom(t, [
+    event("old"),
+    event("keep", "", { origin_server_ts: Date.now() }),
+  ]);
+  const result = await runPolicy(f, { syncRedactions: false });
+  assert.equal(result.ok, true);
+  assert.equal(redactCalls(f).length, 0);
+  assert.equal(purgeCalls(f).length, 1);
+});
+test("cancel stops future writes and the shared per-server lock prevents overlapping jobs", async (t) => {
+  const f = await setupRoom(t, [
+    event("slow", "m.image"),
+    event("later", "m.audio"),
+  ]);
+  const { body } = await prepareRoom(f);
+  assert.equal((await f.call("/room-cleanup/run", "POST", body)).status, 200);
+  assert.equal((await f.call("/room-cleanup/run", "POST", body)).status, 409);
+  assert.equal(
+    (await f.call("/tasks/overview")).data.roomCleanup.running,
+    true,
+  );
+  assert.equal(
+    (await f.call("/room-cleanup/cancel", "POST", { jobId: "other" })).status,
+    409,
+  );
+  assert.equal(
+    (await f.call("/room-cleanup/cancel", "POST", { jobId: body.planId }))
+      .status,
+    200,
+  );
+  assert.equal((await finished(f)).ok, false);
+  assert.ok(!redactCalls(f).some((c) => c.path.includes("$later")));
+  assert.equal(purgeCalls(f).length, 0);
 });

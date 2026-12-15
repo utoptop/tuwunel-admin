@@ -1,0 +1,289 @@
+// Only use the disposable matrix.test fixture documented in docs/TESTING.md.
+import assert from "node:assert/strict";
+import { startRust } from "./helpers.mjs";
+const upstream = "http://127.0.0.1:18008",
+  password = "Disposable-Fixture-Only-2026!";
+async function matrix(path, method = "GET", body, token = "") {
+  const r = await fetch(upstream + path, {
+    method,
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  return { status: r.status, data: await r.json() };
+}
+async function register(username) {
+  let registration = await matrix("/_matrix/client/v3/register", "POST", {
+    username,
+    password,
+  });
+  if (registration.status === 401) {
+    const session = registration.data.session;
+    registration = await matrix("/_matrix/client/v3/register", "POST", {
+      username,
+      password,
+      auth: {
+        type: "m.login.registration_token",
+        token: "local-integration-only",
+        session,
+      },
+    });
+    if (registration.status === 401)
+      registration = await matrix("/_matrix/client/v3/register", "POST", {
+        username,
+        password,
+        auth: { type: "m.login.dummy", session },
+      });
+  }
+  if (registration.data.errcode === "M_USER_IN_USE")
+    registration = await matrix("/_matrix/client/v3/login", "POST", {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: username },
+      password,
+    });
+  assert.equal(registration.status, 200, registration.data.error);
+  return registration;
+}
+const registration = await register("admin");
+assert.equal(registration.data.user_id, "@admin:matrix.test");
+const token = registration.data.access_token,
+  app = await startRust({ homeserver: upstream });
+let cookie = "",
+  csrf = "";
+async function api(path, method = "GET", body, expected = 200) {
+  const r = await fetch(app.base + "/api" + path, {
+    method,
+    headers: {
+      Origin: "http://admin.test",
+      Cookie: cookie,
+      "X-CSRF-Token": csrf,
+      "Content-Type": "application/json",
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  const data = await r.json();
+  assert.equal(r.status, expected, JSON.stringify(data));
+  if (path === "/login" && r.ok) {
+    cookie = r.headers.get("set-cookie").split(";")[0];
+    csrf = data.csrf;
+  }
+  return data;
+}
+async function upload(token) {
+  const r = await fetch(
+    upstream + "/_matrix/media/v3/upload?filename=workspace.png",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "image/png",
+      },
+      body: Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=",
+        "base64",
+      ),
+    },
+  );
+  assert.equal(r.status, 200);
+  return (await r.json()).content_uri;
+}
+async function client(path, method = "GET", body, as = token) {
+  const reply = await matrix("/_matrix/client/v3/" + path, method, body, as);
+  assert.equal(reply.status, 200, reply.data.error);
+  return reply.data;
+}
+try {
+  await api("/login", "POST", { accessToken: token });
+  const { room_id: roomId } = await client("createRoom", "POST", {
+    name: "Retention test",
+    preset: "private_chat",
+  });
+  const room = "rooms/" + encodeURIComponent(roomId) + "/";
+  const send = async (msgtype, body, extra = {}) =>
+    (
+      await client(room + "send/m.room.message/" + crypto.randomUUID(), "PUT", {
+        msgtype,
+        body,
+        ...extra,
+      })
+    ).event_id;
+  const peer = await register("observer");
+  const observer = peer.data.access_token;
+  await client(room + "invite", "POST", { user_id: peer.data.user_id });
+  await client(room + "join", "POST", {}, observer);
+  const sync = (since = "") =>
+    client(
+      "sync?timeout=500" + (since ? "&since=" + encodeURIComponent(since) : ""),
+      "GET",
+      undefined,
+      observer,
+    );
+  const mxc = await upload(token);
+  const media = (
+    await client(
+      room + "send/m.room.message/" + crypto.randomUUID(),
+      "PUT",
+      { msgtype: "m.image", body: "image", url: mxc },
+      observer,
+    )
+  ).event_id;
+  const text = await send("m.text", "keep this message");
+  const opaque = (
+    await client(room + "send/m.room.encrypted/" + crypto.randomUUID(), "PUT", {
+      algorithm: "m.megolm.v1.aes-sha2",
+      ciphertext: "opaque",
+    })
+  ).event_id;
+  const timeline = async () =>
+    (
+      await matrix(
+        "/_synapse/admin/v1/" + room + "messages?dir=f&limit=500",
+        "GET",
+        undefined,
+        token,
+      )
+    ).data.chunk;
+  const before = await sync();
+  const preview = async (extra) => {
+    const input = { roomId, deleteLocalEvents: true, ...extra };
+    const plan = await api("/room-cleanup/preview", "POST", input);
+    return { plan, input };
+  };
+  const execute = async ({ plan, input }) => {
+    const start = await api("/room-cleanup/run", "POST", {
+      ...input,
+      confirmRoom: roomId,
+      planId: plan.planId,
+      previewAt: plan.previewAt,
+    });
+    for (let i = 0; i < 100; i++) {
+      const job = await api("/room-cleanup");
+      assert.equal(job.jobId, start.jobId);
+      if (!job.running) {
+        assert.equal(job.ok, true, JSON.stringify(job));
+        return job;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error("cleanup timed out");
+  };
+  const checkSync = async (prior, expected) => {
+    const next = await sync(prior.next_batch);
+    const events = next.rooms?.join?.[roomId]?.timeline?.events || [];
+    const ids = events
+      .filter((e) => e.type === "m.room.redaction")
+      .map((e) => e.redacts || e.content.redacts);
+    assert.deepEqual(
+      ids.sort(),
+      expected.sort(),
+      JSON.stringify(events.map((e) => e.type)),
+    );
+    return next;
+  };
+  const first = await preview({ kind: "media" });
+  assert.equal(first.plan.matched, 1);
+  assert.equal(first.plan.encryptedSkipped, 1);
+  assert.equal((await execute(first)).redactedEvents, 1);
+  const middle = await checkSync(before, [media]);
+  const remaining = await timeline();
+  assert.ok(
+    remaining.find((e) => e.event_id === media).unsigned.redacted_because,
+  );
+  assert.equal(
+    remaining.find((e) => e.event_id === text).content.body,
+    "keep this message",
+  );
+  assert.equal(
+    remaining.find((e) => e.event_id === opaque).content.ciphertext,
+    "opaque",
+  );
+  assert.equal((await preview({ kind: "media" })).plan.matched, 0);
+  const file = await fetch(
+    upstream + "/_matrix/client/v1/media/download/" + mxc.slice(6),
+    { headers: { Authorization: "Bearer " + token } },
+  );
+  assert.equal(file.status, 200);
+  await file.arrayBuffer();
+  console.log(
+    "Media-only cleanup verified via second device /sync, ciphertext skipped, shared MXC preserved.",
+  );
+  const edge = await send("m.text", "boundary");
+  const second = await preview({ kind: "event", eventId: edge });
+  assert.equal(second.plan.matched, 2);
+  const completed = await execute(second);
+  assert.equal(completed.redactedEvents, 2);
+  await checkSync(middle, [text, opaque]);
+  const after = await timeline();
+  assert.ok(after.some((e) => e.event_id === edge));
+  assert.ok(!after.some((e) => [text, opaque, media].includes(e.event_id)));
+  console.log(
+    "Event boundary retained, old records purged, two redactions received after purge.",
+  );
+  await new Promise((r) => setTimeout(r, 100));
+  const third = await preview({ kind: "time", beforeTs: Date.now() });
+  assert.equal(third.plan.matched, 1);
+  assert.equal((await execute(third)).redactedEvents, 1);
+  assert.ok(!(await timeline()).some((e) => e.event_id === edge));
+  console.log("Time-based cleanup passed with no newer messages.");
+  const privateRoom = (
+    await client(
+      "createRoom",
+      "POST",
+      { name: "Permission test", preset: "private_chat" },
+      observer,
+    )
+  ).room_id;
+  const prefix = "rooms/" + encodeURIComponent(privateRoom) + "/";
+  const untouched = (
+    await client(
+      prefix + "send/m.room.message/" + crypto.randomUUID(),
+      "PUT",
+      { msgtype: "m.text", body: "protected" },
+      observer,
+    )
+  ).event_id;
+  const boundary = (
+    await client(
+      prefix + "send/m.room.message/" + crypto.randomUUID(),
+      "PUT",
+      { msgtype: "m.text", body: "kept" },
+      observer,
+    )
+  ).event_id;
+  const scope = {
+    roomId: privateRoom,
+    kind: "event",
+    eventId: boundary,
+    deleteLocalEvents: true,
+  };
+  const guarded = await api("/room-cleanup/preview", "POST", scope);
+  await api("/room-cleanup/run", "POST", {
+    ...scope,
+    confirmRoom: privateRoom,
+    planId: guarded.planId,
+    previewAt: guarded.previewAt,
+  });
+  let failed;
+  for (let i = 0; i < 100; i++) {
+    failed = await api("/room-cleanup");
+    if (!failed.running) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(
+    (
+      await client(
+        prefix + "event/" + encodeURIComponent(untouched),
+        "GET",
+        undefined,
+        observer,
+      )
+    ).content.body,
+    "protected",
+  );
+  console.log("Non-member admin denied. Peer message remains readable.");
+} finally {
+  await app.stop();
+}

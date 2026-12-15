@@ -2,7 +2,9 @@
 
 ## 自动化测试
 
-Rust 1.5.0 的 `npm test` 包含 **8 项 Rust 测试 + 38 项 HTTP 集成测试 + 1 项发布清理范围测试**（共 47 项检查）。HTTP 测试启动实际编译后的 Rust 二进制，连接隔离的本地 Matrix 模拟服务，不是对旧 Node 服务器进行测试。
+1.6.0 的 `npm run check` 包含 15 项 Rust 测试、53 项 Node 测试和前端生产构建。HTTP 测试启动实际编译后的 Rust 二进制，连接隔离的本地 Matrix 模拟服务。
+
+消息清理回归测试覆盖超过 500 条事件的分页、游标循环、媒体和密文筛选、事件边界、远端用户筛选、时间戳乱序、预览范围变化、权限拒绝、撤回未生效、停止任务、旧策略升级与任务互斥。
 
 覆盖管理员与非管理员登录、Cookie、Origin/CSRF、白名单与路径编码、请求大小、写操作确认、上游不支持错误、计划凭据加密与重载、清理参数、部分失败、权限撤销、退出及登录限速。
 
@@ -23,6 +25,15 @@ Rust 1.5.0 的 `npm test` 包含 **8 项 Rust 测试 + 38 项 HTTP 集成测试 
 - 头像必须使用当前会话：认证缩略图、旧端点回退、跨服务器请求拒绝、SVG/HTML/超大响应和重定向防护。
 
 `npm run build` 执行 TypeScript 检查和 Vite 生产构建。Docker 镜像有独立的生产构建与健康检查。
+
+## 1.6 消息撤回专项实测
+
+2026-12-15 使用下方方法创建无挂载的独立测试容器，镜像 `jevolk/tuwunel:main`，摘要 `sha256:907a3c83580c027a8af4b8c205cccea0e5f08a8235a3447fd6a7bebbf3f874ea`。在新容器中执行 `cargo build` 和 `node tests/real-redaction-smoke.mjs`。
+
+- 两个不同账号加入同一房间。管理员撤回成员发送的图片，成员通过增量 `/sync` 收到对应的 `m.room.redaction`。原始 PNG 文件仍然可下载，文字和不透明加密事件不受影响。
+- 使用事件 ID 清理历史后，边界消息保留，两条旧消息的撤回仍通过同步到达，服务端时间线中原记录已移除。再按时间清理最后一条过期消息。
+- 在管理员未加入的另一间私密房间，撤回失败，原发送者仍能读取消息。
+- 使用符合事件结构的密文样本，没有执行端到端密钥协商。此测试不包含跨服务器联邦和具体客户端 UI。
 
 ## 真实 Tuwunel 冒烟测试
 
@@ -47,6 +58,8 @@ docker run -d --rm --name tuwunel-admin-integration \
 # 待 /_matrix/client/versions 返回成功后执行
 cargo build
 node tests/real-smoke.mjs
+# 以下专项测试建议单独启动全新的上述容器运行，避免累计登录触发限流
+node tests/real-redaction-smoke.mjs
 docker stop tuwunel-admin-integration
 ```
 
