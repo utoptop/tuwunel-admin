@@ -98,7 +98,7 @@
 
 采集器格式与 Docker 部署参见 [服务器监测](observability.md)。注册 IP 来自可信成功注册日志，而非 whois；读取配置再次使用字段白名单过滤，不向浏览器返回秘密配置。
 
-## 1.7.2 消息保留与单房间任务
+## 1.7.3 消息保留与单房间任务
 
 这些管理台接口需要已验证的管理员会话。写请求和预览均需要合法 Origin 与 `X-CSRF-Token`。单房间任务和消息保留策略共享同一 homeserver 的执行锁。任务运行中可通过 `/api/tasks/overview` 的 `roomCleanup` 查看进度。
 
@@ -112,6 +112,18 @@
 | POST | `/api/room-cleanup/run` | 提交原预览参数及 `planId`、`previewAt`、`confirmRoom`。确认值须为完整房间 ID。校验会话和目标范围后后台执行 |
 | GET | `/api/room-cleanup` | 当前服务器最近一次单房间任务。运行状态只保存在内存中，结束后保留审计。`redactedEvents` 为服务器接受数，`purgedEvents` 为本机清理统计，未知时为 null |
 | POST | `/api/room-cleanup/cancel` | 传当前任务 `jobId` 停止后续操作，不会回滚已提交的操作 |
+
+### 历史记录与位置共享
+
+策略的 `redactProfileHistory` 启用旧成员昵称、头像及旧房间名称、头像、主题的撤回。`redactExpiredShares` 为已结束的共享状态卡片启用撤回。两项均要求 `syncRedactions: true`。缺失字段在已保存策略中按关闭读取。新面板创建策略时默认选中已结束的共享卡片。执行前按类型与状态键匹配当前事件 ID，缺失、重复或跨房间的状态会阻止资料清理。普通定位和坐标消息随历史处理。
+
+单房间新增以下参数，执行时原样提交预览输入与确认信息。
+
+- `kind: "redacted"` 需要 `beforeTs`。仅处理具有服务器撤回标记的原记录及撤回通知。第一条未确认撤回的普通事件、时间边界或最后一个事件会形成受保护的排他边界。只调用历史删除接口，不发送新撤回。
+- `kind: "location"` 支持可选 `beforeTs`。识别 `m.location`、`m.room.message` 中的定位、编辑、`m.beacon`、`m.beacon_info` 及对应 MSC3488 和 MSC3672 类型。保留活动的共享卡片，跳过密文。只发送撤回，不删除整段时间线。
+- `kind: "time"` 可选 `redactProfileHistory`，并自动处理过期且已结束的共享卡片。其他单房间模式不接受开启资料撤回。
+- 范围预览中的 `profileHistory`、`locationHistory` 分别列出资料和位置事件的分类与无法同步数量。这些匹配项已经包含在总数中。`redactionNotices` 统计过期通知，`deferredRedactions` 提示受边界保护的撤回记录。
+- 原生任务返回完成后，面板按原排他边界回读本机时间线。若边界丢失或仍有目标记录，任务会报告失败。服务器无法提供统计时 `purgedEvents` 可能为空，`verifiedPurgedEvents` 单独统计经回读确认已移除的预期记录。已提交的删除不能回滚。
 
 单房间媒体预览的请求示例如下。
 

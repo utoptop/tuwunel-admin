@@ -4,6 +4,8 @@ import { useEffect, useState, useMemo } from "react";
 import {
   CalendarClock,
   FileImage,
+  MapPin,
+  Eraser,
   ListEnd,
   LoaderCircle,
   ScanSearch,
@@ -22,8 +24,10 @@ import { Badge, Button, ErrorBox } from "./ui";
 
 const modes = [
   ["media", "媒体消息", FileImage],
+  ["location", "位置共享", MapPin],
   ["time", "按时间", CalendarClock],
   ["event", "按事件 ID", ListEnd],
+  ["redacted", "已撤回记录", Eraser],
   ["replay", "补发撤回", Send],
 ] as const;
 export type CleanupKind = (typeof modes)[number][0];
@@ -50,6 +54,9 @@ export function RoomCleanup({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
+  const [profiles, setProfiles] = useState(false);
+  const redacted = kind === "redacted";
+  const locations = kind === "location";
   const media = kind === "media";
   const replay = kind === "replay";
   const [source, setSource] = useState("");
@@ -96,6 +103,7 @@ export function RoomCleanup({
     roomId,
     kind,
     deleteLocalEvents: replay || includeLocal,
+    ...(kind === "time" ? { redactProfileHistory: profiles } : {}),
     ...(replay ? { eventIds: parsed.ids } : {}),
     ...(kind === "event"
       ? { eventId: eventId.trim() }
@@ -189,13 +197,18 @@ export function RoomCleanup({
             )}
           </div>
           <div>
-            已提交撤回 {job.redactedEvents} / {job.matched} 条
+            {job.kind === "redacted"
+              ? "原生清理"
+              : `已提交撤回 ${job.redactedEvents} / ${job.matched} 条`}
             {job.verifiedRedactions > 0 &&
               ` · 已核验 ${job.verifiedRedactions} 条`}
             {job.kind !== "media" &&
+              job.kind !== "location" &&
               job.kind !== "replay" &&
               !running &&
               ` · 本机清理 ${job.purgedEvents ?? "未知"} 条事件`}
+            {job.verifiedPurgedEvents > 0 &&
+              ` · 时间线确认移除 ${job.verifiedPurgedEvents} 条`}
             {job.encryptedSkipped > 0 &&
               ` · 跳过 ${job.encryptedSkipped} 条密文`}
           </div>
@@ -216,6 +229,7 @@ export function RoomCleanup({
               onClick={() => {
                 invalidate();
                 setKind(key);
+                setProfiles(false);
                 setBefore("");
                 setEventId("");
               }}
@@ -228,18 +242,26 @@ export function RoomCleanup({
       )}
       <div className="cleanup-explainer">
         <strong>
-          {replay
-            ? "给已从本机删除的消息补发撤回"
-            : media
-              ? "只撤回此房间内的媒体消息"
-              : "先向客户端发送撤回，再清理本机历史"}
+          {redacted
+            ? "从本机时间线清除已撤回记录"
+            : replay
+              ? "给已从本机删除的消息补发撤回"
+              : locations
+                ? "只撤回位置消息与已结束的共享卡片"
+                : media
+                  ? "只撤回此房间内的媒体消息"
+                  : "先向客户端发送撤回，再清理本机历史"}
         </strong>
         <p>
-          {replay
-            ? "仅处理时间线中已找不到原消息、也没有撤回记录的 ID。服务器无法核实缺失消息的来源，请确认它们属于当前房间。不会清理任何本机记录。"
-            : media
-              ? "识别图片、视频、音频、语音、文件和贴纸。保留文字、房间状态和共享媒体文件。无法识别类型的加密消息会跳过。"
-              : "清理指定边界之前的消息，包括加密消息。保留边界事件和房间状态。撤回失败时停止此房间的本机清理。"}
+          {redacted
+            ? "只处理截止时间前已确认撤回的原记录和过期撤回通知。遇到首条普通消息即停止，不会跨过它删除后续记录。保留房间状态，不发送新撤回。"
+            : replay
+              ? "仅处理时间线中已找不到原消息、也没有撤回记录的 ID。服务器无法核实缺失消息的来源，请确认它们属于当前房间。不会清理任何本机记录。"
+              : locations
+                ? "识别普通位置、定位编辑、坐标更新和已结束的共享卡片。保留仍在共享的卡片，跳过无法识别类型的密文。不会清理其他消息。"
+                : media
+                  ? "识别图片、视频、音频、语音、文件和贴纸。保留文字、房间状态和共享媒体文件。无法识别类型的加密消息会跳过。"
+                  : "清理指定边界之前的消息，包括加密消息。保留边界事件及当前资料。按时间清理也会撤回已结束的共享卡片。撤回失败时停止此房间的本机清理。"}
         </p>
       </div>
       {replay ? (
@@ -319,7 +341,13 @@ export function RoomCleanup({
       ) : (
         <label className="field">
           <span>
-            截止时间（本地时间{media ? "，留空选择全部媒体消息" : ""}）
+            截止时间（本地时间
+            {media
+              ? "，留空选择全部媒体消息"
+              : locations
+                ? "，留空选择全部已结束的共享和定位"
+                : ""}
+            ）
           </span>
           <input
             type="datetime-local"
@@ -328,6 +356,26 @@ export function RoomCleanup({
             onChange={(e) => {
               invalidate();
               setBefore(e.target.value);
+            }}
+          />
+        </label>
+      )}
+      {kind === "time" && (
+        <label className="switch-row">
+          <span>
+            <strong>撤回过期的历史资料</strong>
+            <small>
+              仅清除被替换的成员与房间资料，保留入房时间和当前状态。
+            </small>
+          </span>
+          <input
+            type="checkbox"
+            role="switch"
+            disabled={blocked}
+            checked={profiles}
+            onChange={(e) => {
+              invalidate();
+              setProfiles(e.target.checked);
             }}
           />
         </label>
@@ -356,7 +404,7 @@ export function RoomCleanup({
           disabled={
             blocked ||
             (replay && !parsed.ids.length) ||
-            (kind === "time" && !before) ||
+            ((kind === "time" || redacted) && !before) ||
             (kind === "event" && !eventId.trim().startsWith("$"))
           }
           onClick={() => submit("preview")}
@@ -379,17 +427,26 @@ export function RoomCleanup({
           </div>
           <div className="cleanup-stats">
             <div>
-              <small>待撤回</small>
-              <strong>{preview.matched.toLocaleString()}</strong>
+              <small>{redacted ? "过期撤回通知" : "待撤回"}</small>
+              <strong>
+                {(redacted
+                  ? preview.redactionNotices
+                  : preview.matched
+                ).toLocaleString()}
+              </strong>
             </div>
             <div>
               <small>
-                {replay ? "原消息仍在" : media ? "跳过密文" : "本机可清理事件"}
+                {replay
+                  ? "原消息仍在"
+                  : media || locations
+                    ? "跳过密文"
+                    : "本机可清理事件"}
               </small>
               <strong>
                 {(replay
                   ? preview.presentEvents
-                  : media
+                  : media || locations
                     ? preview.encryptedSkipped
                     : preview.purgeableEvents
                 ).toLocaleString()}
@@ -408,6 +465,28 @@ export function RoomCleanup({
               </strong>
             </div>
           </div>
+          {redacted && preview.deferredRedactions > 0 && (
+            <div className="notice warning">
+              {preview.deferredRedactions}{" "}
+              条记录位于保留边界或之后。为保护正常消息，本次会保留这些记录。
+            </div>
+          )}
+          {preview.locationHistory &&
+            (locations || preview.locationHistory.matched > 0) && (
+              <small className="muted">
+                定位 {preview.locationHistory.pins} · 坐标更新{" "}
+                {preview.locationHistory.updates} · 已结束卡片{" "}
+                {preview.locationHistory.sessions} · 受保护卡片{" "}
+                {preview.locationHistory.protected}
+              </small>
+            )}
+          {kind === "time" && profiles && preview.profileHistory && (
+            <small className="muted">
+              旧成员资料 {preview.profileHistory.member} · 旧房间资料{" "}
+              {preview.profileHistory.room} · 保护当前资料{" "}
+              {preview.profileHistory.current}
+            </small>
+          )}
           {preview.outOfOrderTs && (
             <div className="notice warning">
               检测到时间戳乱序。只清理首条未过期消息之前的本机记录，后续过期消息仍会撤回。
@@ -438,14 +517,20 @@ export function RoomCleanup({
             <span className="muted">没有可操作的消息。</span>
           ) : (
             <>
-              <p>
-                {preview.moderator
-                  ? "以已授权房管身份撤回目标事件。"
-                  : preview.adminRedaction
-                    ? "使用服务器管理员接口，无需入房。服务器将以原本地发送者身份撤回对应消息。"
-                    : "将使用当前管理员账号的房间权限执行。"}
-                客户端和联邦服务器同步后可收到撤回通知。此操作无法撤销。
-              </p>
+              {redacted ? (
+                <p>
+                  将由服务器管理员直接清理，无法恢复。客户端已缓存的占位可能仍会显示。
+                </p>
+              ) : (
+                <p>
+                  {preview.moderator
+                    ? "以已授权房管身份撤回目标事件。"
+                    : preview.adminRedaction
+                      ? "使用服务器管理员接口，无需入房。服务器将以原本地发送者身份撤回对应消息。"
+                      : "将使用当前管理员账号的房间权限执行。"}
+                  客户端和联邦服务器同步后可收到撤回通知。此操作无法撤销。
+                </p>
+              )}
               <label className="field">
                 <span>输入完整房间 ID 确认</span>
                 <code>{roomId}</code>
@@ -464,11 +549,15 @@ export function RoomCleanup({
                 <Undo2 size={15} />
                 {busy === "run"
                   ? "正在核对范围…"
-                  : replay
-                    ? `补发 ${preview.matched} 条撤回`
-                    : media
-                      ? `撤回 ${preview.matched} 条媒体消息`
-                      : "撤回并清理历史"}
+                  : redacted
+                    ? `原生删除 ${preview.purgeableEvents} 条记录`
+                    : replay
+                      ? `补发 ${preview.matched} 条撤回`
+                      : locations
+                        ? `撤回 ${preview.matched} 条位置事件`
+                        : media
+                          ? `撤回 ${preview.matched} 条媒体消息`
+                          : "撤回并清理历史"}
               </Button>
             </>
           )}

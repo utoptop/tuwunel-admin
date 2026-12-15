@@ -5,6 +5,8 @@ use sha2::{Digest, Sha256};
 #[serde(rename_all = "lowercase")]
 pub(super) enum Kind {
     Media,
+    Location,
+    Redacted,
     Time,
     Event,
     Replay,
@@ -19,6 +21,8 @@ pub(super) struct Selection<'a> {
     pub delete_local: bool,
     pub server: &'a str,
     pub admin_redaction: bool,
+    pub redact_profile_history: bool,
+    pub redact_expired_shares: bool,
 }
 
 pub(super) fn valid_event_id(id: &str) -> bool {
@@ -65,6 +69,11 @@ pub(super) async fn scan(
     timeout: Option<u64>,
 ) -> Result<RoomInspection> {
     let mut out = RoomInspection::default();
+    let current = if sel.redact_profile_history {
+        profiles::snapshot(matrix, token, room, timeout).await?
+    } else {
+        profiles::Snapshot::new()
+    };
     if sel.admin_redaction && sel.kind != Kind::Replay {
         out.admin = Some(admin::AdminPlan::default());
     }
@@ -111,6 +120,19 @@ pub(super) async fn scan(
                 .filter(|s| s.starts_with('@') && s.contains(':'))
                 .ok_or_else(invalid)?;
             let state = ev.get("state_key").is_some();
+            if !state
+                && matches!(
+                    ty,
+                    "m.room.member"
+                        | "m.room.name"
+                        | "m.room.topic"
+                        | "m.room.avatar"
+                        | "m.room.create"
+                        | "m.room.power_levels"
+                )
+            {
+                return Err(invalid());
+            }
             let local = sender_is_local(sender, sel.server);
             let admin_message = matches!(ty, "m.room.message" | "m.room.encrypted");
             if let Some(plan) = &mut out.admin
@@ -168,22 +190,73 @@ pub(super) async fn scan(
             if !expired {
                 // A purge is ordered by stream position, NOT by origin_server_ts.
                 // Never move this fence past newer content to catch a late old event.
-                if sel.kind != Kind::Media {
+                if !matches!(sel.kind, Kind::Media | Kind::Location) {
                     out.boundary_event_id.get_or_insert_with(|| id.to_owned());
                 }
                 continue;
             }
             if state {
                 out.state_events_before_cutoff += 1;
+                if location::info(ty) && sel.redact_expired_shares && (sel.delete_local || !local) {
+                    if ev["unsigned"]["redacted_because"].is_object() {
+                        if content.as_object().is_some_and(|c| c.is_empty()) {
+                            out.redacted_ids.insert(id.to_owned());
+                            out.already_redacted += 1;
+                        }
+                    } else if out.locations.select_session(ev, id, sender) {
+                        if !local && let Some(plan) = &mut out.admin {
+                            plan.remote += 1;
+                        }
+                        out.targets.push(id.to_owned());
+                    }
+                } else if sel.kind == Kind::Time
+                    && (sel.delete_local || !local)
+                    && out.profiles.inspect(
+                        ev,
+                        id,
+                        &current,
+                        sel.redact_profile_history,
+                        &mut out.redacted_ids,
+                    )?
+                {
+                    if let Some(plan) = &mut out.admin {
+                        if !local {
+                            plan.remote += 1;
+                        } else if ty == "m.room.member" && ev["state_key"] == sender {
+                            // The admin task only accepts joined membership events.
+                            // The slot must contain no protected event at this timestamp.
+                            plan.slots
+                                .entry((sender.to_owned(), ts))
+                                .or_default()
+                                .ids
+                                .push(id.to_owned());
+                        }
+                    }
+                    out.targets.push(id.to_owned());
+                }
+                continue;
+            }
+            // The purge API deletes a prefix. In redacted-only mode the
+            // first ordinary event is an immutable fence, even for empty
+            // content. Never infer a redaction from an empty object alone.
+            let notice = ty == "m.room.redaction";
+            let confirmed = ev["unsigned"]["redacted_because"].is_object();
+            if sel.kind == Kind::Redacted && !confirmed && !notice {
+                out.boundary_event_id.get_or_insert_with(|| id.to_owned());
                 continue;
             }
             if !sel.delete_local && local {
                 out.skipped_local_messages += 1;
                 continue;
             }
-            if sel.kind != Kind::Media {
+            if !matches!(sel.kind, Kind::Media | Kind::Location) {
                 if out.boundary_event_id.is_some() {
-                    out.out_of_order_ts = true;
+                    if confirmed || notice {
+                        out.deferred_redactions += 1;
+                    }
+                    if sel.kind != Kind::Redacted {
+                        out.out_of_order_ts = true;
+                    }
                 } else {
                     out.purgeable += 1;
                     last_purgeable = true;
@@ -191,7 +264,8 @@ pub(super) async fn scan(
                     fingerprint.update([0]);
                 }
             }
-            if ty == "m.room.redaction" {
+            if notice {
+                out.old_notices += 1;
                 continue;
             }
             let redacted = ev["unsigned"]["redacted_because"].is_object()
@@ -204,12 +278,18 @@ pub(super) async fn scan(
                 }
                 continue;
             }
-            if sel.kind == Kind::Media {
+            let location = sel.kind != Kind::Media
+                && out
+                    .locations
+                    .select_point(ty, content, id, sel.kind == Kind::Location);
+            if matches!(sel.kind, Kind::Media | Kind::Location) {
                 if ty == "m.room.encrypted" {
                     out.encrypted_skipped += 1;
                     continue;
                 }
-                if !is_media(ty, content) {
+                if (sel.kind == Kind::Media && !is_media(ty, content))
+                    || (sel.kind == Kind::Location && !location)
+                {
                     continue;
                 }
             }
@@ -242,11 +322,14 @@ pub(super) async fn scan(
         if sel.kind == Kind::Event {
             return Err(AppError::new(400, "指定事件不在此房间的可读时间线中"));
         }
-        if sel.kind == Kind::Time {
+        if matches!(sel.kind, Kind::Time | Kind::Redacted) {
             out.all_before_cutoff = true;
             out.boundary_event_id = last;
             if last_purgeable {
                 out.tail_eligible = true;
+                if sel.kind == Kind::Redacted {
+                    out.deferred_redactions += 1;
+                }
                 out.purgeable -= 1;
             }
         }
@@ -274,10 +357,15 @@ pub(super) async fn scan(
     if let Some(plan) = &mut out.admin {
         plan.prepare(matrix, token, room, &out.targets).await?;
     }
-    out.reason = Some(if out.out_of_order_ts {
+    out.reason = Some(if sel.kind == Kind::Redacted {
+        format!(
+            "可原生删除 {} 条已撤回记录与过期通知，受边界保护 {} 条",
+            out.purgeable, out.deferred_redactions
+        )
+    } else if out.out_of_order_ts {
         "消息时间乱序，保留首条未过期事件及之后的本机记录，过期消息仍可单独撤回".into()
     } else if out.eligible_messages > 0 {
-        format!("匹配 {} 条未撤回消息", out.eligible_messages)
+        format!("匹配 {} 条待撤回事件", out.eligible_messages)
     } else if out.skipped_local_messages > 0 {
         format!("已排除 {} 条本地用户消息", out.skipped_local_messages)
     } else if out.purgeable > 0 {

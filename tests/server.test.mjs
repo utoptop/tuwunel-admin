@@ -9,6 +9,8 @@ import { startRust } from "./helpers.mjs";
 async function fake(t) {
   const calls = [];
   const redacted = new Set();
+  const completedPurges = new Map();
+  let ignorePurge = false;
   const timelines = new Map();
   const memberships = new Set([
     "!diag_none:test",
@@ -151,6 +153,20 @@ async function fake(t) {
     );
     if (msgMatch && req.method === "GET") {
       const roomId = msgMatch[1];
+      if (completedPurges.has(roomId)) {
+        const boundary = completedPurges.get(roomId);
+        completedPurges.delete(roomId);
+        return send({
+          chunk: [
+            {
+              type: "m.room.message",
+              sender: "@a:test",
+              event_id: boundary,
+              origin_server_ts: Date.now(),
+            },
+          ],
+        });
+      }
       const nowMs = Date.now();
       if (roomId === "!cycle:test") return send({ chunk: [], end: "same" });
       if (timelines.has(roomId)) {
@@ -289,6 +305,22 @@ async function fake(t) {
           404,
         );
       }
+      const { purge_up_to_event_id: boundary, delete_local_events: local } =
+        JSON.parse(text);
+      const timeline = timelines.get(roomId);
+      if (timeline && !ignorePurge) {
+        const fence = timeline.findIndex((e) => e.event_id === boundary);
+        assert.ok(fence >= 0);
+        timelines.set(
+          roomId,
+          timeline.filter(
+            (e, i) =>
+              i >= fence ||
+              "state_key" in e ||
+              (!local && e.sender.endsWith(":test")),
+          ),
+        );
+      } else if (!timeline) completedPurges.set(roomId, boundary);
       return send({ purge_id: `purge-${roomId}` });
     }
     const statusMatch = decodeURIComponent(url.pathname).match(
@@ -358,6 +390,7 @@ async function fake(t) {
     timelines,
     memberships,
     adminTask,
+    setIgnorePurge: (v) => (ignorePurge = v),
     setRoles: (v) => (roomRoles = v),
     setAdmin: (v) => (isAdmin = v),
     setRemoteFailure: (v) => (failRemote = v),
@@ -1692,4 +1725,204 @@ test("an administrator joined without moderation power can still use the local s
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(taskCalls(f).length, 1);
   assert.equal(redactCalls(f).length, 0);
+});
+
+const oldState = (id, type, key, content, extra = {}) =>
+  event(id, "", {
+    sender: "@a:test",
+    type,
+    state_key: key,
+    content,
+    ...extra,
+  });
+const memberState = (id, name, extra = {}) =>
+  oldState(
+    id,
+    "m.room.member",
+    "@a:test",
+    { membership: "join", displayname: name, avatar_url: "mxc://test/" + id },
+    extra,
+  );
+const policyPreview = (f, settings = {}) =>
+  f.call("/history-policy/preview", "POST", {
+    retentionDays: 1,
+    scope: "include",
+    rooms: [roomRequest.roomId],
+    ...settings,
+  });
+const profiles = { redactProfileHistory: true };
+test("opt-in profile cleanup strips superseded fields, never current state, auth events, excluded senders or newer events", async (t) => {
+  const current = memberState("current", "Now");
+  const name = oldState("room", "m.room.name", "", { name: "New" });
+  const f = await setupRoom(t, [
+    memberState("old", "Before"),
+    current,
+    oldState("roomold", "m.room.name", "", { name: "Old" }),
+    name,
+    oldState("leave", "m.room.member", "@a:test", {
+      membership: "leave",
+      reason: "do not touch",
+    }),
+    oldState("pl", "m.room.power_levels", "", { users: {} }),
+    oldState("create", "m.room.create", "", { creator: "@a:test" }),
+    memberState("newer", "Newer", { origin_server_ts: Date.now() }),
+  ]);
+  f.upstream.setRoles([current, name]);
+  assert.equal((await policyPreview(f)).data.totalProfileEvents, 0);
+  assert.equal(
+    (await policyPreview(f, { ...profiles, deleteLocalEvents: false })).data
+      .totalProfileEvents,
+    0,
+  );
+  const p = (await policyPreview(f, profiles)).data;
+  assert.equal(p.totalProfileEvents, 2);
+  assert.equal(p.rooms[0].profileHistory.current, 2);
+  assert.equal(p.totalPurgeableEvents, 0);
+  assert.doesNotMatch(JSON.stringify(p), /"Before"|mxc:\/\/test/);
+  const report = await runPolicy(f, profiles);
+  assert.equal(report.ok, true, JSON.stringify(report));
+  assert.equal(report.counts.verifiedRedactions, 2);
+  assert.deepEqual(
+    redactCalls(f).map((c) => c.path.split("/redact/")[1].split("/")[0]),
+    ["$old", "$roomold"],
+  );
+  assert.equal(purgeCalls(f).length, 0);
+  assert.equal((await policyPreview(f, profiles)).data.totalProfileEvents, 0);
+});
+test("missing or conflicting current state blocks profile redaction and the regular purge", async (t) => {
+  const f = await setupRoom(t, [
+    event("first"),
+    memberState("historical", "Former"),
+    event("safe", "m.text", { origin_server_ts: Date.now() }),
+  ]);
+  for (const current of [
+    [],
+    [memberState("a", "A"), memberState("b", "B")],
+    [memberState("x", "bad", { room_id: "!other:test" })],
+  ]) {
+    f.upstream.setRoles(current);
+    const r = await runPolicy(f, { ...profiles, allowUnsyncedPurge: true });
+    assert.equal(r.ok, false);
+  }
+  assert.equal(redactCalls(f).length + purgeCalls(f).length, 0);
+  assert.equal(
+    (await policyPreview(f, { syncRedactions: false, ...profiles })).status,
+    400,
+  );
+});
+test("a local admin task may redact a former member profile only in its own protected timestamp slot", async (t) => {
+  const current = memberState("now", "Present", { origin_server_ts: 101 });
+  const f = await outside(t, [memberState("former", "Old"), current]);
+  f.upstream.setRoles([current]);
+  const result = await runPolicy(f, profiles);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.counts.verifiedRedactions, 1);
+  assert.equal(taskCalls(f)[0].body.before_ts, 100);
+  assert.equal(taskCalls(f)[0].body.after_ts, 100);
+});
+test("location-only cleanup covers both beacon namespaces and edited pins while keeping other data, active sharing and ciphertext", async (t) => {
+  const now = Date.now();
+  const beacon = (id, ns, content) =>
+    oldState(id, ns + ".beacon_info", "@a:test", content);
+  const f = await setupRoom(t, [
+    event("photo", "m.image"),
+    event("pin", "m.location"),
+    event("edit", "m.text", {
+      content: { "m.new_content": { msgtype: "m.location" } },
+    }),
+    event("map", "", {
+      type: "org.matrix.msc3488.location",
+      content: { uri: "geo:0,0" },
+    }),
+    beacon("ended", "m", { live: true, "m.ts": 100, timeout: 20 }),
+    beacon("stop", "org.matrix.msc3672", { live: false }),
+    event("position", "", {
+      type: "m.beacon",
+      content: { "m.relates_to": { event_id: "$ended" } },
+    }),
+    beacon("current", "m", { live: true, "m.ts": now, timeout: 300000 }),
+    event("protected", "", {
+      type: "org.matrix.msc3672.beacon",
+      content: { "m.relates_to": { event_id: "$current" } },
+    }),
+    beacon("unknown", "m", { live: true }),
+    event("cipher", "", {
+      type: "m.room.encrypted",
+      content: { ciphertext: "hidden" },
+    }),
+    event("maplink", "m.text", {
+      content: { msgtype: "m.text", body: "geo:0,0" },
+    }),
+  ]);
+  const { preview, body } = await prepareRoom(f, { kind: "location" });
+  assert.equal(preview.matched, 6);
+  assert.equal(preview.encryptedSkipped, 1);
+  assert.deepEqual(preview.locationHistory, {
+    matched: 6,
+    pins: 3,
+    updates: 1,
+    sessions: 2,
+    protected: 2,
+    unsynced: 0,
+  });
+  assert.equal(preview.purgeableEvents, 0);
+  assert.equal((await f.call("/room-cleanup/run", "POST", body)).status, 200);
+  const job = await finished(f);
+  assert.equal(job.verifiedRedactions, 6, JSON.stringify(job));
+  assert.deepEqual(
+    redactCalls(f).map((c) => c.path.split("/redact/")[1].split("/")[0]),
+    ["$pin", "$edit", "$map", "$ended", "$stop", "$position"],
+  );
+  assert.equal(purgeCalls(f).length, 0);
+});
+test("retention includes ended sharing state by opt-in even when no messages remain", async (t) => {
+  const f = await setupRoom(t, [
+    oldState("expired", "org.matrix.msc3672.beacon_info", "@a:test", {
+      live: false,
+    }),
+  ]);
+  assert.equal((await policyPreview(f)).data.totalEligibleMessages, 0);
+  const r = await runPolicy(f, { redactExpiredShares: true });
+  assert.equal(r.counts.verifiedRedactions, 1);
+  assert.equal(purgeCalls(f).length, 0);
+});
+
+test("redacted-only native purge stops at an unredacted event even when it has empty content", async (t) => {
+  const removed = (id) =>
+    event(id, "", {
+      content: {},
+      unsigned: { redacted_because: { type: "m.room.redaction" } },
+    });
+  const f = await outside(t, [
+    removed("gone"),
+    event("receipt", "", { type: "m.room.redaction" }),
+    memberState("member", "current"),
+    event("fence", "", { content: {} }),
+    removed("blocked"),
+  ]);
+  const { body, preview } = await prepareRoom(f, {
+    kind: "redacted",
+    beforeTs: Date.now() - 1000,
+  });
+  assert.equal(preview.purgeableEvents, 2);
+  assert.equal(preview.deferredRedactions, 1);
+  assert.equal(preview.matched, 0);
+  assert.equal((await f.call("/room-cleanup/run", "POST", body)).status, 200);
+  const job = await finished(f);
+  assert.equal(job.verifiedPurgedEvents, 2, JSON.stringify(job));
+  assert.equal(purgeCalls(f)[0].body.purge_up_to_event_id, "$fence");
+  assert.equal(redactCalls(f).length + taskCalls(f).length, 0);
+  assert.deepEqual(
+    f.upstream.timelines.get(roomRequest.roomId).map((e) => e.event_id),
+    ["$member", "$fence", "$blocked", "$keep"],
+  );
+});
+test("a completed native purge that leaves original events visible is reported as a failure", async (t) => {
+  const f = await outside(t, [localEvent("old", 123)]);
+  f.upstream.setIgnorePurge(true);
+  const result = await runPolicy(f);
+  assert.equal(result.ok, false);
+  assert.match(result.errors[0].error, /仍有 1 条/);
+  assert.equal(result.counts.verifiedPurgedEvents, 0);
+  assert.equal(result.counts.verifiedRedactions, 1);
 });

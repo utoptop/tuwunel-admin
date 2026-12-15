@@ -724,7 +724,7 @@ export function TasksPage({
 
       <Panel
         title="消息历史保留调度"
-        subtitle="按全服 / 指定房间 / 排除房间范围清理过期历史消息，始终保留房间状态事件"
+        subtitle="按房间保留期限清理消息、历史资料和位置共享，保护当前成员及权限"
         action={
           <div className="actions">
             {historyPolicy?.running && (

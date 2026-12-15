@@ -61,6 +61,8 @@ type Settings = {
   rooms: string[];
   syncRedactions: boolean;
   allowUnsyncedPurge: boolean;
+  redactProfileHistory: boolean;
+  redactExpiredShares: boolean;
   deleteLocalEvents: boolean;
 };
 type Room = {
@@ -85,6 +87,8 @@ const settings = (v: Data): Settings => ({
   rooms: v.rooms || [],
   syncRedactions: v.syncRedactions !== false,
   allowUnsyncedPurge: !!v.allowUnsyncedPurge,
+  redactProfileHistory: !!v.redactProfileHistory,
+  redactExpiredShares: !!v.redactExpiredShares,
   deleteLocalEvents: v.deleteLocalEvents !== false,
 });
 const range = (s: Settings) =>
@@ -311,6 +315,58 @@ function RoomRows({
                   )}
                 </div>
               )}
+              {(r.alreadyRedacted > 0 ||
+                r.redactionNotices > 0 ||
+                r.verifiedPurgedEvents > 0) && (
+                <div>
+                  已撤回原记录 {fmt(r.alreadyRedacted)} · 过期通知{" "}
+                  {fmt(r.redactionNotices)}
+                  {preview
+                    ? ""
+                    : " · 已核实本机移除 " +
+                      fmt(r.verifiedPurgedEvents) +
+                      " 条事件"}
+                </div>
+              )}
+              {r.profileHistory &&
+                (r.profileHistory.matched > 0 ||
+                  r.profileHistory.current > 0 ||
+                  r.profileHistory.changes > 0 ||
+                  r.profileHistory.joins > 0) && (
+                  <div className="ret-explain">
+                    <b>历史资料 · 匹配 {fmt(r.profileHistory.matched)} 条</b>
+                    <small>
+                      旧成员资料 {fmt(r.profileHistory.member)} · 旧房间资料{" "}
+                      {fmt(r.profileHistory.room)} · 当前资料保护{" "}
+                      {fmt(r.profileHistory.current)}
+                    </small>
+                    {r.profileHistory.unsynced > 0 && (
+                      <small>
+                        其中 {fmt(r.profileHistory.unsynced)}{" "}
+                        条需要房管授权，服务器清理会保留状态事件。
+                      </small>
+                    )}
+                  </div>
+                )}
+              {r.locationHistory &&
+                (r.locationHistory.matched > 0 ||
+                  r.locationHistory.protected > 0) && (
+                  <div className="ret-explain">
+                    <b>位置共享 · 匹配 {fmt(r.locationHistory.matched)} 条</b>
+                    <small>
+                      定位 {fmt(r.locationHistory.pins)} · 坐标更新{" "}
+                      {fmt(r.locationHistory.updates)} · 结束的共享卡片{" "}
+                      {fmt(r.locationHistory.sessions)} · 保护中{" "}
+                      {fmt(r.locationHistory.protected)}
+                    </small>
+                    {r.locationHistory.unsynced > 0 && (
+                      <small>
+                        其中 {fmt(r.locationHistory.unsynced)}{" "}
+                        条需房管授权后撤回。
+                      </small>
+                    )}
+                  </div>
+                )}
               {r.error ? (
                 <ErrorBox error={r.error} />
               ) : (
@@ -334,7 +390,7 @@ function RoomRows({
                   <span>
                     可清理 {fmt(r.purgeableEvents)} 条本机事件 · 已撤回{" "}
                     {fmt(r.alreadyRedacted)} · 排除本地{" "}
-                    {fmt(r.skippedLocalMessages)} · 保留状态{" "}
+                    {fmt(r.skippedLocalMessages)} · 过期状态事件{" "}
                     {fmt(r.stateEventsBeforeCutoff)}
                   </span>
                   {r.predecessors?.map((p: Data) => (
@@ -471,7 +527,9 @@ function Editor({
         returning.origin === session.homeserver &&
         Date.now() - returning.at < 600000 &&
         typeof returning.roomId === "string" &&
-        ["media", "time", "event", "replay"].includes(returning.kind)
+        ["media", "location", "redacted", "time", "event", "replay"].includes(
+          returning.kind,
+        )
       ) {
         setCleanupKind(returning.kind);
         setReplay(returning.roomId);
@@ -588,7 +646,14 @@ function Editor({
     const full = preview?.truncatedRooms;
     const delegated =
       run && sync ? preview?.rooms.filter((r: Data) => r.moderator).length : 0;
-    const summary = `${modeName} · ${range(draft)}，保留最近 ${draft.retentionDays} 天。${actionText}${run && unsynced ? "本次预检有 " + unsynced + " 条消息无法同步撤回。" : ""}${draft.enabled ? "定时任务每 " + draft.intervalHours + " 小时执行。" : "定时任务关闭。"}`;
+    const extra = [
+      draft.redactProfileHistory &&
+        "将撤回被替换的昵称、头像和房间资料，保留成员关系与当前状态。",
+      draft.redactExpiredShares && "包含已结束的位置共享卡片。",
+    ]
+      .filter(Boolean)
+      .join("");
+    const summary = `${modeName} · ${range(draft)}，保留最近 ${draft.retentionDays} 天。${actionText}${extra}${run && unsynced ? "本次预检有 " + unsynced + " 条消息无法同步撤回。" : ""}${draft.enabled ? "定时任务每 " + draft.intervalHours + " 小时执行。" : "定时任务关闭。"}`;
     operate({
       title: run ? (dirty ? "保存并执行清理" : "执行清理") : "保存保留策略",
       danger: run || draft.enabled,
@@ -758,6 +823,12 @@ function Editor({
                   </div>
                 ))}
               </div>
+            )}
+            {!saved.running && counters?.verifiedPurgedEvents > 0 && (
+              <small>
+                已回读服务器时间线，确认清理范围内{" "}
+                {fmt(counters.verifiedPurgedEvents)} 条本机记录已移除。
+              </small>
             )}
             {!saved.running && recent && (
               <div className="ret-help">
@@ -957,6 +1028,42 @@ function Editor({
                   />
                 </label>
                 {sync && (
+                  <>
+                    <label className="ret-pair ret-border">
+                      <span>
+                        <b>撤回过期的历史资料</b>
+                        <small>
+                          清除被替换的成员昵称、头像、房间名称与主题。保留当前资料、成员关系和时间。
+                        </small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        role="switch"
+                        checked={draft.redactProfileHistory}
+                        onChange={(e) =>
+                          edit({ redactProfileHistory: e.target.checked })
+                        }
+                      />
+                    </label>
+                    <label className="ret-pair">
+                      <span>
+                        <b>撤回已结束的位置共享卡片</b>
+                        <small>
+                          定位和坐标更新随消息处理。保留仍在共享或无法判定是否结束的卡片。
+                        </small>
+                      </span>
+                      <input
+                        type="checkbox"
+                        role="switch"
+                        checked={draft.redactExpiredShares}
+                        onChange={(e) =>
+                          edit({ redactExpiredShares: e.target.checked })
+                        }
+                      />
+                    </label>
+                  </>
+                )}
+                {sync && (
                   <small className="ret-explain">
                     服务器管理员无需入房。需要撤回联邦或已离房成员的消息时，可由本服房管为对应房间授权。
                   </small>
@@ -982,7 +1089,11 @@ function Editor({
                         "全部撤回后清理",
                         "无法全部撤回时保留该房间的历史。",
                       ],
-                      ["server", "仅清理服务器", "客户端可能保留原消息。"],
+                      [
+                        "server",
+                        "仅清理服务器",
+                        "不发撤回通知。已同步的设备可能保留原文。",
+                      ],
                     ] as const
                   ).map(([key, title, hint]) => (
                     <button
@@ -994,6 +1105,12 @@ function Editor({
                         edit({
                           syncRedactions: key !== "server",
                           allowUnsyncedPurge: key === "admin",
+                          ...(key === "server"
+                            ? {
+                                redactProfileHistory: false,
+                                redactExpiredShares: false,
+                              }
+                            : {}),
                         })
                       }
                     >
@@ -1005,6 +1122,12 @@ function Editor({
                     </button>
                   ))}
                 </div>
+              </section>
+              <section className="ret-card">
+                <b>已撤回记录 · 服务器原生清理</b>
+                <small>
+                  随保留周期清理已撤回的原消息和过期撤回通知。执行后回读时间线核验。新撤回通知会保留供设备同步，客户端缓存可能仍显示占位。
+                </small>
               </section>
               <section className="ret-card">
                 <div className="ret-head">
@@ -1174,13 +1297,25 @@ function Editor({
                 无法核实执行账号的房间状态，撤回将由服务器判定权限。仅清理服务器无需房间权限。
               </div>
             )}
+          {(draft.redactProfileHistory || draft.redactExpiredShares) && (
+            <small className="ret-explain">
+              匹配范围包含 {fmt(preview.totalProfileEvents ?? 0)} 条旧资料和{" "}
+              {fmt(
+                preview.rooms.reduce(
+                  (n: number, r: Data) => n + (r.locationHistory?.matched || 0),
+                  0,
+                ),
+              )}{" "}
+              条位置事件。撤回后部分客户端仍会显示占位。
+            </small>
+          )}
           {unsynced > 0 && (
             <div className="ret-help">
               <div>
                 <b>{fmt(unsynced)} 条消息无法通过管理员接口同步撤回</b>
                 <p>
                   {needsMode
-                    ? "可在下方房间明细授权本服房管后重新预检，或选择管理员清理，仅删除无法同步消息的服务器副本。"
+                    ? "可在下方房间明细授权本服房管后重新预检，或选择管理员清理，仅清理可删除的本机记录。房间状态事件会保留。"
                     : "仅清理安全边界之前的服务器副本，相关客户端可能继续显示原消息。"}
                 </p>
               </div>

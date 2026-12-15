@@ -1614,6 +1614,7 @@ function RoomDetail({
                   解除封禁
                 </Button>
                 <Button kind="danger-soft" onClick={()=>openCleanup("media")}>清理媒体消息</Button>
+                <Button kind="danger-soft" onClick={()=>openCleanup("location")}>清理位置共享</Button>
                 <Button kind="danger-soft" onClick={()=>openCleanup("time")}>按时间清理历史</Button>
                 <Button kind="danger-soft" onClick={()=>openCleanup("event")}>按事件清理历史</Button>
                 <Button

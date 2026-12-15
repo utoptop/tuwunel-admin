@@ -592,3 +592,11 @@
     max-height: none;
   }
 }
+
+.room-cleanup .cleanup-mode {
+  display: grid;
+  grid-template-columns: repeat(3,minmax(0,1fr));
+}
+@media(max-width:560px){
+  .room-cleanup .cleanup-mode { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}

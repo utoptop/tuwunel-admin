@@ -7,6 +7,7 @@ pub(super) enum Phase {
     Checking,
     Verified,
     Purging,
+    CheckingPurge,
 }
 impl std::fmt::Display for Phase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -14,6 +15,7 @@ impl std::fmt::Display for Phase {
             Self::Sending => "正在撤回",
             Self::Checking => "正在核验撤回",
             Self::Verified => "已核验撤回",
+            Self::CheckingPurge => "正在复核本机时间线",
             Self::Purging => "正在清理本机历史",
         })
     }
@@ -22,7 +24,7 @@ impl std::fmt::Display for Phase {
 pub(super) enum Outcome {
     NoEvents,
     RedactedOnly,
-    Purged(Option<u64>),
+    Purged(Option<u64>, u64),
 }
 
 pub(super) struct Action<'a> {
@@ -61,12 +63,15 @@ impl Action<'_> {
             return Err(AppError::new(
                 409,
                 format!(
-                    "{} 条消息无法通过管理员接口同步撤回，已保留本机历史。可在消息保留中选择管理员清理。",
+                    "{} 条事件无法通过管理员接口同步撤回，已保留本机历史。可在消息保留中选择管理员清理。",
                     plan.unsynced()
                 ),
             ));
         }
         if sync && count > 0 {
+            plan.profiles
+                .check_current(matrix, &auth.token, room, timeout)
+                .await?;
             let mut receipts = Vec::new();
             progress(0, Phase::Sending).await;
             if let Some(batch) = &plan.admin {
@@ -150,7 +155,7 @@ impl Action<'_> {
                 ));
             }
             progress(count, Phase::Verified).await;
-            if sel.kind != Kind::Media {
+            if !matches!(sel.kind, Kind::Media | Kind::Location) {
                 if checked.fingerprint != plan.fingerprint || !checked.targets.iter().all(unsynced)
                 {
                     return Err(AppError::new(
@@ -166,7 +171,7 @@ impl Action<'_> {
                 }
             }
         }
-        if matches!(sel.kind, Kind::Media | Kind::Replay) || purgeable == 0 {
+        if matches!(sel.kind, Kind::Media | Kind::Location | Kind::Replay) || purgeable == 0 {
             return Ok(if sync && count > 0 {
                 Outcome::RedactedOnly
             } else {
@@ -194,7 +199,34 @@ impl Action<'_> {
             match response["status"].as_str() {
                 Some("complete") => {
                     let n = fetch_room_purged_count(matrix, &auth.token, room, id, timeout).await;
-                    return Ok(Outcome::Purged(n));
+                    // A successful task alone does not prove that the original
+                    // events are gone. Read to the exclusive fence again, using
+                    // the same local sender exclusion and skipping all state.
+                    progress(if sync { count } else { 0 }, Phase::CheckingPurge).await;
+                    auth.ensure_fresh(state, &matrix.origin).await?;
+                    let verify = Selection {
+                        kind: Kind::Event,
+                        event_id: Some(&boundary),
+                        admin_redaction: false,
+                        redact_profile_history: false,
+                        redact_expired_shares: false,
+                        ..sel.clone()
+                    };
+                    let after = scan(matrix, &auth.token, room, &verify, timeout)
+                        .await
+                        .map_err(|_| {
+                            AppError::new(502, "已提交原生清理，但无法复核时间线和保留边界")
+                        })?;
+                    if after.purgeable != 0 {
+                        return Err(AppError::new(
+                            502,
+                            format!(
+                                "服务器报告清理完成，但保留边界前仍有 {} 条目标记录",
+                                after.purgeable
+                            ),
+                        ));
+                    }
+                    return Ok(Outcome::Purged(n, purgeable));
                 }
                 Some("failed") => {
                     return Err(AppError::new(

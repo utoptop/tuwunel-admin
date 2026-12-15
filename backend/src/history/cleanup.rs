@@ -24,6 +24,8 @@ pub struct Request {
     #[serde(default)]
     event_ids: Vec<String>,
     delete_local_events: bool,
+    #[serde(default)]
+    redact_profile_history: bool,
     #[serde(skip_serializing)]
     preview_at: Option<u64>,
     #[serde(skip_serializing)]
@@ -34,6 +36,9 @@ pub struct Request {
 
 impl Request {
     fn select<'a>(&'a self, server: &'a str) -> Result<Selection<'a>> {
+        if self.redact_profile_history && self.kind != Kind::Time {
+            return Err(AppError::new(400, "历史资料撤回只支持按时间清理"));
+        }
         if self.kind == Kind::Replay {
             let mut seen = HashSet::new();
             if self.event_ids.is_empty()
@@ -61,8 +66,8 @@ impl Request {
                     self.before_ts.is_some()
                         || !self.event_id.as_deref().is_some_and(scan::valid_event_id)
                 }
-                Kind::Time => self.before_ts.is_none() || self.event_id.is_some(),
-                Kind::Media => self.event_id.is_some(),
+                Kind::Time | Kind::Redacted => self.before_ts.is_none() || self.event_id.is_some(),
+                Kind::Media | Kind::Location => self.event_id.is_some(),
                 Kind::Replay => {
                     self.event_id.is_some() || self.before_ts.is_some() || !self.delete_local_events
                 }
@@ -81,6 +86,8 @@ impl Request {
             delete_local: self.delete_local_events,
             server,
             admin_redaction: false,
+            redact_profile_history: self.redact_profile_history,
+            redact_expired_shares: matches!(self.kind, Kind::Location | Kind::Time),
         })
     }
 
@@ -127,9 +134,13 @@ impl Request {
         let joined = joined_rooms(&session.matrix, &session.token, &session.user_id)
             .await
             .map(|ids| ids.contains(&self.room_id));
-        let moderator = moderator::list(state, &session.matrix.origin)
-            .await?
-            .remove(&self.room_id);
+        let moderator = if self.kind == Kind::Redacted {
+            None
+        } else {
+            moderator::list(state, &session.matrix.origin)
+                .await?
+                .remove(&self.room_id)
+        };
         if let Some(grant) = &moderator {
             moderator::verify_role(
                 &session.matrix,
@@ -139,7 +150,7 @@ impl Request {
                 &grant.user,
             )
             .await?;
-        } else if self.kind != Kind::Replay {
+        } else if !matches!(self.kind, Kind::Replay | Kind::Redacted) {
             selection.admin_redaction = moderator::use_admin_task(
                 &session.matrix,
                 &session.token,
@@ -171,11 +182,14 @@ pub async fn preview(
     let (plan, joined, moderator) = input.inspect(&state, &s).await?;
     let ts = now();
     Ok(Json(json!({
+        "profileHistory":plan.profiles.summary(plan.admin.as_ref()),
+        "locationHistory":plan.locations.summary(plan.admin.as_ref()),
         "moderator":moderator.as_ref().map(|g|&g.user),"executor":s.user_id, "executorJoined":joined,
         "adminRedaction":plan.admin.as_ref().map(admin::AdminPlan::summary),
         "roomId":input.room_id,"kind":input.kind,"previewAt":ts,"planId":input.hash(&sid,ts,&plan,moderator.as_ref()),
         "presentEvents":plan.present_events,
         "matched":plan.targets.len(),"encryptedSkipped":plan.encrypted_skipped,
+        "redactionNotices":plan.old_notices,"deferredRedactions":plan.deferred_redactions,
         "alreadyRedacted":plan.already_redacted,"skippedLocal":plan.skipped_local_messages,
         "purgeableEvents":plan.expected_purge(true),"outOfOrderTs":plan.out_of_order_ts
     })))
@@ -213,6 +227,8 @@ pub async fn run(
     }
     let (tx, mut rx) = watch::channel(false);
     let data = json!({"roomId":input.room_id,"kind":input.kind,"jobId":input.plan_id,
+        "profileHistory":plan.profiles.summary(plan.admin.as_ref()),
+        "locationHistory":plan.locations.summary(plan.admin.as_ref()),
         "moderator":moderator.as_ref().map(|g|&g.user),"running":true,"startedAt":now(),"matched":plan.targets.len(),"redactedEvents":0,
         "encryptedSkipped":plan.encrypted_skipped,"stage":"正在启动"});
     audit_detail(
@@ -261,6 +277,8 @@ pub async fn run(
             delete_local: input.delete_local_events,
             server: &server,
             admin_redaction: plan.admin.is_some(),
+            redact_profile_history: input.redact_profile_history,
+            redact_expired_shares: matches!(input.kind, Kind::Location | Kind::Time),
         };
         let action = Action {
             moderator: moderator.as_ref(),
@@ -290,8 +308,13 @@ pub async fn run(
                 }
             }) => res
         };
+        let removed = if let Ok(Outcome::Purged(_, n)) = &result {
+            *n
+        } else {
+            0
+        };
         let (ok, purged, error) = match result {
-            Ok(Outcome::Purged(n)) => (true, n, None),
+            Ok(Outcome::Purged(n, _)) => (true, n, None),
             Ok(_) => (true, Some(0), None),
             Err(e) => (false, None, Some(e.message)),
         };
@@ -304,6 +327,10 @@ pub async fn run(
         );
         let label = if input.kind == Kind::Replay {
             "补发历史撤回"
+        } else if input.kind == Kind::Redacted {
+            "原生清理已撤回记录"
+        } else if input.kind == Kind::Location {
+            "清理房间位置共享"
         } else if input.kind == Kind::Media {
             "清理房间媒体消息"
         } else {
@@ -327,6 +354,7 @@ pub async fn run(
         )
         .await;
         if let Some(job) = state.room_cleanup.lock().await.get_mut(&origin) {
+            job.data["verifiedPurgedEvents"] = json!(removed);
             job.data["running"] = json!(false);
             job.data["ok"] = json!(ok);
             job.data["verifiedRedactions"] = if ok { json!(done) } else { Value::Null };

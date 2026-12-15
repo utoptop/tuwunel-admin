@@ -267,6 +267,159 @@ try {
   console.log(
     "Legacy replay after purge verified by another account. Retained messages and existing redactions skipped.",
   );
+  const pin = await send("m.location", "Location test", { geo_uri: "geo:0,0" });
+  const beaconType = "org.matrix.msc3672.beacon_info";
+  const beaconState =
+    room +
+    "state/" +
+    beaconType +
+    "/" +
+    encodeURIComponent(registration.data.user_id);
+  const share = (
+    await client(beaconState, "PUT", {
+      live: false,
+      timeout: 1000,
+      "org.matrix.msc3488.ts": Date.now() - 3000,
+      description: "expired",
+    })
+  ).event_id;
+  const update = (
+    await client(
+      room + "send/org.matrix.msc3672.beacon/" + crypto.randomUUID(),
+      "PUT",
+      {
+        "org.matrix.msc3488.location": { uri: "geo:0,0" },
+        "m.relates_to": { rel_type: "m.reference", event_id: share },
+      },
+    )
+  ).event_id;
+  const baseline = await sync();
+  const locationPlan = await preview({ kind: "location" });
+  assert.equal(locationPlan.plan.matched, 3, JSON.stringify(locationPlan.plan));
+  assert.equal(locationPlan.plan.locationHistory.sessions, 1);
+  assert.equal((await execute(locationPlan)).verifiedRedactions, 3);
+  await checkSync(baseline, [pin, share, update]);
+  assert.ok(
+    (await timeline()).some(
+      (e) => e.event_id === keep && e.content.body === "keep this newer one",
+    ),
+  );
+  assert.deepEqual(await client(beaconState), {});
+  const active = (
+    await client(beaconState, "PUT", {
+      live: true,
+      timeout: 3600000,
+      "org.matrix.msc3488.ts": Date.now(),
+    })
+  ).event_id;
+  const pending = await preview({ kind: "location" });
+  assert.equal(pending.plan.matched, 0);
+  assert.equal(pending.plan.locationHistory.protected, 1);
+  console.log(
+    "Pin, live position and ended state card redacted and received via /sync. Active sharing preserved.",
+  );
+  const profile =
+    room +
+    "state/m.room.member/" +
+    encodeURIComponent(registration.data.user_id);
+  const former = (
+    await client(profile, "PUT", {
+      membership: "join",
+      displayname: "Former",
+      avatar_url: "mxc://matrix.test/former",
+    })
+  ).event_id;
+  const current = (
+    await client(profile, "PUT", {
+      membership: "join",
+      displayname: "Current",
+      avatar_url: "mxc://matrix.test/current",
+    })
+  ).event_id;
+  await client(room + "state/m.room.name", "PUT", { name: "Current room" });
+  await new Promise((r) => setTimeout(r, 100));
+  const cutoff = Date.now();
+  const anchor = await send("m.text", "keep anchor");
+  const profiles = await preview({
+    kind: "time",
+    beforeTs: cutoff,
+    redactProfileHistory: true,
+  });
+  assert.ok(profiles.plan.profileHistory.member >= 1);
+  assert.ok(profiles.plan.profileHistory.room >= 1);
+  const profiled = await execute(profiles);
+  assert.equal(profiled.verifiedRedactions, profiles.plan.matched);
+  const left = await timeline();
+  assert.deepEqual(left.find((e) => e.event_id === former).content, {
+    membership: "join",
+  });
+  assert.ok(
+    left.some(
+      (e) => e.event_id === current && e.content.displayname === "Current",
+    ),
+  );
+  assert.ok(left.some((e) => e.event_id === active && e.content.live === true));
+  assert.ok(left.some((e) => e.event_id === anchor));
+  assert.equal((await client(profile)).avatar_url, "mxc://matrix.test/current");
+  assert.equal((await client(room + "state/m.room.name")).name, "Current room");
+  console.log(
+    "Old profile fields and old room name stripped. Live share, current membership, avatar and name intact.",
+  );
+  // Native purge on a room whose first history item has already been
+  // redacted. Keep the next live event as the exclusive fence.
+  const rid = (await client("createRoom", "POST", { preset: "private_chat" }))
+    .room_id;
+  const rt = "rooms/" + encodeURIComponent(rid) + "/";
+  const sendTo = async (body) =>
+    (
+      await client(rt + "send/m.room.message/" + crypto.randomUUID(), "PUT", {
+        body,
+        msgtype: "m.text",
+      })
+    ).event_id;
+  const gone = await sendTo("old");
+  const retained = await sendTo("still live");
+  const notice = (
+    await client(
+      rt + "redact/" + encodeURIComponent(gone) + "/" + crypto.randomUUID(),
+      "PUT",
+      {},
+    )
+  ).event_id;
+  await new Promise((r) => setTimeout(r, 60));
+  const native = await preview({
+    roomId: rid,
+    kind: "redacted",
+    beforeTs: Date.now(),
+  });
+  assert.equal(native.plan.purgeableEvents, 1);
+  assert.equal(native.plan.deferredRedactions, 1);
+  const startNative = await api("/room-cleanup/run", "POST", {
+    ...native.input,
+    previewAt: native.plan.previewAt,
+    planId: native.plan.planId,
+    confirmRoom: rid,
+  });
+  let nativeJob;
+  for (let i = 0; i < 150; i++) {
+    nativeJob = await api("/room-cleanup");
+    if (!nativeJob.running) break;
+    await new Promise((r) => setTimeout(r, 70));
+  }
+  assert.equal(nativeJob.jobId, startNative.jobId);
+  assert.equal(nativeJob.verifiedPurgedEvents, 1, JSON.stringify(nativeJob));
+  assert.equal(nativeJob.redactedEvents, 0);
+  const cleanChunk = (await client(rt + "messages?dir=b&limit=100")).chunk;
+  assert.ok(!cleanChunk.some((e) => e.event_id === gone));
+  assert.ok(
+    cleanChunk.some(
+      (e) => e.event_id === retained && e.content.body === "still live",
+    ),
+  );
+  assert.ok(cleanChunk.some((e) => e.event_id === notice));
+  console.log(
+    "Native redacted-only purge verified via actual Matrix /messages; retained text and later redaction receipt intact.",
+  );
   const privateRoom = (
     await client(
       "createRoom",

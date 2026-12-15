@@ -26,6 +26,8 @@ mod apply;
 pub mod moderator;
 use apply::{Action, Outcome};
 pub mod cleanup;
+mod location;
+mod profiles;
 mod scan;
 use scan::{Kind, Selection, scan};
 const MAX_PREVIEW_ROOMS: usize = 20;
@@ -54,10 +56,14 @@ fn sender_is_local(sender: &str, local_server: &str) -> bool {
 #[derive(Default)]
 struct RoomInspection {
     admin: Option<admin::AdminPlan>,
+    profiles: profiles::Profiles,
+    locations: location::Locations,
     inspected: bool,
     targets: Vec<String>,
     encrypted_skipped: u64,
     already_redacted: u64,
+    old_notices: u64,
+    deferred_redactions: u64,
     redacted_ids: HashSet<String>,
     receipts: HashSet<(String, String)>,
     present_events: u64,
@@ -148,6 +154,8 @@ async fn inspect_room_for_cutoff(
     delete_local: bool,
     server: &str,
     admin_redaction: bool,
+    redact_profile_history: bool,
+    redact_expired_shares: bool,
     timeout: Option<u64>,
 ) -> RoomInspection {
     let sel = Selection {
@@ -158,6 +166,8 @@ async fn inspect_room_for_cutoff(
         delete_local,
         server,
         admin_redaction,
+        redact_profile_history,
+        redact_expired_shares,
     };
     scan(matrix, token, room, &sel, timeout)
         .await
@@ -250,6 +260,7 @@ pub async fn preview(
     }
 
     let mut total_eligible = 0u64;
+    let mut total_profiles = 0usize;
     let mut total_unsynced = 0usize;
     let mut total_purgeable = 0u64;
     let mut any_truncated = false;
@@ -276,6 +287,8 @@ pub async fn preview(
             settings.delete_local_events,
             &local_server,
             use_admin,
+            settings.redact_profile_history,
+            settings.redact_expired_shares,
             req_timeout,
         )
         .await;
@@ -330,6 +343,8 @@ pub async fn preview(
                 settings.delete_local_events,
                 &local_server,
                 false,
+                false,
+                false,
                 req_timeout,
             )
             .await;
@@ -350,6 +365,7 @@ pub async fn preview(
         }
 
         total_eligible = total_eligible.saturating_add(insp.eligible_messages);
+        total_profiles += insp.profiles.count();
         total_unsynced += insp.unsynced();
         let purgeable = if insp.unsynced() > 0 && !settings.allow_unsynced_purge {
             0
@@ -377,9 +393,13 @@ pub async fn preview(
             "eligibleMessages": insp.eligible_messages,
             "purgeableEvents": purgeable,
             "alreadyRedacted": insp.already_redacted,
+            "redactionNotices":insp.old_notices,
+            "deferredRedactions":insp.deferred_redactions,
             "eligibleTruncated": insp.eligible_truncated,
             "skippedLocalMessages": insp.skipped_local_messages,
             "stateEventsBeforeCutoff": insp.state_events_before_cutoff,
+            "locationHistory":insp.locations.summary(insp.admin.as_ref()),
+            "profileHistory":insp.profiles.summary(insp.admin.as_ref()),
             "outOfOrderTs": insp.out_of_order_ts,
             "boundaryEventId": insp.boundary_event_id,
             "recentServerPurges": recent_purges,
@@ -402,6 +422,9 @@ pub async fn preview(
         "inspectedRooms": rooms_out.len(),
         "truncatedRooms": truncated_rooms,
         "totalEligibleMessages": total_eligible,
+        "totalProfileEvents":total_profiles,
+        "redactProfileHistory":settings.redact_profile_history,
+        "redactExpiredShares":settings.redact_expired_shares,
         "totalUnsynced": total_unsynced,
         "totalPurgeableEvents":total_purgeable,
         "anyEligibleTruncated": any_truncated,
@@ -451,6 +474,11 @@ pub struct HistorySettings {
     // Tuwunel cannot generate room redactions. Never downgrade on a task error.
     #[serde(default)]
     pub allow_unsynced_purge: bool,
+    // Existing schedules must not start redacting profile history on upgrade.
+    #[serde(default)]
+    pub redact_profile_history: bool,
+    #[serde(default)]
+    pub redact_expired_shares: bool,
 }
 
 impl Default for HistorySettings {
@@ -464,6 +492,8 @@ impl Default for HistorySettings {
             delete_local_events: true,
             sync_redactions: true,
             allow_unsynced_purge: false,
+            redact_profile_history: false,
+            redact_expired_shares: true,
         }
     }
 }
@@ -488,6 +518,12 @@ pub fn valid_room_id(id: &str) -> bool {
 
 impl HistorySettings {
     pub fn normalize_and_validate(&mut self) -> Result<()> {
+        if (self.redact_profile_history || self.redact_expired_shares) && !self.sync_redactions {
+            return Err(AppError::new(
+                400,
+                "仅清理服务器不会撤回历史资料或共享卡片，请选择同步撤回模式",
+            ));
+        }
         if !self.sync_redactions {
             self.allow_unsynced_purge = false;
         }
@@ -862,6 +898,7 @@ async fn execute(
         }
         let total_rooms = targets.len();
         let mut processed = 0usize;
+        let mut verified_purges = 0u64;
         let mut purged_rooms = 0usize;
         let mut purged_events = 0u64;
         let mut counts_known = true;
@@ -930,6 +967,8 @@ async fn execute(
                 replay_ids: &[],
                 delete_local: policy.settings.delete_local_events,
                 server: &local_server,
+                redact_profile_history: policy.settings.redact_profile_history,
+                redact_expired_shares: policy.settings.redact_expired_shares,
                 admin_redaction: policy.settings.sync_redactions
                     && moderator.is_none()
                     && moderator::use_admin_task(
@@ -1010,8 +1049,14 @@ async fn execute(
             };
             let mut item_error = None;
             let mut item_reason = insp.reason.clone();
+            let removed = if let Ok(Outcome::Purged(_, n)) = &result {
+                *n
+            } else {
+                0
+            };
+            verified_purges += removed;
             let (item_status, item_purged) = match result {
-                Ok(Outcome::Purged(n)) if n != Some(0) => {
+                Ok(Outcome::Purged(n, _)) if n != Some(0) => {
                     purged_rooms += 1;
                     counts_known &= n.is_some();
                     purged_events += n.unwrap_or_default();
@@ -1041,6 +1086,9 @@ async fn execute(
                 "roomName": room_name,
                 "status": item_status,
                 "purgedEvents": item_purged,
+                "verifiedPurgedEvents":removed,
+                "redactionNotices":insp.old_notices,
+                "deferredRedactions":insp.deferred_redactions,
                 "purgeMode": purge_mode,
                 "moderator":moderator.map(|g|&g.user),
                 "redactedEvents":sent,
@@ -1053,6 +1101,8 @@ async fn execute(
                 "oldestMessageTs": insp.oldest_message_ts,
                 "newestEventTs": insp.newest_event_ts,
                 "stateEventsBeforeCutoff": insp.state_events_before_cutoff,
+                "locationHistory":insp.locations.summary(insp.admin.as_ref()),
+                "profileHistory":insp.profiles.summary(insp.admin.as_ref()),
                 "skippedLocalMessages": insp.skipped_local_messages,
                 "reason": item_reason,
                 "durationMs": room_dur,
@@ -1089,6 +1139,7 @@ async fn execute(
                 "percent": percent,
                 "purgedRooms": purged_rooms,
                 "purgedEvents": purged_events,
+                "verifiedPurgedEvents":verified_purges,
                 "eventsCountKnown": counts_known,
                 "redactedEvents":redactions,
                 "verifiedRedactions":verified,
@@ -1222,6 +1273,8 @@ async fn execute(
         "local_only"
     });
     last_result["syncRedactions"] = json!(policy.settings.sync_redactions);
+    last_result["redactExpiredShares"] = json!(policy.settings.redact_expired_shares);
+    last_result["redactProfileHistory"] = json!(policy.settings.redact_profile_history);
     last_result["allowUnsyncedPurge"] = json!(policy.settings.allow_unsynced_purge);
     last_result["retentionDays"] = json!(policy.settings.retention_days);
     eprintln!(
@@ -1439,6 +1492,7 @@ mod tests {
         let old: HistoryPolicy =
             serde_json::from_value(json!({"homeserver":"https://test","enabled":true})).unwrap();
         assert!(!old.settings.sync_redactions);
+        assert!(!old.settings.redact_profile_history && !old.settings.redact_expired_shares);
         assert!(HistorySettings::default().sync_redactions);
     }
 
@@ -1457,6 +1511,8 @@ mod tests {
             delete_local_events: true,
             sync_redactions: true,
             allow_unsynced_purge: false,
+            redact_profile_history: false,
+            redact_expired_shares: true,
         };
         s.normalize_and_validate().unwrap();
         assert_eq!(

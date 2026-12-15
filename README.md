@@ -2,7 +2,23 @@
 
 中文 Tuwunel / Matrix 管理中心。**Rust + Tokio + Axum 后端，React / TypeScript 前端**。生产镜像不再需要 Node.js，所有运行设置通过 `config.toml` 管理，不读取 `.env`。
 
-当前版本 **1.7.2**。双架构镜像 `utoptop/tuwunel-admin:1.7.2`，同步更新 `:1.7` 和 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+当前版本 **1.7.3**。双架构镜像 `utoptop/tuwunel-admin:1.7.3`，同步更新 `:1.7` 和 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+
+## 1.7.3 原生清理已撤回记录、历史资料与位置共享
+
+「房间管理 → 消息保留」执行后会再次查询服务器时间线，检查保留边界仍在、边界前的目标记录已经消失。执行记录分别列出撤回核验数和本机移除核验数。清理仅使用 Tuwunel 和 Matrix 原生接口，无需修改反向代理。
+
+| 目标 | 操作与实际效果 |
+|---|---|
+| 已撤回原记录和过期撤回通知 | 随保留策略一起清理。也可进入「房间列表 → 查看 → 消息清理 → 已撤回记录」，指定截止时间。单独清理遇到第一条需保留的普通消息就停止，不会删除它之后的记录 |
+| 老昵称、头像及房间资料 | 打开「撤回过期的历史资料」。核对当前状态后撤回已被替换的成员资料、房间名称、头像和主题。保留当前值、入房关系、时间和权限 |
+| 已结束的位置共享 | 打开「撤回已结束的位置共享卡片」。单独处理可进入「消息清理 → 位置共享」，预览普通定位、编辑、坐标更新和已结束的共享卡片。活动中或无法确定已结束的卡片会保留 |
+
+旧策略升级后维持原有范围。需要清理旧资料或已结束的共享卡片时，请开启对应选项并重新预检。服务器管理员的原发送者任务只支持部分事件。联邦用户、房间资料和位置共享状态通常需要具备房间权限的账号执行，可使用本服房管授权。按类型清理不能辨认密文中的位置。
+
+[Tuwunel 的原生历史删除](https://github.com/matrix-construct/tuwunel/blob/main/src/service/rooms/timeline/purge.rs)按事件流顺序删除边界前的非状态记录。它会跳过所有状态事件，无法跨过正常消息单独物理删除中间的占位。选择日期时应给离线设备留出接收撤回通知的时间。删除未同步的通知会导致部分设备继续保留旧内容。
+
+[Matrix 撤回](https://spec.matrix.org/latest/client-server-api/#redactions)会保留协议所需字段。状态记录、事件时间及后续事件中的旧资料快照可能仍可见。回读核验只覆盖本机时间线，无法删除其他服务器的副本或要求每台客户端移除已缓存的“消息已删除”气泡。
 
 ## 1.7.2 本服房管授权与消息保留
 
@@ -49,7 +65,7 @@ Matrix 令牌可能具备更广的账号权限。面板按服务器、房间和�
 
 ### 撤回和本机清理如何配合
 
-Tuwunel 的 [历史清理实现](https://github.com/matrix-construct/tuwunel/blob/main/src/service/rooms/timeline/purge.rs) 只处理本机记录。开启同步后，面板分页读取 [房间事件](https://matrix-construct.github.io/tuwunel/development/compliance/synapse-admin.html#rooms)，通过管理员任务或 [Matrix 撤回接口](https://github.com/matrix-construct/tuwunel/blob/main/src/api/client/redact.rs) 逐条发出撤回，再读取时间线核验。时间线读取失败、权限不足或核验未通过时，不提交该房间的历史删除。已撤回事件、撤回通知及房间状态不会重复撤回。
+Tuwunel 的 [历史清理实现](https://github.com/matrix-construct/tuwunel/blob/main/src/service/rooms/timeline/purge.rs) 只处理本机记录。开启同步后，面板分页读取 [房间事件](https://matrix-construct.github.io/tuwunel/development/compliance/synapse-admin.html#rooms)，通过管理员任务或 [Matrix 撤回接口](https://github.com/matrix-construct/tuwunel/blob/main/src/api/client/redact.rs) 逐条发出撤回，再读取时间线核验。时间线读取失败、权限不足或核验未通过时，不提交该房间的历史删除。已撤回事件及撤回通知不会重复撤回。
 
 本机删除使用排他事件边界，保留边界本身和房间状态。时间戳乱序时，只清理第一条未过期事件之前的连续历史，后面的过期消息仍可单独撤回。单次扫描超过 100 万个事件或 2 万页会停止，不会以不完整的预览执行删除。大房间可按较早的事件 ID 分段处理。
 
@@ -309,13 +325,13 @@ user_prefix = "@telegrambot"
 ```bash
 # 完成检查后发布 AMD64 / ARM64；需预先 docker login
 npm run check
-python3 scripts/release.py --version 1.7.2
+python3 scripts/release.py --version 1.7.3
 
 # 仅预览将清理的旧镜像
-python3 scripts/release.py --version 1.7.2 --cleanup-only --dry-run
+python3 scripts/release.py --version 1.7.3 --cleanup-only --dry-run
 ```
 
-发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.7.2`、`:1.7` 和 `:1.0`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
+发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.7.3`、`:1.7` 和 `:1.0`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
 
 以前在共享构建器留下的缓存，可追加 `--legacy-builder desktop-linux`；只清理描述明确包含 `tuwunel-admin` 且未被使用的记录，不推测其他缓存的归属。GitHub 发布工作流使用同一脚本。
 
@@ -359,7 +375,7 @@ cargo fmt --all -- --check
 
 真实联调使用独立临时 Tuwunel，操作流程见 [docs/TESTING.md](docs/TESTING.md)。生产运行目录只需 Rust 二进制、`dist/`、配置文件和可写数据目录。
 
-CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.7.2`、`:1.7` 和 `:1.0` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
+CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.7.3`、`:1.7` 和 `:1.0` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
 
 ## 排错
 
