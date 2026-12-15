@@ -98,7 +98,23 @@
 
 采集器格式与 Docker 部署参见 [服务器监测](observability.md)。注册 IP 来自可信成功注册日志，而非 whois；读取配置再次使用字段白名单过滤，不向浏览器返回秘密配置。
 
-## 1.7.3 消息保留与单房间任务
+## 1.7.4 悬空房间
+
+所有接口均需管理员会话，POST 还需同源和 CSRF 校验。
+
+| 方法 | 路径 | 作用 |
+|---|---|---|
+| POST | `/api/orphan-rooms/preview` | 提交 `{}`。完整扫描房间目录，只返回 `joined_local_members` 明确为零且总人数已知的房间。返回 `planId`、`expiresAt`、`total` 和 `rooms` |
+| POST | `/api/orphan-rooms/run` | 传入 `planId`、已选 `rooms` 的 ID 数组及 `confirm`。选择整个已预检集合时以 `all: true` 替代数组。确认文字须为 `删除 N 个房间`，N 对应实际数量 |
+| GET | `/api/orphan-rooms` | 返回本服务器最近任务。可查询 `running`、`stage`、`processed`、`deleted`、`failed`、`issues`、`media` |
+
+预检绑定会话和服务器，10 分钟有效，仅可使用一次。同一会话的新预检替换旧预检。任务与历史保留和单房间清理互斥。预检和进度仅驻留内存，逐房结果记录在审计日志。后台任务不会因关闭页面而取消。
+
+删除前复查房间详情、完整成员名单和本服人数。原生 `DELETE /_synapse/admin/v1/rooms/{room_id}` 使用 `purge: true` 与 `block: false`。无原子条件删除，服务器可能在最后检查后接受新的加入。遇到踢人回执或删除后未返回 `404 M_NOT_FOUND` 时报告异常，不把该房间的文件纳入清理。
+
+`media` 包含本地去重数量 `total`、核实删除 `deleted`、原始文件字节数 `bytes`、保留 `kept`、删除失败或未核实 `failed`、远端引用 `remote` 和加密房间数 `encryptedRooms`。清理前核对本地上传者、消息发送者、剩余房间的媒体与状态以及用户头像。无法完整扫描引用时保留所有附件并返回 `media.error`。密文、外部链接及并发产生的引用不能穷尽。不会调用全局远端缓存清理。
+
+## 1.7.4 消息保留与单房间任务
 
 这些管理台接口需要已验证的管理员会话。写请求和预览均需要合法 Origin 与 `X-CSRF-Token`。单房间任务和消息保留策略共享同一 homeserver 的执行锁。任务运行中可通过 `/api/tasks/overview` 的 `roomCleanup` 查看进度。
 
@@ -115,12 +131,12 @@
 
 ### 历史记录与位置共享
 
-策略的 `redactProfileHistory` 启用旧成员昵称、头像及旧房间名称、头像、主题的撤回。`redactExpiredShares` 为已结束的共享状态卡片启用撤回。两项均要求 `syncRedactions: true`。缺失字段在已保存策略中按关闭读取。新面板创建策略时默认选中已结束的共享卡片。执行前按类型与状态键匹配当前事件 ID，缺失、重复或跨房间的状态会阻止资料清理。普通定位和坐标消息随历史处理。
+策略的 `redactProfileHistory` 启用旧成员昵称、头像及旧房间名称、头像、主题的撤回。`redactExpiredShares` 为已结束的共享状态卡片启用撤回。两项均要求 `syncRedactions: true`。缺失字段在已保存策略中按关闭读取。新提交的同步策略未指定 `redactExpiredShares` 时按开启处理。面板保存的策略自动开启两项，包含本服事件，且要求成功同步撤回后才清理本机历史。执行前按类型与状态键匹配当前事件 ID，缺失、重复或跨房间的状态会阻止资料清理。普通定位和坐标消息随历史处理。
 
 单房间新增以下参数，执行时原样提交预览输入与确认信息。
 
 - `kind: "redacted"` 需要 `beforeTs`。仅处理具有服务器撤回标记的原记录及撤回通知。第一条未确认撤回的普通事件、时间边界或最后一个事件会形成受保护的排他边界。只调用历史删除接口，不发送新撤回。
-- `kind: "location"` 支持可选 `beforeTs`。识别 `m.location`、`m.room.message` 中的定位、编辑、`m.beacon`、`m.beacon_info` 及对应 MSC3488 和 MSC3672 类型。保留活动的共享卡片，跳过密文。只发送撤回，不删除整段时间线。
+- `kind: "location"` 支持可选 `beforeTs`。识别 `m.location`、`m.room.message` 中的定位、编辑、`m.beacon`、`m.beacon_info` 及对应 MSC3488 和 MSC3672 类型，支持带发送者后缀的 `m.beacon_info.@user:server.1`。保留活动的共享卡片，跳过密文。只发送撤回，不删除整段时间线。
 - `kind: "time"` 可选 `redactProfileHistory`，并自动处理过期且已结束的共享卡片。其他单房间模式不接受开启资料撤回。
 - 范围预览中的 `profileHistory`、`locationHistory` 分别列出资料和位置事件的分类与无法同步数量。这些匹配项已经包含在总数中。`redactionNotices` 统计过期通知，`deferredRedactions` 提示受边界保护的撤回记录。
 - 原生任务返回完成后，面板按原排他边界回读本机时间线。若边界丢失或仍有目标记录，任务会报告失败。服务器无法提供统计时 `purgedEvents` 可能为空，`verifiedPurgedEvents` 单独统计经回读确认已移除的预期记录。已提交的删除不能回滚。
@@ -171,7 +187,7 @@
 
 ### 管理员清理
 
-策略的预检、保存和 `review.settings` 共用以下参数。
+面板固定使用 `syncRedactions: true` 和 `allowUnsyncedPurge: false`。旧策略和直接调用 API 的客户端保留以下参数。预检、保存和 `review.settings` 须一致。
 
 | syncRedactions | allowUnsyncedPurge | 行为 |
 |---|---|---|

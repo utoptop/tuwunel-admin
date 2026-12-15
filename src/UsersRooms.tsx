@@ -4,6 +4,7 @@ import { MediaCleanup } from "./MediaJobs";
 import { useInfinite, InfiniteEnd } from "./infinite";
 import { BridgeCleanup, BridgeJobs } from "./BridgeCleanup";
 import { RoomCleanup, type CleanupKind } from "./RoomCleanup";
+import { OrphanRooms } from "./OrphanRooms";
 import { HistoryPolicyPanel } from "./HistoryPolicy";
 import {
   ArrowUpRight,
@@ -1132,7 +1133,7 @@ export function RoomsPage({
     sessionStorage.removeItem("rooms_tab");
     const onTab = (e: Event) => {
       const target = (e as CustomEvent<string>).detail;
-      if (target && ["list", "retention"].includes(target)) {
+      if (target && ["list", "retention", "orphans"].includes(target)) {
         setTab(target);
         sessionStorage.removeItem("rooms_tab");
       }
@@ -1176,6 +1177,7 @@ export function RoomsPage({
         {[
           ["list", "房间列表"],
           ["retention", "消息保留"],
+          ["orphans", "悬空房间"],
         ].map(([key, title]) => (
           <button
             key={key}
@@ -1186,7 +1188,9 @@ export function RoomsPage({
           </button>
         ))}
       </div>
-      {tab === "retention" ? (
+      {tab === "orphans" ? (
+        <OrphanRooms session={session} onChange={result.reload} />
+      ) : tab === "retention" ? (
         <HistoryPolicyPanel
           operate={operate}
           session={session}
@@ -1390,7 +1394,7 @@ function RoomDetail({
 }) {
   const [tab, setTab] = useState("room"),
     [cursor, setCursor] = useState("");
-  const [cleanupKind,setCleanupKind]= useState<CleanupKind>("media");
+  const [cleanupKind,setCleanupKind]= useState<CleanupKind>("time");
   const openCleanup=(kind:CleanupKind)=>{setCleanupKind(kind);setCursor("");setTab("roomCleanup");};
   const mutated = useRef(false);
   const overview = useLoad(() => admin("room", { room_id: id }), [id]);
@@ -1613,10 +1617,7 @@ function RoomDetail({
                 >
                   解除封禁
                 </Button>
-                <Button kind="danger-soft" onClick={()=>openCleanup("media")}>清理媒体消息</Button>
-                <Button kind="danger-soft" onClick={()=>openCleanup("location")}>清理位置共享</Button>
-                <Button kind="danger-soft" onClick={()=>openCleanup("time")}>按时间清理历史</Button>
-                <Button kind="danger-soft" onClick={()=>openCleanup("event")}>按事件清理历史</Button>
+                <Button kind="danger-soft" onClick={() => openCleanup("time")}>清理历史消息</Button>
                 <Button
                   onClick={() =>
                     action("清理房间前向极值", "deleteExtremities", {}, true)

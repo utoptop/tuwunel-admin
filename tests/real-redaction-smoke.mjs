@@ -293,12 +293,26 @@ try {
       },
     )
   ).event_id;
+  const trackerState =
+    room +
+    "state/" +
+    encodeURIComponent("m.beacon_info." + registration.data.user_id + ".1") +
+    "/" +
+    encodeURIComponent(registration.data.user_id);
+  const tracker = (
+    await client(trackerState, "PUT", {
+      "m.beacon_info": { live: true, timeout: 10 },
+      "m.ts": Date.now(),
+    })
+  ).event_id;
+  await new Promise((resolve) => setTimeout(resolve, 40));
   const baseline = await sync();
   const locationPlan = await preview({ kind: "location" });
-  assert.equal(locationPlan.plan.matched, 3, JSON.stringify(locationPlan.plan));
-  assert.equal(locationPlan.plan.locationHistory.sessions, 1);
-  assert.equal((await execute(locationPlan)).verifiedRedactions, 3);
-  await checkSync(baseline, [pin, share, update]);
+  assert.equal(locationPlan.plan.matched, 4, JSON.stringify(locationPlan.plan));
+  assert.equal(locationPlan.plan.locationHistory.sessions, 2);
+  assert.equal((await execute(locationPlan)).verifiedRedactions, 4);
+  await checkSync(baseline, [pin, share, update, tracker]);
+  assert.deepEqual(await client(trackerState), {});
   assert.ok(
     (await timeline()).some(
       (e) => e.event_id === keep && e.content.body === "keep this newer one",
@@ -318,6 +332,9 @@ try {
   console.log(
     "Pin, live position and ended state card redacted and received via /sync. Active sharing preserved.",
   );
+  const secondTracker = (
+    await client(trackerState, "PUT", { "m.beacon_info": { live: false } })
+  ).event_id;
   const profile =
     room +
     "state/m.room.member/" +
@@ -345,11 +362,14 @@ try {
     beforeTs: cutoff,
     redactProfileHistory: true,
   });
+  assert.equal(profiles.plan.locationHistory.sessions, 1);
   assert.ok(profiles.plan.profileHistory.member >= 1);
   assert.ok(profiles.plan.profileHistory.room >= 1);
   const profiled = await execute(profiles);
   assert.equal(profiled.verifiedRedactions, profiles.plan.matched);
   const left = await timeline();
+  assert.deepEqual(left.find((e) => e.event_id === secondTracker).content, {});
+  assert.deepEqual(await client(trackerState), {});
   assert.deepEqual(left.find((e) => e.event_id === former).content, {
     membership: "join",
   });
@@ -569,6 +589,87 @@ try {
   );
   console.log(
     "Authorized room creator redacted a departed member's media, server admin stayed outside, ordinary member refused, grant revoked.",
+  );
+  const makeOrphan = async (name) => {
+    const { room_id: id } = await client("createRoom", "POST", {
+      name,
+      preset: "public_chat",
+    });
+    return id;
+  };
+  const orphan = await makeOrphan("disposable");
+  const rejoined = await makeOrphan("rejoined");
+  const pathFor = (id) => "rooms/" + encodeURIComponent(id) + "/";
+  const unique = await upload(token),
+    shared = await upload(token),
+    other = await upload(observer),
+    avatar = await upload(token);
+  for (const url of [unique, shared, other, avatar]) {
+    await client(
+      pathFor(orphan) + "send/m.room.message/" + crypto.randomUUID(),
+      "PUT",
+      { msgtype: "m.image", body: "file", url },
+    );
+  }
+  await send("m.image", "still in use", { url: shared });
+  await client(
+    "profile/" + encodeURIComponent(peer.data.user_id) + "/avatar_url",
+    "PUT",
+    { avatar_url: avatar },
+    observer,
+  );
+  for (const id of [orphan, rejoined])
+    await client(pathFor(id) + "leave", "POST", {});
+  const plan = await api("/orphan-rooms/preview", "POST", {});
+  assert.ok(plan.rooms.some((r) => r.roomId === orphan));
+  assert.ok(plan.rooms.some((r) => r.roomId === rejoined));
+  assert.ok(!plan.rooms.some((r) => r.roomId === roomId));
+  const run = {
+    planId: plan.planId,
+    rooms: [orphan, rejoined],
+    confirm: "删除 2 个房间",
+  };
+  await api(
+    "/orphan-rooms/run",
+    "POST",
+    { ...run, rooms: [orphan, roomId] },
+    409,
+  );
+  await api("/orphan-rooms/run", "POST", { ...run, confirm: "" }, 400);
+  await client(pathFor(rejoined) + "join", "POST", {}, observer);
+  const task = await api("/orphan-rooms/run", "POST", run);
+  let report;
+  for (let i = 0; i < 200; i++) {
+    report = await api("/orphan-rooms");
+    if (!report.running) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(report.id, task.id);
+  assert.equal(report.running, false);
+  assert.equal(report.failed, 1, JSON.stringify(report));
+  assert.equal(report.issues[0].roomId, rejoined);
+  assert.equal(report.deleted, 1);
+  assert.equal(report.media.deleted, 1, JSON.stringify(report));
+  assert.equal(report.media.kept, 3);
+  await api("/orphan-rooms/run", "POST", run, 409);
+  const inspect = (path) =>
+    matrix("/_synapse/admin/v1/" + path, "GET", undefined, token);
+  assert.equal(
+    (await inspect("rooms/" + encodeURIComponent(orphan))).status,
+    404,
+  );
+  assert.equal(
+    (await inspect("rooms/" + encodeURIComponent(rejoined))).status,
+    200,
+  );
+  for (const url of [unique, shared, other, avatar]) {
+    assert.equal(
+      (await inspect("media/" + url.slice(6))).status,
+      url === unique ? 404 : 200,
+    );
+  }
+  console.log(
+    "Orphan cleanup verified. Rejoined room, avatar, shared and third-party media protected. Unique file removed.",
   );
 } finally {
   await app.stop();

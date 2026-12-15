@@ -27,6 +27,7 @@ pub mod moderator;
 use apply::{Action, Outcome};
 pub mod cleanup;
 mod location;
+pub mod orphans;
 mod profiles;
 mod scan;
 use scan::{Kind, Selection, scan};

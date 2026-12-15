@@ -2,8 +2,20 @@
 //! Never extract coordinates or treat arbitrary text/map links as locations.
 use super::*;
 
-pub(super) fn info(ty: &str) -> bool {
-    matches!(ty, "m.beacon_info" | "org.matrix.msc3672.beacon_info")
+// MSC3672 also permits one state event type per tracker, for example
+// m.beacon_info.@alice:example.org.1. Never match unrelated custom types.
+pub(super) fn info(ty: &str, sender: &str) -> bool {
+    ["m.beacon_info", "org.matrix.msc3672.beacon_info"]
+        .iter()
+        .any(|base| {
+            ty == *base
+                || ty
+                    .strip_prefix(base)
+                    .and_then(|s| s.strip_prefix('.'))
+                    .and_then(|s| s.strip_prefix(sender))
+                    .and_then(|s| s.strip_prefix('.'))
+                    .is_some_and(|id| !id.is_empty() && !id.contains(char::is_whitespace))
+        })
 }
 
 fn position(ty: &str) -> bool {
@@ -36,10 +48,14 @@ fn ended(ev: &Value, at: u64) -> bool {
         .get("m.beacon_info")
         .or_else(|| c.get("org.matrix.msc3672.beacon_info"))
         .unwrap_or(c);
-    if meta["live"] == false {
+    if meta.get("live").or_else(|| c.get("live")) == Some(&Value::Bool(false)) {
         return true;
     }
-    let Some(duration) = meta["timeout"].as_u64() else {
+    let Some(duration) = meta
+        .get("timeout")
+        .or_else(|| c.get("timeout"))
+        .and_then(Value::as_u64)
+    else {
         return false;
     };
     let start = [
@@ -116,6 +132,17 @@ impl Locations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tracker_is_scoped_to_its_owner() {
+        for ns in ["m", "org.matrix.msc3672"] {
+            let prefix = format!("{ns}.beacon_info");
+            assert!(info(&prefix, "@a:test"));
+            assert!(info(&format!("{prefix}.@a:test.2"), "@a:test"));
+            for suffix in [".@b:test.2", ".@a:test.", ".other", "_extra"] {
+                assert!(!info(&format!("{prefix}{suffix}"), "@a:test"));
+            }
+        }
+    }
     #[test]
     fn beacon_duration_may_be_nested_and_must_not_overflow() {
         let mut e = json!({"origin_server_ts":10,"content":{"m.ts":20,"m.beacon_info":{"live":true,"timeout":100}}});

@@ -87,6 +87,8 @@ pub struct Inner {
     pub policy_runtime: Mutex<HashMap<String, policy::RuntimeStatus>>,
     pub policy_cancel: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     policy_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub orphan_plans: Mutex<HashMap<String, history::orphans::Plan>>,
+    pub orphan_jobs: Mutex<HashMap<String, Value>>,
     pub room_cleanup: Mutex<HashMap<String, history::cleanup::Job>>,
     pub history_runtime: Mutex<HashMap<String, policy::RuntimeStatus>>,
     pub history_cancel: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
@@ -154,6 +156,8 @@ impl Inner {
             policy_runtime: Mutex::new(HashMap::new()),
             policy_cancel: Mutex::new(HashMap::new()),
             policy_locks: Mutex::new(HashMap::new()),
+            orphan_plans: Mutex::new(HashMap::new()),
+            orphan_jobs: Mutex::new(HashMap::new()),
             room_cleanup: Mutex::new(HashMap::new()),
             history_runtime: Mutex::new(HashMap::new()),
             history_cancel: Mutex::new(HashMap::new()),
@@ -486,6 +490,9 @@ pub fn router(state: AppState) -> Router {
             "/api/history-policy",
             get(get_history_policy).put(save_history_policy),
         )
+        .route("/api/orphan-rooms", get(history::orphans::status))
+        .route("/api/orphan-rooms/preview", post(history::orphans::preview))
+        .route("/api/orphan-rooms/run", post(history::orphans::run))
         .route("/api/room-cleanup", get(history::cleanup::status))
         .route("/api/room-cleanup/preview", post(history::cleanup::preview))
         .route("/api/room-cleanup/run", post(history::cleanup::run))
@@ -846,6 +853,7 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
     let runtime = state.policy_runtime.lock().await.get(&origin).cloned();
     let history_runtime = state.history_runtime.lock().await.get(&origin).cloned();
     let history_running = history_runtime.is_some();
+    let orphan_job = state.orphan_jobs.lock().await.get(&origin).cloned();
     let room_cleanup = state
         .room_cleanup
         .lock()
@@ -900,6 +908,7 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
 
         let active_count = usize::from(policy_running)
             + usize::from(history_running)
+            + usize::from(orphan_job.as_ref().is_some_and(|j| j["running"] == true))
             + usize::from(
                 room_cleanup
                     .as_ref()
@@ -913,6 +922,7 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
             "policy": policy,
             "historyPolicy": history_policy,
             "roomCleanup":room_cleanup,
+            "orphanRooms":orphan_job,
             "mediaSweep": media_sweep,
             "mediaJobs": media_jobs,
             "bridgeJobs": bridge_jobs
@@ -1129,6 +1139,12 @@ async fn get_history_policy(
     .await?;
     Ok(Json(value))
 }
+// Defaults for new API submissions only. Stored schedules keep their original scope.
+fn history_defaults(settings: &mut serde_json::Map<String, Value>) {
+    let sync = settings.entry("syncRedactions").or_insert(json!(true)) == &json!(true);
+    settings.entry("redactExpiredShares").or_insert(json!(sync));
+}
+
 async fn save_history_policy(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1139,8 +1155,8 @@ async fn save_history_policy(
         return Err(AppError::new(400, "保存消息保留策略需要明确确认"));
     }
     let mut input = input;
-    if input.get("syncRedactions").is_none() {
-        input["syncRedactions"] = json!(true);
+    if let Some(settings) = input.as_object_mut() {
+        history_defaults(settings);
     }
     let mut settings: HistorySettings =
         serde_json::from_value(input).map_err(|_| AppError::new(400, "无效的消息保留策略字段"))?;
@@ -1212,7 +1228,7 @@ async fn preview_history_policy(
         .cloned()
         .ok_or_else(|| AppError::new(400, "请求格式无效"))?;
     obj.entry("enabled").or_insert(json!(false));
-    obj.entry("syncRedactions").or_insert(json!(true));
+    history_defaults(&mut obj);
     obj.entry("intervalHours").or_insert(json!(24));
     let settings: history::HistorySettings = serde_json::from_value(Value::Object(obj))
         .map_err(|_| AppError::new(400, "消息保留预览参数格式无效"))?;
@@ -1231,6 +1247,13 @@ async fn run_history_policy(
     }
     let fallback = Some((s.token.clone(), s.user_id.clone()));
     if input["background"] == true {
+        let mut input = input;
+        if let Some(settings) = input
+            .pointer_mut("/review/settings")
+            .and_then(Value::as_object_mut)
+        {
+            history_defaults(settings);
+        }
         let review = input
             .get("review")
             .cloned()

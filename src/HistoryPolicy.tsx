@@ -85,11 +85,11 @@ const settings = (v: Data): Settings => ({
   intervalHours: v.intervalHours ?? 24,
   scope: v.scope || "all",
   rooms: v.rooms || [],
-  syncRedactions: v.syncRedactions !== false,
-  allowUnsyncedPurge: !!v.allowUnsyncedPurge,
-  redactProfileHistory: !!v.redactProfileHistory,
-  redactExpiredShares: !!v.redactExpiredShares,
-  deleteLocalEvents: v.deleteLocalEvents !== false,
+  syncRedactions: true,
+  allowUnsyncedPurge: false,
+  redactProfileHistory: true,
+  redactExpiredShares: true,
+  deleteLocalEvents: true,
 });
 const range = (s: Settings) =>
   s.scope === "all"
@@ -560,9 +560,15 @@ function Editor({
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
 
-  const dirty =
-    !saved.homeserver ||
-    JSON.stringify(settings(saved)) !== JSON.stringify(draft);
+  const upgrade =
+    !!saved.homeserver &&
+    (!saved.syncRedactions ||
+      saved.allowUnsyncedPurge ||
+      !saved.redactExpiredShares ||
+      !saved.redactProfileHistory ||
+      !saved.deleteLocalEvents);
+  const edited = JSON.stringify(settings(saved)) !== JSON.stringify(draft);
+  const dirty = upgrade || !saved.homeserver || edited;
   const invalid =
     !Number.isInteger(draft.retentionDays) ||
     draft.retentionDays < 1 ||
@@ -578,20 +584,6 @@ function Editor({
   const last = saved.lastResult;
   const counters = saved.running ? saved.liveCounts : last?.counts;
   const prior = saved.previousLocalPurges ?? {};
-  const sync = draft.syncRedactions;
-  const mode = !sync ? "server" : draft.allowUnsyncedPurge ? "admin" : "strict";
-  const modeName = {
-    server: "仅清理服务器",
-    admin: "管理员清理",
-    strict: "全部撤回后清理",
-  }[mode];
-  const actionText = {
-    server: "只删除服务器历史，不发送撤回。客户端可能保留旧消息。",
-    admin:
-      "管理员无需入房。先同步撤回可处理的消息，其他消息只清理服务器副本，客户端可能继续显示。",
-    strict:
-      "使用管理员接口或现有房间权限撤回消息。无法全部撤回时保留该房间的服务器历史。",
-  }[mode];
   useEffect(() => {
     if (draft.scope === "all") return;
     let live = true;
@@ -632,28 +624,20 @@ function Editor({
     }
   }
   const unsynced = preview?.totalUnsynced ?? 0;
-  const needsMode = mode === "strict" && unsynced > 0;
   const actionable =
     preview &&
     (preview.truncatedRooms ||
       preview.rooms.some(
         (r: Data) =>
-          !(mode === "strict" && r.adminRedaction?.unsynced) &&
-          (r.purgeableEvents > 0 ||
-            (sync && r.eligibleMessages > (r.adminRedaction?.unsynced ?? 0))),
+          !r.adminRedaction?.unsynced &&
+          (r.purgeableEvents > 0 || r.eligibleMessages > 0),
       ));
   const confirm = (run: boolean) => {
     const full = preview?.truncatedRooms;
-    const delegated =
-      run && sync ? preview?.rooms.filter((r: Data) => r.moderator).length : 0;
-    const extra = [
-      draft.redactProfileHistory &&
-        "将撤回被替换的昵称、头像和房间资料，保留成员关系与当前状态。",
-      draft.redactExpiredShares && "包含已结束的位置共享卡片。",
-    ]
-      .filter(Boolean)
-      .join("");
-    const summary = `${modeName} · ${range(draft)}，保留最近 ${draft.retentionDays} 天。${actionText}${extra}${run && unsynced ? "本次预检有 " + unsynced + " 条消息无法同步撤回。" : ""}${draft.enabled ? "定时任务每 " + draft.intervalHours + " 小时执行。" : "定时任务关闭。"}`;
+    const delegated = run
+      ? preview?.rooms.filter((r: Data) => r.moderator).length
+      : 0;
+    const summary = `${range(draft)}，保留最近 ${draft.retentionDays} 天。撤回过期消息、已结束的位置共享和已替换的资料，核验后清理本机历史。权限不足的房间将跳过。${draft.enabled ? "定时任务每 " + draft.intervalHours + " 小时执行。" : "仅手动执行。"}`;
     operate({
       title: run ? (dirty ? "保存并执行清理" : "执行清理") : "保存保留策略",
       danger: run || draft.enabled,
@@ -1013,121 +997,33 @@ function Editor({
                     尚未排除任何房间，将处理全部房间。
                   </div>
                 )}
-                <label className="ret-pair ret-border">
-                  <span>
-                    <b>包含本地用户的消息</b>
-                    <small>关闭时只处理联邦用户发送的消息。</small>
-                  </span>
-                  <input
-                    type="checkbox"
-                    role="switch"
-                    checked={draft.deleteLocalEvents}
-                    onChange={(e) =>
-                      edit({ deleteLocalEvents: e.target.checked })
-                    }
-                  />
-                </label>
-                {sync && (
-                  <>
-                    <label className="ret-pair ret-border">
-                      <span>
-                        <b>撤回过期的历史资料</b>
-                        <small>
-                          清除被替换的成员昵称、头像、房间名称与主题。保留当前资料、成员关系和时间。
-                        </small>
-                      </span>
-                      <input
-                        type="checkbox"
-                        role="switch"
-                        checked={draft.redactProfileHistory}
-                        onChange={(e) =>
-                          edit({ redactProfileHistory: e.target.checked })
-                        }
-                      />
-                    </label>
-                    <label className="ret-pair">
-                      <span>
-                        <b>撤回已结束的位置共享卡片</b>
-                        <small>
-                          定位和坐标更新随消息处理。保留仍在共享或无法判定是否结束的卡片。
-                        </small>
-                      </span>
-                      <input
-                        type="checkbox"
-                        role="switch"
-                        checked={draft.redactExpiredShares}
-                        onChange={(e) =>
-                          edit({ redactExpiredShares: e.target.checked })
-                        }
-                      />
-                    </label>
-                  </>
-                )}
-                {sync && (
-                  <small className="ret-explain">
-                    服务器管理员无需入房。需要撤回联邦或已离房成员的消息时，可由本服房管为对应房间授权。
-                  </small>
-                )}
               </fieldset>
             </section>
             <div className="ret-side">
-              <section className="ret-card ret-method">
+              <section className="ret-card">
                 <h3>
                   <Layers3 size={17} />
-                  清理方式
+                  自动清理
                 </h3>
-                <div role="group" aria-label="清理方式">
-                  {(
-                    [
-                      [
-                        "admin",
-                        "管理员清理",
-                        "能撤回的先撤回，其余只清理服务器副本。",
-                      ],
-                      [
-                        "strict",
-                        "全部撤回后清理",
-                        "无法全部撤回时保留该房间的历史。",
-                      ],
-                      [
-                        "server",
-                        "仅清理服务器",
-                        "不发撤回通知。已同步的设备可能保留原文。",
-                      ],
-                    ] as const
-                  ).map(([key, title, hint]) => (
-                    <button
-                      type="button"
-                      key={key}
-                      disabled={locked}
-                      aria-pressed={mode === key}
-                      onClick={() =>
-                        edit({
-                          syncRedactions: key !== "server",
-                          allowUnsyncedPurge: key === "admin",
-                          ...(key === "server"
-                            ? {
-                                redactProfileHistory: false,
-                                redactExpiredShares: false,
-                              }
-                            : {}),
-                        })
-                      }
-                    >
-                      <i />
-                      <span>
-                        <b>{title}</b>
-                        <small>{hint}</small>
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </section>
-              <section className="ret-card">
-                <b>已撤回记录 · 服务器原生清理</b>
-                <small>
-                  随保留周期清理已撤回的原消息和过期撤回通知。执行后回读时间线核验。新撤回通知会保留供设备同步，客户端缓存可能仍显示占位。
-                </small>
+                <ol className="ret-flow">
+                  <li>
+                    <b>撤回过期内容</b>
+                    <small>
+                      包括加密消息、已结束的位置共享和被替换的资料。保留当前资料和正在共享的卡片。
+                    </small>
+                  </li>
+                  <li>
+                    <b>核验后清理本机历史</b>
+                    <small>
+                      保留新撤回通知，供设备同步。客户端可能仍显示已删除占位。
+                    </small>
+                  </li>
+                </ol>
+                {upgrade && (
+                  <small className="ret-explain">
+                    保存后启用以上规则。现有定时任务在保存前仍按原策略运行。
+                  </small>
+                )}
               </section>
               <section className="ret-card">
                 <div className="ret-head">
@@ -1208,9 +1104,9 @@ function Editor({
           )}
           <div className="ret-card ret-actions">
             <span>
-              {range(draft)} · {draft.retentionDays || "—"} 天 · {modeName}
+              {range(draft)} · 保留 {draft.retentionDays || "—"} 天
             </span>
-            {dirty && saved.homeserver && (
+            {edited && saved.homeserver && (
               <Button
                 disabled={locked}
                 kind="text"
@@ -1247,7 +1143,7 @@ function Editor({
           <div className="ret-head">
             <h3>
               <ScanSearch size={17} />
-              预检结果 · {modeName}
+              预检结果
             </h3>
             <Badge>只读预览</Badge>
           </div>
@@ -1257,19 +1153,14 @@ function Editor({
               ["目标房间", preview.totalTargetRooms],
               [
                 "可发起撤回",
-                sync
-                  ? preview.rooms.reduce(
-                      (sum: number, r: Data) =>
-                        sum +
-                        (mode === "strict" && r.adminRedaction?.unsynced
-                          ? 0
-                          : r.eligibleMessages -
-                            (r.adminRedaction?.unsynced ?? 0)),
-                      0,
-                    )
-                  : 0,
+                preview.rooms.reduce(
+                  (sum: number, r: Data) =>
+                    sum +
+                    (r.adminRedaction?.unsynced ? 0 : r.eligibleMessages || 0),
+                  0,
+                ),
               ],
-              ["无法同步", sync ? unsynced : 0],
+              ["需授权的事件", unsynced],
               ["预计本机清理", preview.totalPurgeableEvents],
             ].map(([name, n]) => (
               <div key={name}>
@@ -1288,49 +1179,28 @@ function Editor({
               : "后台授权账号"}{" "}
             · {preview.executor || "身份待核实"}
           </div>
-          {sync &&
-            preview.rooms.some(
-              (r: Data) =>
-                !r.moderator && !r.adminRedaction && r.executorJoined == null,
-            ) && (
-              <div className="notice warning">
-                无法核实执行账号的房间状态，撤回将由服务器判定权限。仅清理服务器无需房间权限。
-              </div>
-            )}
-          {(draft.redactProfileHistory || draft.redactExpiredShares) && (
-            <small className="ret-explain">
-              匹配范围包含 {fmt(preview.totalProfileEvents ?? 0)} 条旧资料和{" "}
-              {fmt(
-                preview.rooms.reduce(
-                  (n: number, r: Data) => n + (r.locationHistory?.matched || 0),
-                  0,
-                ),
-              )}{" "}
-              条位置事件。撤回后部分客户端仍会显示占位。
-            </small>
+          {preview.rooms.some(
+            (r: Data) =>
+              !r.moderator && !r.adminRedaction && r.executorJoined == null,
+          ) && (
+            <div className="notice warning">
+              无法核实执行账号的房间状态，撤回权限以服务器响应为准。
+            </div>
           )}
+          <small className="ret-explain">
+            匹配范围包含 {fmt(preview.totalProfileEvents ?? 0)} 条旧资料和{" "}
+            {fmt(
+              preview.rooms.reduce(
+                (n: number, r: Data) => n + (r.locationHistory?.matched || 0),
+                0,
+              ),
+            )}{" "}
+            条位置事件。撤回后部分客户端仍会显示占位。
+          </small>
           {unsynced > 0 && (
-            <div className="ret-help">
-              <div>
-                <b>{fmt(unsynced)} 条消息无法通过管理员接口同步撤回</b>
-                <p>
-                  {needsMode
-                    ? "可在下方房间明细授权本服房管后重新预检，或选择管理员清理，仅清理可删除的本机记录。房间状态事件会保留。"
-                    : "仅清理安全边界之前的服务器副本，相关客户端可能继续显示原消息。"}
-                </p>
-              </div>
-              {needsMode && (
-                <Button
-                  disabled={locked}
-                  onClick={() => {
-                    const next = { ...draft, allowUnsyncedPurge: true };
-                    setDraft(next);
-                    void inspect(next);
-                  }}
-                >
-                  改用管理员清理并重新预检
-                </Button>
-              )}
+            <div className="notice warning">
+              {fmt(unsynced)}{" "}
+              条事件需房管权限。请在下方房间明细中授权本服房管，再重新预检。未授权的相关房间会跳过。
             </div>
           )}
           {preview.truncatedRooms && (

@@ -47,14 +47,12 @@ export function RoomCleanup({
   const [kind, setKind] = useState<CleanupKind>(initialKind);
   const [before, setBefore] = useState("");
   const [eventId, setEventId] = useState("");
-  const [includeLocal, setLocal] = useState(true);
   const [confirmation, setConfirmation] = useState("");
   const [preview, setPreview] = useState<Data | null>(null);
   const [job, setJob] = useState<Data | null>(null);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
-  const [profiles, setProfiles] = useState(false);
   const redacted = kind === "redacted";
   const locations = kind === "location";
   const media = kind === "media";
@@ -102,8 +100,8 @@ export function RoomCleanup({
   const input = {
     roomId,
     kind,
-    deleteLocalEvents: replay || includeLocal,
-    ...(kind === "time" ? { redactProfileHistory: profiles } : {}),
+    deleteLocalEvents: true,
+    ...(kind === "time" ? { redactProfileHistory: true } : {}),
     ...(replay ? { eventIds: parsed.ids } : {}),
     ...(kind === "event"
       ? { eventId: eventId.trim() }
@@ -168,7 +166,9 @@ export function RoomCleanup({
   return (
     <div className="stack room-cleanup">
       <div className="ret-head">
-        <small>服务器管理员可直接清理本机历史</small>
+        <small>
+          {modes.find((m) => m[0] === kind)?.[1]} · {roomId}
+        </small>
         <Button
           kind="text"
           disabled={blocked}
@@ -219,26 +219,29 @@ export function RoomCleanup({
         </div>
       )}
       {initialKind !== "replay" && (
-        <div className="cleanup-mode" role="group" aria-label="选择清理范围">
-          {modes.map(([key, title, Icon]) => (
-            <button
-              type="button"
-              key={key}
-              disabled={blocked}
-              aria-pressed={kind === key}
-              onClick={() => {
-                invalidate();
-                setKind(key);
-                setProfiles(false);
-                setBefore("");
-                setEventId("");
-              }}
-            >
-              <Icon size={17} />
-              {title}
-            </button>
-          ))}
-        </div>
+        <details className="ret-disclosure">
+          <summary>按类型清理或补发撤回</summary>
+          <div className="cleanup-mode" role="group" aria-label="选择清理范围">
+            {modes.map(([key, title, Icon]) => (
+              <button
+                type="button"
+                key={key}
+                disabled={blocked}
+                aria-pressed={kind === key}
+                onClick={(e) => {
+                  e.currentTarget.closest("details")?.removeAttribute("open");
+                  invalidate();
+                  setKind(key);
+                  setBefore("");
+                  setEventId("");
+                }}
+              >
+                <Icon size={17} />
+                {title}
+              </button>
+            ))}
+          </div>
+        </details>
       )}
       <div className="cleanup-explainer">
         <strong>
@@ -261,7 +264,7 @@ export function RoomCleanup({
                 ? "识别普通位置、定位编辑、坐标更新和已结束的共享卡片。保留仍在共享的卡片，跳过无法识别类型的密文。不会清理其他消息。"
                 : media
                   ? "识别图片、视频、音频、语音、文件和贴纸。保留文字、房间状态和共享媒体文件。无法识别类型的加密消息会跳过。"
-                  : "清理指定边界之前的消息，包括加密消息。保留边界事件及当前资料。按时间清理也会撤回已结束的共享卡片。撤回失败时停止此房间的本机清理。"}
+                  : "清理指定边界之前的消息，包括加密消息。保留边界事件及当前资料。按时间清理也会撤回已结束的共享卡片与旧资料。撤回失败时停止此房间的本机清理。"}
         </p>
       </div>
       {replay ? (
@@ -360,44 +363,6 @@ export function RoomCleanup({
           />
         </label>
       )}
-      {kind === "time" && (
-        <label className="switch-row">
-          <span>
-            <strong>撤回过期的历史资料</strong>
-            <small>
-              仅清除被替换的成员与房间资料，保留入房时间和当前状态。
-            </small>
-          </span>
-          <input
-            type="checkbox"
-            role="switch"
-            disabled={blocked}
-            checked={profiles}
-            onChange={(e) => {
-              invalidate();
-              setProfiles(e.target.checked);
-            }}
-          />
-        </label>
-      )}
-      {!replay && (
-        <label className="switch-row">
-          <span>
-            <strong>包含本服务器用户的消息</strong>
-            <small>关闭后只处理远端联邦用户发送的消息</small>
-          </span>
-          <input
-            type="checkbox"
-            role="switch"
-            disabled={blocked}
-            checked={includeLocal}
-            onChange={(e) => {
-              invalidate();
-              setLocal(e.target.checked);
-            }}
-          />
-        </label>
-      )}
       <div className="inline">
         <Button
           kind={preview ? "" : "primary"}
@@ -457,11 +422,11 @@ export function RoomCleanup({
               <strong>{preview.alreadyRedacted.toLocaleString()}</strong>
             </div>
             <div>
-              <small>{replay ? "输入总数" : "排除本地消息"}</small>
+              <small>{replay ? "输入总数" : "已结束卡片"}</small>
               <strong>
                 {replay
                   ? parsed.ids.length
-                  : preview.skippedLocal.toLocaleString()}
+                  : (preview.locationHistory?.sessions ?? 0).toLocaleString()}
               </strong>
             </div>
           </div>
@@ -480,7 +445,7 @@ export function RoomCleanup({
                 {preview.locationHistory.protected}
               </small>
             )}
-          {kind === "time" && profiles && preview.profileHistory && (
+          {kind === "time" && preview.profileHistory && (
             <small className="muted">
               旧成员资料 {preview.profileHistory.member} · 旧房间资料{" "}
               {preview.profileHistory.room} · 保护当前资料{" "}

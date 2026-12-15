@@ -1,6 +1,6 @@
 [package]
 name = "tuwunel-admin"
-version = "1.7.3"
+version = "1.7.4"
 edition = "2024"
 default-run = "tuwunel-admin"
 rust-version = "1.93"

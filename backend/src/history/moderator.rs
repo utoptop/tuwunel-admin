@@ -342,22 +342,34 @@ pub async fn unbind(
         .await
         .try_lock_owned()
         .map_err(|_| AppError::new(409, "请等待房间清理结束后再解除授权"))?;
+    remove(&state, &session, input.room_id, true).await?;
+    Ok(Json(json!({"ok":true})))
+}
+
+// Both callers hold the homeserver history lock.
+pub(super) async fn remove(
+    state: &AppState,
+    session: &Session,
+    room: String,
+    required: bool,
+) -> Result<()> {
+    let origin = session.matrix.origin.clone();
+    let actor = session.user_id.clone();
     let old = store::access(&state.store, true, move |s| {
-        let grant = s
+        let Some(grant) = s
             .data
             .room_moderators
             .get_mut(&origin)
-            .and_then(|g| g.remove(&input.room_id))
-            .ok_or_else(invalid)?;
-        let oauth = grant
-            .open(s, &origin, &input.room_id)
-            .ok()
-            .and_then(|v| v.oauth);
+            .and_then(|g| g.remove(&room))
+        else {
+            return if required { Err(invalid()) } else { Ok(None) };
+        };
+        let oauth = grant.open(s, &origin, &room).ok().and_then(|v| v.oauth);
         s.audit_detail(
             &origin,
-            &session.user_id,
+            &actor,
             "解除房间撤回授权",
-            &input.room_id,
+            &room,
             "success",
             &grant.user,
         );
@@ -367,7 +379,7 @@ pub async fn unbind(
     if let Some(oauth) = old {
         oauth.revoke(&state.config, &session.matrix.origin).await;
     }
-    Ok(Json(json!({"ok":true})))
+    Ok(())
 }
 
 // Called while the server's history lock is held. Refresh rotation stays in

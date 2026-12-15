@@ -57,7 +57,7 @@ impl AdminPlan {
         if !supported {
             return Err(AppError::new(
                 409,
-                "无法确认服务器支持按毫秒限定撤回任务。可选择仅清理服务器。",
+                "无法确认服务器支持按毫秒限定撤回任务。请检查 Tuwunel 版本或授权房管。",
             ));
         }
         let path = format!("/_synapse/admin/v1/rooms/{}/members", encode(room));

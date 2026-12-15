@@ -31,6 +31,7 @@ export type TasksOverview = {
   policy: Data;
   historyPolicy?: Data;
   roomCleanup?: Data;
+  orphanRooms?: Data;
   mediaSweep?: Data;
   mediaJobs: Data[];
   bridgeJobs: Data[];
@@ -178,6 +179,7 @@ export function ActivityDrawer({
   const policy = overview?.policy;
   const historyPolicy = overview?.historyPolicy;
   const cleanup = overview?.roomCleanup;
+  const orphan = overview?.orphanRooms;
   const mediaSweep = overview?.mediaSweep;
   const mediaJobs = overview?.mediaJobs || [];
   const bridgeJobs = overview?.bridgeJobs || [];
@@ -438,6 +440,17 @@ export function ActivityDrawer({
                     <ArrowRight size={12} />
                   </button>
                 </div>
+                {orphan && (
+                  <div className={`drawer-task-card ${orphan.running ? "running" : orphan.ok ? "" : "failed"}`}>
+                    <div className="drawer-task-top">
+                      <div className="drawer-task-info">
+                        <strong>悬空房间 · {orphan.stage}</strong>
+                        <small>已处理 {orphan.processed} / {orphan.total} · 已删除 {orphan.deleted} 个房间</small>
+                      </div>
+                      <Button kind="text" onClick={() => { onClose(); navigate("rooms", "orphans"); }}>查看结果</Button>
+                    </div>
+                  </div>
+                )}
                 {cleanup && (
                   <div className={`drawer-task-card ${cleanup.running ? "running" : cleanup.ok ? "" : "failed"}`}>
                     <div className="drawer-task-top">
@@ -1007,7 +1020,9 @@ export function FloatingTaskPill({
             )
           : null;
 
-  const summary = overview.roomCleanup?.running
+  const summary = overview.orphanRooms?.running
+    ? `悬空房间 · ${overview.orphanRooms.stage} · ${overview.orphanRooms.processed}/${overview.orphanRooms.total}`
+    : overview.roomCleanup?.running
     ? `房间消息清理 · ${overview.roomCleanup.stage} · ${overview.roomCleanup.redactedEvents}/${overview.roomCleanup.matched}`
     : overview.policy?.running
     ? `媒体清理${typeof overview.policy.liveCounts?.totalSteps === "number" && overview.policy.liveCounts.totalSteps > 1 ? ` ${overview.policy.liveCounts.completedSteps ?? 0}/${overview.policy.liveCounts.totalSteps} 步` : ""}${typeof overview.policy.liveCounts?.totalDeleted === "number" && overview.policy.liveCounts.totalDeleted > 0 ? ` · 已删 ${overview.policy.liveCounts.totalDeleted} 个` : ""}${elapsed !== null ? ` · ${elapsed}s` : ""}`

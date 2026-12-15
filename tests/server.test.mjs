@@ -8,6 +8,7 @@ import { startRust } from "./helpers.mjs";
 
 async function fake(t) {
   const calls = [];
+  const orphan = {};
   const redacted = new Set();
   const completedPurges = new Map();
   let ignorePurge = false;
@@ -81,6 +82,7 @@ async function fake(t) {
       return send({ joined_rooms: [...memberships], total: memberships.size });
     if (url.pathname === "/_synapse/admin/v1/server_version")
       return send({ server_version: "2.1.0" });
+    if (orphan.handle && orphan.handle(calls.at(-1), send)) return;
     if (url.pathname.endsWith("/members"))
       return send({ members: ["@a:test"], total: 1 });
     if (
@@ -387,6 +389,7 @@ async function fake(t) {
   return {
     origin: `http://127.0.0.1:${server.address().port}`,
     calls,
+    orphan,
     timelines,
     memberships,
     adminTask,
@@ -1875,14 +1878,19 @@ test("location-only cleanup covers both beacon namespaces and edited pins while 
   );
   assert.equal(purgeCalls(f).length, 0);
 });
-test("retention includes ended sharing state by opt-in even when no messages remain", async (t) => {
+test("retention includes ended sharing state by default even when no messages remain", async (t) => {
   const f = await setupRoom(t, [
     oldState("expired", "org.matrix.msc3672.beacon_info", "@a:test", {
       live: false,
     }),
   ]);
-  assert.equal((await policyPreview(f)).data.totalEligibleMessages, 0);
-  const r = await runPolicy(f, { redactExpiredShares: true });
+  assert.equal(
+    (await policyPreview(f, { redactExpiredShares: false })).data
+      .totalEligibleMessages,
+    0,
+  );
+  assert.equal((await policyPreview(f)).data.totalEligibleMessages, 1);
+  const r = await runPolicy(f);
   assert.equal(r.counts.verifiedRedactions, 1);
   assert.equal(purgeCalls(f).length, 0);
 });
@@ -1925,4 +1933,148 @@ test("a completed native purge that leaves original events visible is reported a
   assert.match(result.errors[0].error, /仍有 1 条/);
   assert.equal(result.counts.verifiedPurgedEvents, 0);
   assert.equal(result.counts.verifiedRedactions, 1);
+});
+
+test("default retention redacts expired per-user trackers, preserving active, foreign and recent state", async (t) => {
+  const now = Date.now();
+  const type = "org.matrix.msc3672.beacon_info.@a:test.";
+  const f = await setupRoom(t, [
+    oldState("expired", type + "1", "@a:test", {
+      "m.beacon_info": { live: true, timeout: 100 },
+      "m.ts": 100,
+    }),
+    oldState("active", type + "2", "@a:test", {
+      live: true,
+      "m.ts": now,
+      timeout: 500000,
+    }),
+    oldState("foreign", type + "3", "@other:test", { live: false }),
+    oldState(
+      "recent",
+      type + "4",
+      "@a:test",
+      { live: false },
+      { origin_server_ts: now },
+    ),
+  ]);
+  const preview = (await policyPreview(f)).data.rooms[0].locationHistory;
+  assert.equal(preview.sessions, 1);
+  assert.equal(preview.protected, 2);
+  const result = await runPolicy(f);
+  assert.equal(result.counts.verifiedRedactions, 1);
+  assert.match(redactCalls(f)[0].path, /redact\/\$expired\//);
+  assert.equal((await policyPreview(f)).data.totalEligibleMessages, 0);
+});
+
+test("orphan preview and execution require complete pages, a single session and fresh member proof even for federation", async (t) => {
+  const f = await setupRoom(t, []);
+  const rows = [
+    "!unknown:test",
+    "!active:test",
+    "!foreign:remote",
+    "!bridge:remote",
+    "!partial:test",
+    "!ghost:test",
+  ].map((room_id, i) => ({
+    room_id,
+    joined_members: 1,
+    ...(i ? { joined_local_members: i === 1 ? 1 : 0 } : {}),
+  }));
+  let incomplete = true;
+  const removed = new Set();
+  f.upstream.orphan.handle = ({ path, query, method, body }, send) => {
+    const base = "/_synapse/admin/v1/rooms";
+    if (path === base) {
+      const first = query.from === "0";
+      send({
+        total_rooms: rows.length,
+        rooms: first ? rows.slice(0, 2) : rows.slice(2),
+        ...(first && !incomplete ? { next_batch: 2 } : {}),
+      });
+      return true;
+    }
+    const row = rows.find((r) => path.split("/").includes(r.room_id));
+    if (!row) return false;
+    const room = row.room_id;
+    if (method === "DELETE") {
+      assert.deepEqual(body, { purge: true, block: false });
+      if (room !== "!ghost:test") removed.add(room);
+      send({ kicked_users: [], failed_to_kick_users: [] });
+    } else if (path.endsWith("/members")) {
+      send({
+        total: 1,
+        members:
+          room === "!partial:test"
+            ? []
+            : [
+                room === "!bridge:remote"
+                  ? "@telegram_12:test"
+                  : "@user:remote",
+              ],
+      });
+    } else if (path.endsWith("/media")) {
+      send({ local: [], remote: ["mxc://remote/abc"] });
+    } else if (removed.has(room)) send({ errcode: "M_NOT_FOUND" }, 404);
+    else send(row);
+    return true;
+  };
+  const route = "/orphan-rooms";
+  const request = (action, body, call = f.call) =>
+    call(route + "/" + action, "POST", body);
+  assert.equal((await request("preview", {})).status, 502);
+  incomplete = false;
+  const { data: preview } = await request("preview", {});
+  const rooms = preview.rooms.map((r) => r.roomId);
+  assert.deepEqual(
+    rooms,
+    rows
+      .slice(2)
+      .map((r) => r.room_id)
+      .sort(),
+  );
+  assert.equal(preview.total, 6);
+  const chosen = { planId: preview.planId, rooms, confirm: "删除 4 个房间" };
+  const other = client(f.app);
+  await other("/login", "POST", { accessToken: "another" });
+  assert.equal((await request("run", chosen, other)).status, 409);
+  assert.equal(
+    (await request("run", { ...chosen, rooms: rooms.map(() => rooms[0]) }))
+      .status,
+    400,
+  );
+  assert.equal(
+    (
+      await request("run", {
+        ...chosen,
+        rooms: [...rooms.slice(1), rows[1].room_id],
+      })
+    ).status,
+    409,
+  );
+  assert.equal((await request("run", { ...chosen, all: true })).status, 400);
+  const whole = { planId: preview.planId, all: true, confirm: chosen.confirm };
+  assert.equal(
+    (await request("run", { ...whole, confirm: "删除 3 个房间" })).status,
+    400,
+  );
+  assert.equal((await request("run", whole)).status, 200);
+  let job;
+  for (let i = 0; i < 120; i++) {
+    job = (await f.call(route)).data;
+    if (!job.running) break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(job.running, false);
+  assert.equal(job.deleted, 1, JSON.stringify(job));
+  assert.equal(job.media.remote, 1);
+  assert.equal(job.failed, 3);
+  assert.equal(job.ok, false);
+  assert.equal((await request("run", chosen)).status, 409);
+  assert.deepEqual(
+    f.upstream.calls.filter((c) => c.method === "DELETE").map((c) => c.path),
+    [
+      "/_synapse/admin/v1/rooms/!foreign:remote",
+      "/_synapse/admin/v1/rooms/!ghost:test",
+    ],
+  );
 });

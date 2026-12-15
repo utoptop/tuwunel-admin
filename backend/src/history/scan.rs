@@ -197,7 +197,10 @@ pub(super) async fn scan(
             }
             if state {
                 out.state_events_before_cutoff += 1;
-                if location::info(ty) && sel.redact_expired_shares && (sel.delete_local || !local) {
+                if location::info(ty, sender)
+                    && sel.redact_expired_shares
+                    && (sel.delete_local || !local)
+                {
                     if ev["unsigned"]["redacted_because"].is_object() {
                         if content.as_object().is_some_and(|c| c.is_empty()) {
                             out.redacted_ids.insert(id.to_owned());
