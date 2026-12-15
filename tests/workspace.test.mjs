@@ -1009,3 +1009,328 @@ test("monitor incremental history survives rollover and restart, and each view r
     502,
   );
 });
+
+// Independently validate bucket requests at the HTTP boundary, including SigV4 and XML.
+async function objectStore(
+  t,
+  {
+    write = true,
+    risk = false,
+    malformed = false,
+    missing = false,
+    denied = false,
+  } = {},
+) {
+  const { createHash, createHmac } = await import("node:crypto");
+  const dir = await mkdtemp(join(tmpdir(), "ta-objects-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const keyfile = join(dir, "s3.toml");
+  await writeFile(
+    keyfile,
+    'key="fixture-access"\nsecret="fixture-storage-secret"\ntoken="temporary-identity"\n',
+  );
+  const prefix = "media & rooms/";
+  const foreign =
+    "<Rule><ID>unrelated</ID><Filter><Prefix>" +
+    (risk ? "media &amp; rooms/" : "backups/") +
+    "</Prefix></Filter><Status>Enabled</Status><Expiration><Days>10</Days></Expiration></Rule>";
+  let rules = missing
+    ? null
+    : '<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+      foreign +
+      "</LifecycleConfiguration>";
+  const requests = [];
+  const service = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const url = new URL(req.url, "http://test"),
+      params = url.searchParams;
+    requests.push({ path: url.pathname, method: req.method, body });
+    const h = req.headers,
+      auth = h.authorization || "";
+    const names = auth.match(/SignedHeaders=([^,]+)/)?.[1];
+    const headerText = names
+      .split(";")
+      .map((k) => k + ":" + h[k] + "\n")
+      .join("");
+    const hash = (s) => createHash("sha256").update(s).digest("hex");
+    const canonical = [
+      req.method,
+      url.pathname,
+      url.search.slice(1),
+      headerText,
+      names,
+      hash(body),
+    ].join("\n");
+    const stamp = h["x-amz-date"],
+      scope = [stamp.slice(0, 8), "auto", "s3", "aws4_request"];
+    const calc = (key, s) => createHmac("sha256", key).update(s).digest();
+    const signature = calc(
+      scope.reduce(calc, "AWS4fixture-storage-secret"),
+      ["AWS4-HMAC-SHA256", stamp, scope.join("/"), hash(canonical)].join("\n"),
+    ).toString("hex");
+    assert.ok(auth.endsWith("Signature=" + signature));
+    assert.equal(h["x-amz-security-token"], "temporary-identity");
+    assert.equal(h["x-amz-content-sha256"], hash(body));
+    assert.equal(url.pathname, "/matrix-assets");
+    if (params.has("lifecycle")) {
+      if (denied) {
+        res.writeHead(403);
+        return res.end(
+          "<Error><Message>fixture-storage-secret</Message></Error>",
+        );
+      }
+      if (req.method === "PUT") {
+        assert.equal(
+          h["content-md5"],
+          createHash("md5").update(body).digest("base64"),
+        );
+        rules = body;
+        return res.end();
+      }
+      if (rules === null) {
+        res.writeHead(404);
+        return res.end(
+          "<Error><Code>NoSuchLifecycleConfiguration</Code></Error>",
+        );
+      }
+      return res.end(rules);
+    }
+    assert.equal(req.method, "GET");
+    assert.equal(params.get("prefix"), prefix);
+    assert.equal(params.get("list-type"), "2");
+    assert.ok(req.url.includes("media%20%26%20rooms%2F"));
+    const next = params.has("continuation-token");
+    if (next) assert.equal(params.get("continuation-token"), "p+/= &");
+    const size = next ? 3 : 1073742;
+    const entries = Array.from(
+      { length: next ? 1 : 1000 },
+      (_, n) =>
+        "<Contents><Key>" +
+        encodeURIComponent(
+          (malformed && next ? "other/" : prefix) + (next ? "last" : n),
+        ) +
+        "</Key><Size>" +
+        size +
+        "</Size></Contents>",
+    ).join("");
+    res.end(
+      '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>matrix-assets</Name><EncodingType>url</EncodingType><KeyCount>' +
+        (next ? 1 : 1000) +
+        "</KeyCount><IsTruncated>" +
+        !next +
+        "</IsTruncated>" +
+        entries +
+        (next
+          ? ""
+          : "<NextContinuationToken>p+/= &amp;</NextContinuationToken>") +
+        "</ListBucketResult>",
+    );
+  });
+  await new Promise((r) => service.listen(0, "127.0.0.1", r));
+  t.after(() => {
+    service.closeAllConnections();
+    service.close();
+  });
+  const f = await fixture(t, (origin) =>
+    ["main", "other"]
+      .map(
+        (id) => `[[s3.buckets]]
+id="${id}"
+homeserver="${origin}"
+server_name="${id === "main" ? "test" : "different.test"}"
+bucket="${id === "main" ? "matrix-assets" : "other-assets"}"
+endpoint="http://127.0.0.1:${service.address().port}"
+prefix="media & rooms"
+credentials_file="${keyfile}"
+allow_lifecycle=${write}
+budget={limit_gib=1,warn_percent=85}
+`,
+      )
+      .join("\n"),
+  );
+  const list = async () => (await f.call("/s3")).data.buckets;
+  const scan = async () => {
+    assert.equal(
+      (await f.call("/s3/refresh", "POST", { id: "main" })).status,
+      200,
+    );
+    for (let tries = 0; tries < 120; tries++) {
+      const rows = await list();
+      assert.equal(rows.length, 1);
+      if (!rows[0].running) return rows[0];
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    throw new Error("scan timeout");
+  };
+  const change = (item, opts = {}) =>
+    f.call("/s3/lifecycle", "POST", {
+      id: item.id,
+      confirm: item.target,
+      revision: item.lifecycle?.revision || "none",
+      rules: { enabled: true, transitionDays: 60, abortDays: 7 },
+      ...opts,
+    });
+  return {
+    ...f,
+    foreign,
+    requests,
+    list,
+    scan,
+    change,
+    xml: () => rules,
+    alter: () => {
+      rules = rules.replace("unrelated", "changed");
+    },
+  };
+}
+test("S3 limits aggregate signed paginated scans, filter server identities and protect avatars", async (t) => {
+  const f = await objectStore(t);
+  assert.equal((await f.client()("/s3")).status, 401);
+  assert.equal(
+    (
+      await f.call(
+        "/s3/refresh",
+        "POST",
+        { id: "main" },
+        { "X-CSRF-Token": "bad" },
+      )
+    ).status,
+    403,
+  );
+  assert.equal(
+    (await f.call("/s3/refresh", "POST", { id: "other" })).status,
+    404,
+  );
+  const row = await f.scan();
+  assert.equal(row.usage.count, 1001);
+  assert.equal(row.usage.bytes, 1073742003);
+  assert.equal(row.level, "over");
+  assert.equal(row.lifecycle.others, 1);
+  assert.deepEqual((await f.call("/tasks/overview")).data.s3Alerts, ["main"]);
+  assert.equal(
+    (
+      await f.call("/s3/budget", "POST", {
+        id: "main",
+        limitGiB: 2,
+        warnPercent: 50,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await f.list())[0].level, "warning");
+  assert.equal(
+    (
+      await f.call("/s3/budget", "POST", {
+        id: "main",
+        limitGiB: 2,
+        warnPercent: 80,
+      })
+    ).status,
+    200,
+  );
+  assert.equal((await f.list())[0].level, "ok");
+  assert.equal(
+    (await f.call("/s3/refresh", "POST", { id: "main" })).status,
+    429,
+  );
+  for (const kind of ["local", "remote"])
+    assert.equal(
+      (
+        await f.call("/media/sweep", "POST", {
+          kind,
+          beforeTs: 100,
+          confirm: true,
+          keepProfiles: kind === "remote",
+        })
+      ).status,
+      409,
+    );
+  const policy = (await f.call("/policy")).data;
+  for (const patch of [
+    { keepProfiles: false, cleanRemote: false },
+    { keepProfiles: true, cleanRemote: true },
+  ]) {
+    assert.equal(
+      (
+        await f.call("/policy", "PUT", {
+          ...policy,
+          ...patch,
+          enabled: true,
+          confirm: true,
+        })
+      ).status,
+      409,
+    );
+  }
+  assert.equal(
+    (await f.change(row, { rules: { enabled: true, expirationDays: 30 } }))
+      .status,
+    422,
+  );
+  assert.equal(
+    (await f.change(row, { confirm: "s3://matrix-assets/" })).status,
+    400,
+  );
+  assert.equal((await f.change(row)).status, 200);
+  assert.ok(f.xml().includes(f.foreign));
+  const ours = f.xml().replace(f.foreign, "");
+  assert.match(ours, /STANDARD_IA/);
+  assert.match(ours, /AbortIncompleteMultipartUpload/);
+  assert.match(ours, /media &amp; rooms\//);
+  assert.doesNotMatch(ours, /Expiration|Delete/);
+  assert.equal((await f.change(row)).status, 409);
+  const current = (await f.list())[0];
+  assert.equal(current.lifecycle.rules.transitionDays, 60);
+  assert.equal(
+    (await f.change(current, { rules: { enabled: false } })).status,
+    200,
+  );
+  assert.match(f.xml(), /<Status>Disabled<\/Status>/);
+  assert.ok(f.requests.every((r) => ["GET", "PUT"].includes(r.method)));
+  for (const output of [
+    JSON.stringify(await f.list()),
+    JSON.stringify((await f.call("/audit")).data),
+    await readFile(join(f.app.directory, "state.json"), "utf8"),
+  ]) {
+    assert.doesNotMatch(
+      output,
+      /fixture-storage-secret|temporary-identity|fixture-access/,
+    );
+  }
+});
+test("S3 overlapping expiration locks changes and raises a dashboard alert", async (t) => {
+  const f = await objectStore(t, { risk: true });
+  const row = await f.scan();
+  assert.equal(row.lifecycle.risks, 1);
+  assert.equal((await f.change(row)).status, 409);
+  assert.ok(f.requests.every((r) => r.method === "GET"));
+});
+test("S3 rechecks external changes and rejects stale writes", async (t) => {
+  const f = await objectStore(t);
+  const row = await f.scan();
+  f.alter();
+  assert.equal((await f.change(row)).status, 409);
+  assert.ok(f.requests.every((r) => r.method === "GET"));
+});
+test("S3 rejects invalid scope without publishing a partial result and honors read only mode", async (t) => {
+  const f = await objectStore(t, { malformed: true, write: false });
+  const row = await f.scan();
+  assert.equal(row.usage, null);
+  assert.ok(row.usageError);
+  assert.equal((await f.change(row)).status, 403);
+});
+test("S3 lifecycle denial is isolated from usage and never leaks the upstream body", async (t) => {
+  const f = await objectStore(t, { denied: true });
+  const row = await f.scan();
+  assert.equal(row.usage.count, 1001);
+  assert.equal(row.lifecycle, null);
+  assert.match(row.lifecycleError, /拒绝/);
+  assert.doesNotMatch(JSON.stringify(row), /fixture-storage-secret/);
+});
+test("S3 missing lifecycle policy creates a transition without object expiration", async (t) => {
+  const f = await objectStore(t, { missing: true });
+  const row = await f.scan();
+  assert.equal((await f.change(row)).status, 200);
+  assert.doesNotMatch(f.xml(), /Expiration|Delete/);
+});

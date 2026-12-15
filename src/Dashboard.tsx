@@ -81,6 +81,13 @@ export default function Dashboard({
         />
       </PageTitle>
 
+      {!!overview?.s3Alerts?.length && (
+        <button className="s3-alert" onClick={() => navigate("media","s3")}>
+          <AlertCircle size={18} />
+          <span>S3 存储告警 · {overview.s3Alerts.join("、")}</span>
+          <ArrowRight size={16} />
+        </button>
+      )}
       <div className="overview-connection">
         <div className="overview-server-icon">
           <Boxes size={22} />

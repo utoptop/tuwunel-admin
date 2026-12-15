@@ -10,4 +10,6 @@ test-results/
 target/
 config.toml
 config.*.toml
+s3.toml
+s3-credentials*.toml
 !config.example.toml

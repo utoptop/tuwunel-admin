@@ -407,6 +407,11 @@ async fn prepare(
     if !force && now() < policy.next_run {
         return Ok(None);
     }
+    state.config.s3.check_sweep(
+        origin,
+        policy.settings.keep_profiles,
+        policy.settings.clean_remote,
+    )?;
     Ok(Some((guard, policy)))
 }
 fn build_step_items(settings: &Settings) -> Vec<Value> {

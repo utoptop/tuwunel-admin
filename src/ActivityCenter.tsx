@@ -27,6 +27,7 @@ import {
 import { Badge, Button, Empty, ErrorBox, Loading } from "./ui";
 
 export type TasksOverview = {
+  s3Alerts?: string[];
   activeCount: number;
   policy: Data;
   historyPolicy?: Data;

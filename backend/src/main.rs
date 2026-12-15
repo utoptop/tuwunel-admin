@@ -69,6 +69,8 @@ async fn run() -> Result<()> {
         .map_err(|_| AppError::new(500, "无法绑定监听地址"))?;
     let state = app::Inner::new(config)?;
     let maintenance = app::maintenance(state.clone());
+    let s3_monitor = (state.config.scheduler.enabled && !state.config.s3.buckets.is_empty())
+        .then(|| tuwunel_admin::s3::start(state.clone()));
     let scheduler = state
         .config
         .scheduler
@@ -92,6 +94,9 @@ async fn run() -> Result<()> {
     .await
     .map_err(|_| AppError::new(500, "HTTP 服务退出异常"))?;
     maintenance.abort();
+    if let Some(task) = s3_monitor {
+        task.abort();
+    }
     if let Some(scheduler) = scheduler {
         scheduler.abort();
     }

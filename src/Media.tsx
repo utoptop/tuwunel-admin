@@ -46,6 +46,7 @@ import {
 } from "./ui";
 import type { Operate } from "./UsersRooms";
 import { MediaCleanup, MediaJobs } from "./MediaJobs";
+import S3Storage from "./S3Storage";
 import { useInfinite, InfiniteEnd } from "./infinite";
 
 export function MediaPage({
@@ -80,7 +81,7 @@ export function MediaPage({
   useEffect(() => {
     const onTab = (e: Event) => {
       const target = (e as CustomEvent<string>).detail;
-      if (target && ["stats", "lifecycle", "tools"].includes(target)) {
+      if (target && ["stats", "lifecycle", "tools","s3"].includes(target)) {
         setTab(target);
         sessionStorage.removeItem("media_tab");
       }
@@ -133,6 +134,7 @@ export function MediaPage({
       <div className="tabs page-tabs">
         {[
           ["stats", "存储用量"],
+          ["s3", "S3 存储桶"],
           ["lifecycle", "生命周期"],
           ["tools", "媒体工具"],
         ].map(([key, title]) => (
@@ -300,7 +302,7 @@ export function MediaPage({
             />
           </Panel>
         </>
-      ) : tab === "lifecycle" ? (
+      ) : tab === "s3" ? <S3Storage /> : tab === "lifecycle" ? (
         <Lifecycle
           operate={operate}
           session={session}
@@ -618,12 +620,12 @@ function MediaTools({
                       type: "number",
                       value: 0,
                     },
-                    {
+                    ...(session?.s3Protected ? [] : [{
                       key: "keep_profiles",
                       label: "保留用户与房间头像等资料媒体",
-                      type: "checkbox",
+                      type: "checkbox" as const,
                       value: true,
-                    },
+                    }]),
                   ],
                   run: async (v) => {
                     const ts = new Date(v.before).getTime();
@@ -635,7 +637,7 @@ function MediaTools({
                       kind: "local",
                       beforeTs: ts,
                       sizeGt: Math.round(Number(v.size || 0) * 1048576),
-                      keepProfiles: Boolean(v.keep_profiles),
+                      keepProfiles: session?.s3Protected || Boolean(v.keep_profiles),
                       confirm: true,
                     });
                     setSweep(started);
@@ -657,10 +659,10 @@ function MediaTools({
             <Clock3 size={24} />
             <h3>远程媒体缓存</h3>
             <p>
-              后台扫描并清理指定时间之前的联邦远程缓存（R2/S3 对象存储可能需要数分钟）。
+              {session?.s3Protected ? "远程清理无法排除头像，已为接入 S3 的服务器停用。" : "后台扫描并清理指定时间之前的联邦远程缓存。"}
             </p>
             <Button
-              disabled={Boolean(currentSweep?.running)}
+              disabled={Boolean(currentSweep?.running || session?.s3Protected)}
               onClick={() =>
                 operate({
                   title: "后台清理远程媒体缓存",
@@ -1212,7 +1214,7 @@ function Lifecycle({
               current.credentialType,
               current.owner,
             ])}
-            value={current}
+            value={{...current,s3Protected:session?.s3Protected}}
             oauthSupported={Boolean(discovery.data?.oauth)}
             onUpdate={(next) => {
               clearPolicyAuth();
@@ -1248,7 +1250,8 @@ function PolicyForm({
   const [form, setForm] = useState<Data>({
       ...value,
       cleanLocal: value.cleanLocal !== false,
-      cleanRemote: value.cleanRemote !== false,
+      cleanRemote: !value.s3Protected && value.cleanRemote !== false,
+      keepProfiles: value.s3Protected || value.keepProfiles,
     }),
     [rules, setRules] = useState<RuleDraft[]>(() => toRuleDrafts(value)),
     [token, setToken] = useState(""),
@@ -1664,18 +1667,22 @@ function PolicyForm({
               <input
                 type="checkbox"
                 checked={form.cleanRemote}
+                disabled={value.s3Protected}
                 onChange={(e) => set("cleanRemote", e.target.checked)}
               />
-              <span>清理远程媒体缓存（对象存储逐条扫描可能耗时数分钟）</span>
+              <span>{value.s3Protected ? "远程缓存清理无法排除头像，已停用" : "清理远程媒体缓存（对象存储逐条扫描可能耗时数分钟）"}</span>
             </label>
             <label className="field check-field">
               <input
                 type="checkbox"
                 checked={form.keepProfiles}
+                disabled={value.s3Protected}
                 onChange={(e) => set("keepProfiles", e.target.checked)}
               />
               <span>保留用户与房间资料媒体（头像）</span>
             </label>
+            {value.s3Protected && value.enabled && (!value.keepProfiles || value.cleanRemote) &&
+              <ErrorBox error="旧策略与头像保护冲突，已暂停执行。请核对并重新保存策略。" />}
             <div className="credential-box">
               <div className="credential-box-head">
                 <strong>后台调度凭据</strong>

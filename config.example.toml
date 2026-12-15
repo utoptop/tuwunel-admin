@@ -60,3 +60,19 @@ detect_common = true
 # homeserver = "https://matrix.example.com"
 # snapshot_file = "/app/observability/server.json"
 # allow_reload = false
+
+# 可选的 R2 / S3 存储桶。详见 docs/s3.md。每个目录使用独立条目。
+# [[s3.buckets]]
+# id = "matrix-media"
+# homeserver = "https://matrix.example.com"
+# server_name = "example.com"
+# endpoint = "https://ACCOUNT_ID.r2.cloudflarestorage.com"
+# region = "auto"
+# bucket = "matrix-media"
+# prefix = "media/" # 与 Tuwunel base_path 一致，空字符串表示整桶
+# credentials_file = "/run/secrets/s3.toml" # 独立文件，包含 key、secret 和可选 token
+# refresh_minutes = 360
+# budget = { limit_gib = 100, warn_percent = 80 } # 设 0 GiB 关闭容量告警
+# use_vhost_request = false
+# allow_lifecycle = false # 默认只读，开启后仅允许转低频和终止未完成的分片
+# allow_bucket_root = false # 对整桶写规则时须明确开启

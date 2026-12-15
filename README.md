@@ -2,7 +2,13 @@
 
 中文 Tuwunel / Matrix 管理中心。**Rust + Tokio + Axum 后端，React / TypeScript 前端**。生产镜像不再需要 Node.js，所有运行设置通过 `config.toml` 管理，不读取 `.env`。
 
-当前版本 **1.7.5**。双架构镜像 `utoptop/tuwunel-admin:1.7.5`，同步更新 `:1.7` 和 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+当前版本 **1.7.6**。双架构镜像 `utoptop/tuwunel-admin:1.7.6`，同步更新 `:1.7` 和 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+
+## 1.7.6 对象存储与头像保护
+
+在「媒体与存储 → S3 存储桶」查看 Cloudflare R2 或 S3 兼容服务的用量、对象数量和预算告警。按桶和目录独立设置。默认只读，允许写入时仅支持转入低频存储和终止未完成的分片上传。外部到期删除规则与媒体目录重叠时显示风险并锁定写入。
+
+接入后，按时间清理本地媒体必须保留用户和房间头像。远程缓存批量清理接口无法排除头像，会被阻止。请先核对原来的自动清理策略。[配置、权限与适用范围](docs/s3.md)
 
 ## 1.7.5 连续清理与服务器监测
 
@@ -325,10 +331,10 @@ user_prefix = "@telegrambot"
 # 在 Apple Silicon Mac 上运行，先登录 Docker Hub
 python3 scripts/release.py --check-nodes
 npm run check
-python3 scripts/release.py --version 1.7.5
+python3 scripts/release.py --version 1.7.6
 
 # 仅预览将清理的旧镜像
-python3 scripts/release.py --version 1.7.5 --cleanup-only --dry-run
+python3 scripts/release.py --version 1.7.6 --cleanup-only --dry-run
 ```
 
 发布脚本固定使用现有的 Docker Buildx 构建器 `hybrid`。两个原生节点并行工作，Mac 只编译一份前端。发布机需要安装 Tailscale CLI，SSH 别名 `utop` 指向在线节点的 Tailscale IP。
@@ -349,7 +355,7 @@ docker buildx inspect hybrid --bootstrap
 
 节点缺失、离线、平台绑定错误或编译主机与目标架构不同时，发布会停止。生产机 r 只拉取已发布的镜像。GitHub 的发布工作流只校验 Docker Hub 双架构清单。
 
-推送后核对 `:1.7.5`、`:1.7` 和 `:1.0` 的双架构清单是否一致。脚本清理 Mac 上本项目的旧镜像，保留当前版本、容器引用的镜像及其他项目标签。两个节点分架构复用 Rust 依赖缓存，每次后端源码变化时重新编译本项目。共享构建器、业务卷和远端历史镜像均保留。
+推送后核对 `:1.7.6`、`:1.7` 和 `:1.0` 的双架构清单是否一致。脚本清理 Mac 上本项目的旧镜像，保留当前版本、容器引用的镜像及其他项目标签。两个节点分架构复用 Rust 依赖缓存，每次后端源码变化时重新编译本项目。共享构建器、业务卷和远端历史镜像均保留。
 
 需要回收本项目的依赖缓存时，可追加 `--legacy-builder hybrid`，只清理描述明确包含 `tuwunel-admin` 且未被使用的记录。下次构建将重新下载相关依赖。
 

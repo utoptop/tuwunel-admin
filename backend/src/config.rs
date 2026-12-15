@@ -19,6 +19,7 @@ pub struct Config {
     pub auth: AuthConfig,
     pub bridges: crate::bridges::BridgeConfig,
     pub observability: crate::observability::Sources,
+    pub s3: crate::s3::Sources,
 }
 #[derive(Clone, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -125,6 +126,11 @@ impl Config {
             )
         })?;
         let parent = path.parent().unwrap_or(Path::new("."));
+        for b in &mut config.s3.buckets {
+            if b.credentials_file.is_relative() {
+                b.credentials_file = parent.join(&b.credentials_file);
+            }
+        }
         for source in &mut config.observability.sources {
             if source.snapshot_file.is_relative() {
                 source.snapshot_file = parent.join(&source.snapshot_file);
@@ -143,6 +149,7 @@ impl Config {
         Ok(config)
     }
     pub fn validate(&mut self) -> Result<()> {
+        self.s3.validate()?;
         self.bridges.validate()?;
         let mut origins = std::collections::HashSet::new();
         for source in &mut self.observability.sources {

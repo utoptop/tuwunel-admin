@@ -71,6 +71,7 @@ impl Session {
 }
 pub struct Inner {
     pub config: Config,
+    pub s3: crate::s3::Monitor,
     pub store: SharedStore,
     pub catalog: HashMap<String, Endpoint>,
     sessions: RwLock<HashMap<String, Session>>,
@@ -139,6 +140,7 @@ impl Inner {
         }
         let store = Arc::new(StdMutex::new(store_inner));
         Ok(Arc::new(Self {
+            s3: crate::s3::Monitor::default(),
             config,
             store,
             catalog: catalog::catalog(),
@@ -227,8 +229,13 @@ fn cookie(state: &AppState, value: &str, max_age: u64) -> String {
         }
     )
 }
-fn session_json(s: &Session) -> Value {
-    json!({"userId":s.user_id,"csrf":s.csrf,"homeserver":s.matrix.origin,"expires":s.expires})
+fn session_json(state: &AppState, s: &Session) -> Value {
+    let mut session =
+        json!({"userId":s.user_id,"csrf":s.csrf,"homeserver":s.matrix.origin,"expires":s.expires});
+    if state.config.s3.protected(&s.matrix.origin) {
+        session["s3Protected"] = json!(true);
+    }
+    session
 }
 async fn persist_session(state: &AppState, id: &str, session: &Session) {
     let id = id.to_owned();
@@ -450,6 +457,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/media/sweep/cancel", post(crate::media_sweep::cancel))
         .route("/api/observability", get(crate::observability::read))
+        .route("/api/s3", get(crate::s3::list))
+        .route("/api/s3/refresh", post(crate::s3::refresh))
+        .route("/api/s3/budget", post(crate::s3::budget))
+        .route("/api/s3/lifecycle", post(crate::s3::change))
         .route(
             "/api/observability/account",
             post(crate::observability::account),
@@ -699,7 +710,7 @@ pub async fn finish_login(
         revoke(state.config.clone(), session).await;
         return Err(error);
     }
-    let mut response = Json(session_json(&session)).into_response();
+    let mut response = Json(session_json(state, &session)).into_response();
     response.headers_mut().insert(
         "set-cookie",
         HeaderValue::from_str(&cookie(
@@ -728,7 +739,7 @@ async fn revoke(config: Config, s: Session) {
 }
 async fn session(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
     let (_, s) = auth(&state, &headers, false).await?;
-    Ok(Json(session_json(&s)))
+    Ok(Json(session_json(&state, &s)))
 }
 async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Result<Response> {
     let (id, s) = auth(&state, &headers, true).await?;
@@ -768,6 +779,13 @@ async fn admin(
         .get(&input.id)
         .ok_or_else(|| AppError::new(400, "未允许的管理 API"))?;
     let (method, path, body) = catalog::build(endpoint, &input)?;
+    if matches!(input.id.as_str(), "deleteOldMedia" | "purgeRemote") {
+        state.config.s3.check_sweep(
+            &s.matrix.origin,
+            input.query.get("keep_profiles") == Some(&Value::Bool(true)),
+            input.id == "purgeRemote",
+        )?;
+    }
     let mutating = method != Method::GET;
     let mut target = input
         .params
@@ -851,6 +869,19 @@ async fn admin(
 }
 async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
     let (_, s) = auth(&state, &headers, false).await?;
+    let s3_alerts: Vec<_> = crate::s3::snapshot(&state, &s)
+        .await?
+        .into_iter()
+        .filter(|v| {
+            v["level"] == "over"
+                || v["level"] == "warning"
+                || !v["usageError"].is_null()
+                || !v["lifecycleError"].is_null()
+                || v["lifecycle"]["risks"].as_u64().unwrap_or(0) > 0
+                || v["lifecycle"]["conflict"] == true
+        })
+        .map(|v| v["id"].clone())
+        .collect();
     let origin = s.matrix.origin;
     let mutex = state.policy_lock(&origin).await;
     let policy_running = mutex.try_lock().is_err();
@@ -923,6 +954,7 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
             + bridge_running;
         Ok(json!({
             "activeCount": active_count,
+            "s3Alerts":s3_alerts,
             "policy": policy,
             "historyPolicy": history_policy,
             "roomCleanup":room_cleanup,
@@ -980,6 +1012,13 @@ async fn save_policy(
     let mut settings: Settings = serde_json::from_value(input.clone())
         .map_err(|_| AppError::new(400, "无效的媒体策略字段"))?;
     settings.normalize_and_validate()?;
+    if settings.enabled {
+        state.config.s3.check_sweep(
+            &s.matrix.origin,
+            settings.keep_profiles,
+            settings.clean_remote,
+        )?;
+    }
     let origin = s.matrix.origin.clone();
     let mutex = state.policy_lock(&origin).await;
     let _guard = mutex

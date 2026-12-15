@@ -215,3 +215,7 @@ node scripts/benchmark.mjs "$baseline_dir"
 脚本自动关闭测试服务并清理自己创建的临时数据目录；保留上面的基线目录供复核。原始测量见 [benchmark-rust.json](benchmark-rust.json)。
 
 上述历史性能数据不代表 1.2 的认证、头像或生产负载性能。未进行生产负载测试、外部商业 SSO/MAS 实例端到端测试、跨服务器联邦故障恢复、远程媒体实际重新下载或所有高级 API 的逐个破坏性测试。高级操作基于官方路由/类型定义映射，最终行为由目标服务器决定。
+
+## 1.7.6 对象存储
+
+运行 `npm run check`。可在 `cargo build` 后执行 `node --test --test-name-pattern='S3 ' tests/workspace.test.mjs` 单独验证。六组测试使用本地隔离 HTTP 服务，独立校验 SigV4、Content-MD5、特殊前缀和分页，覆盖 1001 个对象、容量阈值、会话隔离、拒绝删除、写前变更、只读权限及同桶规则保留。测试不需要真实存储凭据。

@@ -11,5 +11,6 @@ pub mod media_jobs;
 pub mod media_sweep;
 pub mod observability;
 pub mod policy;
+pub mod s3;
 pub mod store;
 pub mod workspace;

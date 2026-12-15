@@ -109,6 +109,11 @@ pub async fn start(
     if !input.confirm {
         return Err(AppError::new(400, "手动媒体清理需要明确确认"));
     }
+    state.config.s3.check_sweep(
+        &s.matrix.origin,
+        input.keep_profiles,
+        input.kind == SweepKind::Remote,
+    )?;
     if input.before_ts < 1 || input.before_ts > now().saturating_add(86_400_000) {
         return Err(AppError::new(
             400,

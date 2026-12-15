@@ -1,4 +1,5 @@
 export type Session = {
+  s3Protected?: boolean;
   userId: string;
   csrf: string;
   homeserver: string;
