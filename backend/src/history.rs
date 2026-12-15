@@ -50,13 +50,65 @@ struct RoomInspection {
     inspected: bool,
     boundary_event_id: Option<String>,
     all_before_cutoff: bool,
+    create_ts: Option<u64>,
+    room_version: Option<String>,
+    predecessor_room_id: Option<String>,
     oldest_message_ts: Option<u64>,
+    oldest_messages: Vec<Value>,
     newest_event_ts: Option<u64>,
     eligible_messages: u64,
     eligible_truncated: bool,
     skipped_local_messages: u64,
     state_events_before_cutoff: u64,
+    out_of_order_ts: bool,
     reason: Option<String>,
+}
+
+async fn fetch_room_purge_history(
+    matrix: &Matrix,
+    token: &str,
+    room_id: &str,
+    timeout: Option<u64>,
+) -> Vec<Value> {
+    let path = format!(
+        "/_synapse/admin/v1/scheduled_tasks?action_name=purge_history&resource_id={}",
+        encode(room_id)
+    );
+    let Ok(resp) = matrix
+        .request_with_timeout(token, Method::GET, &path, None, timeout)
+        .await
+    else {
+        return Vec::new();
+    };
+    let Some(tasks) = resp.get("scheduled_tasks").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(u64, Value)> = Vec::new();
+    for t in tasks {
+        if let Some(res_id) = t.get("resource_id").and_then(Value::as_str)
+            && res_id != room_id
+        {
+            continue;
+        }
+        let ts = t.get("timestamp_ms").and_then(Value::as_u64).unwrap_or(0);
+        let status = t.get("status").and_then(Value::as_str).unwrap_or("unknown");
+        let purged = t
+            .get("result")
+            .and_then(|r| r.get("purged"))
+            .and_then(Value::as_u64);
+        let id = t.get("id").and_then(Value::as_str).unwrap_or("");
+        rows.push((
+            ts,
+            json!({
+                "id": id,
+                "at": ts,
+                "status": status,
+                "purged": purged,
+            }),
+        ));
+    }
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.into_iter().take(8).map(|(_, v)| v).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -77,6 +129,7 @@ async fn inspect_room_for_cutoff(
     let mut last_seen_ts: Option<u64> = None;
     let mut last_seen_was_eligible = false;
     let mut exhausted = false;
+    let mut post_cutoff_events = 0usize;
 
     for page_idx in 0..MAX_SCAN_PAGES {
         let path = match &from {
@@ -114,21 +167,74 @@ async fn inspect_room_for_cutoff(
         }
         for ev in chunk {
             let ts = ev.get("origin_server_ts").and_then(Value::as_u64);
+            let ev_type = ev.get("type").and_then(Value::as_str).unwrap_or("");
             let is_state = ev.get("state_key").is_some();
             let sender = ev.get("sender").and_then(Value::as_str).unwrap_or("");
             let ev_id = ev
                 .get("event_id")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            if !is_state && out.oldest_message_ts.is_none() {
-                out.oldest_message_ts = ts;
+
+            if ev_type == "m.room.create" && is_state {
+                if out.create_ts.is_none() {
+                    out.create_ts = ts;
+                }
+                if let Some(content) = ev.get("content") {
+                    if out.room_version.is_none() {
+                        out.room_version = content
+                            .get("room_version")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                    }
+                    if out.predecessor_room_id.is_none() {
+                        out.predecessor_room_id = content
+                            .get("predecessor")
+                            .and_then(|p| p.get("room_id"))
+                            .and_then(Value::as_str)
+                            .filter(|id| valid_room_id(id))
+                            .map(str::to_owned);
+                    }
+                }
             }
+
+            if !is_state {
+                if out.oldest_message_ts.is_none() {
+                    out.oldest_message_ts = ts;
+                }
+                if out.oldest_messages.len() < 3
+                    && let Some(t) = ts
+                {
+                    out.oldest_messages.push(json!({
+                        "ts": t,
+                        "type": ev_type,
+                        "sender": sender,
+                        "expired": t < cutoff,
+                    }));
+                }
+            }
+
             if let Some(t) = ts {
                 last_seen_ts = Some(t);
                 last_seen_event_id = ev_id.clone();
                 if t >= cutoff {
-                    out.boundary_event_id = ev_id;
-                    break;
+                    if out.boundary_event_id.is_none() {
+                        out.boundary_event_id = ev_id;
+                    }
+                    post_cutoff_events += 1;
+                    // Keep scanning the rest of this page (up to 40 events past cutoff) so any
+                    // slightly out-of-order timestamp event after an early state/skewed event
+                    // is still caught and included before the purge boundary.
+                    if post_cutoff_events >= 40 && out.oldest_messages.len() >= 3 {
+                        break;
+                    }
+                    continue;
+                }
+                // Found an event strictly older than cutoff.
+                if out.boundary_event_id.is_some() {
+                    // Out-of-order timestamp detected: advance boundary past this older event.
+                    out.out_of_order_ts = true;
+                    out.boundary_event_id = None;
+                    post_cutoff_events = 0;
                 }
                 if is_state {
                     out.state_events_before_cutoff += 1;
@@ -237,7 +343,7 @@ async fn inspect_room_for_cutoff(
     } else if out.all_before_cutoff && last_seen_was_eligible {
         "截止时间前仅剩最后 1 条消息（Tuwunel 需保留房间最新极值事件以维持时间线完整）".into()
     } else if out.oldest_message_ts.is_some_and(|t| t >= cutoff) {
-        "房间内最早的普通聊天消息晚于截止时间，全部消息均在保留周期内（如需清理请调小保留天数）"
+        "服务端当前最早的普通聊天消息晚于截止时间，90 天前（截止时间前）已无普通聊天消息（若客户端仍可见，请清除客户端缓存或检查是否由旧房间升级而来）"
             .into()
     } else if out.state_events_before_cutoff > 0 {
         format!(
@@ -314,6 +420,66 @@ pub async fn preview(
             req_timeout,
         )
         .await;
+        let recent_purges = fetch_room_purge_history(matrix, token, room_id, req_timeout).await;
+        let total_previously_purged: u64 = recent_purges
+            .iter()
+            .filter_map(|t| t.get("purged").and_then(Value::as_u64))
+            .sum();
+
+        // Follow Matrix room upgrade predecessor chain (up to 5 hops) so admins immediately
+        // see when older history visible in Element actually lives in a tombstoned predecessor room.
+        let mut predecessors: Vec<Value> = Vec::new();
+        let mut next_pred = insp.predecessor_room_id.clone();
+        let mut visited_pred = HashSet::new();
+        visited_pred.insert(room_id.clone());
+        for _ in 0..5 {
+            let Some(pred_id) = next_pred.take() else {
+                break;
+            };
+            if !visited_pred.insert(pred_id.clone()) {
+                break;
+            }
+            let pred_name = {
+                let info_path = format!("/_synapse/admin/v1/rooms/{}", encode(&pred_id));
+                matrix
+                    .request_with_timeout(token, Method::GET, &info_path, None, req_timeout)
+                    .await
+                    .ok()
+                    .and_then(|info| {
+                        info.get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+            };
+            let pred_insp = inspect_room_for_cutoff(
+                matrix,
+                token,
+                &pred_id,
+                cutoff,
+                settings.delete_local_events,
+                &local_server,
+                true,
+                req_timeout,
+            )
+            .await;
+            next_pred = pred_insp.predecessor_room_id.clone();
+            predecessors.push(json!({
+                "roomId": pred_id,
+                "roomName": pred_name,
+                "inspected": pred_insp.inspected,
+                "createTs": pred_insp.create_ts,
+                "roomVersion": pred_insp.room_version,
+                "oldestMessageTs": pred_insp.oldest_message_ts,
+                "newestEventTs": pred_insp.newest_event_ts,
+                "eligibleMessages": pred_insp.eligible_messages,
+                "eligibleTruncated": pred_insp.eligible_truncated,
+                "stateEventsBeforeCutoff": pred_insp.state_events_before_cutoff,
+                "reason": pred_insp.reason,
+            }));
+        }
+
         total_eligible = total_eligible.saturating_add(insp.eligible_messages);
         if insp.eligible_truncated {
             any_truncated = true;
@@ -322,13 +488,21 @@ pub async fn preview(
             "roomId": room_id,
             "roomName": room_names.get(room_id).cloned(),
             "inspected": insp.inspected,
+            "createTs": insp.create_ts,
+            "roomVersion": insp.room_version,
+            "predecessorRoomId": insp.predecessor_room_id,
+            "predecessors": predecessors,
             "oldestMessageTs": insp.oldest_message_ts,
+            "oldestMessages": insp.oldest_messages,
             "newestEventTs": insp.newest_event_ts,
             "eligibleMessages": insp.eligible_messages,
             "eligibleTruncated": insp.eligible_truncated,
             "skippedLocalMessages": insp.skipped_local_messages,
             "stateEventsBeforeCutoff": insp.state_events_before_cutoff,
+            "outOfOrderTs": insp.out_of_order_ts,
             "boundaryEventId": insp.boundary_event_id,
+            "recentServerPurges": recent_purges,
+            "totalPreviouslyPurged": total_previously_purged,
             "reason": insp.reason.unwrap_or_else(|| "服务器暂不支持管理员房间消息预览接口".into()),
         }));
     }
@@ -1027,6 +1201,7 @@ async fn execute(
                 "status": item_status,
                 "purgedEvents": item_purged,
                 "purgeMode": purge_mode,
+                "predecessorRoomId": insp.predecessor_room_id,
                 "oldestMessageTs": insp.oldest_message_ts,
                 "newestEventTs": insp.newest_event_ts,
                 "stateEventsBeforeCutoff": insp.state_events_before_cutoff,

@@ -112,6 +112,10 @@ async function fake(t) {
             state_key: "",
             sender: "@admin:test",
             origin_server_ts: nowMs - 120 * 86400000,
+            content: {
+              room_version: "12",
+              predecessor: { room_id: "!diag_old:test" },
+            },
           },
           {
             event_id: "$recent1",
@@ -1034,9 +1038,16 @@ test("history preview diagnoses timeline dates and execution uses exact purge_up
   assert.equal(rOld.eligibleMessages, 1);
   assert.equal(rOld.stateEventsBeforeCutoff, 1);
   assert.equal(rOld.boundaryEventId, "$fresh1");
+  assert.equal(rOld.oldestMessages.length, 2);
+  assert.equal(rOld.totalPreviouslyPurged, 1);
   const rNone = prev.data.rooms.find((r) => r.roomId === "!diag_none:test");
   assert.equal(rNone.eligibleMessages, 0);
   assert.equal(rNone.stateEventsBeforeCutoff, 1);
+  assert.equal(rNone.roomVersion, "12");
+  assert.equal(rNone.predecessorRoomId, "!diag_old:test");
+  assert.equal(rNone.predecessors.length, 1);
+  assert.equal(rNone.predecessors[0].roomId, "!diag_old:test");
+  assert.equal(rNone.predecessors[0].eligibleMessages, 1);
   assert.match(rNone.reason, /晚于截止时间/);
 
   // Executing against both rooms uses purge_up_to_event_id=$fresh1 for !diag_old:test

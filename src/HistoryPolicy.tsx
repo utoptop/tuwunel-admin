@@ -852,40 +852,162 @@ function HistoryPolicyForm({
                   </Button>
                 </div>
                 {Array.isArray(preview.rooms) && preview.rooms.length > 0 && (
-                  <div className="live-items-list">
-                    {preview.rooms.map((r: Data) => (
-                      <div
-                        className={`live-item-row ${r.eligibleMessages > 0 ? "purged" : ""}`}
-                        key={r.roomId}
-                      >
-                        <span className="live-item-icon">
-                          {r.eligibleMessages > 0 ? (
-                            <CheckCircle2 size={14} />
-                          ) : (
-                            <MinusCircle size={14} />
+                  <div className="live-items-list preview-rooms-list">
+                    {preview.rooms.map((r: Data) => {
+                      const oldestSample: Data[] = Array.isArray(r.oldestMessages)
+                        ? r.oldestMessages
+                        : [];
+                      const serverPurges: Data[] = Array.isArray(
+                        r.recentServerPurges,
+                      )
+                        ? r.recentServerPurges
+                        : [];
+                      const preds: Data[] = Array.isArray(r.predecessors)
+                        ? r.predecessors
+                        : [];
+                      return (
+                        <div className="preview-room-card" key={r.roomId}>
+                          <div
+                            className={`live-item-row ${r.eligibleMessages > 0 ? "purged" : ""}`}
+                          >
+                            <span className="live-item-icon">
+                              {r.eligibleMessages > 0 ? (
+                                <CheckCircle2 size={14} />
+                              ) : (
+                                <MinusCircle size={14} />
+                              )}
+                            </span>
+                            <div className="live-item-main">
+                              <strong title={r.roomName || r.roomId}>
+                                {r.roomName || "未命名房间"}
+                                {r.roomVersion ? ` (v${r.roomVersion})` : ""}
+                              </strong>
+                              <code title={r.roomId}>{r.roomId}</code>
+                              <span className="live-item-note">
+                                {r.reason}
+                              </span>
+                              <span className="live-item-note num">
+                                {r.createTs
+                                  ? `建房 ${fmtDate(r.createTs)} · `
+                                  : ""}
+                                服务端现存最早消息{" "}
+                                {r.oldestMessageTs
+                                  ? fmtDate(r.oldestMessageTs)
+                                  : "无"}{" "}
+                                ～ 最新事件{" "}
+                                {r.newestEventTs
+                                  ? fmtDate(r.newestEventTs)
+                                  : "无"}
+                                {r.stateEventsBeforeCutoff > 0
+                                  ? ` · 截止前状态事件 ${r.stateEventsBeforeCutoff} 条`
+                                  : ""}
+                              </span>
+                            </div>
+                            <div className="live-item-meta">
+                              <Badge tone={r.eligibleMessages > 0 ? "green" : ""}>
+                                {r.eligibleMessages > 0
+                                  ? `可删 ${r.eligibleMessages.toLocaleString()}${r.eligibleTruncated ? "+" : ""} 条`
+                                  : "0 条可删"}
+                              </Badge>
+                            </div>
+                          </div>
+
+                          {oldestSample.length > 0 && (
+                            <div className="preview-subblock">
+                              <strong>服务端现存最早的聊天消息样本（不含内容）：</strong>
+                              <div className="preview-sample-list">
+                                {oldestSample.map((m: Data, i: number) => (
+                                  <span className="preview-sample-pill num" key={i}>
+                                    {fmtDate(m.ts)} · <code>{m.type}</code> ·{" "}
+                                    {m.expired ? "早于截止(可清理)" : "保留期内"}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
                           )}
-                        </span>
-                        <div className="live-item-main">
-                          <strong title={r.roomName || r.roomId}>
-                            {r.roomName || "未命名房间"}
-                          </strong>
-                          <code title={r.roomId}>{r.roomId}</code>
-                          <span className="live-item-note">
-                            {r.reason}
-                            {r.oldestMessageTs || r.newestEventTs
-                              ? `（服务端时间范围：最早消息 ${r.oldestMessageTs ? fmtDate(r.oldestMessageTs) : "无"} ～ 最新事件 ${r.newestEventTs ? fmtDate(r.newestEventTs) : "无"}）`
-                              : ""}
-                          </span>
+
+                          {serverPurges.length > 0 && (
+                            <div className="preview-subblock info">
+                              <strong>
+                                Tuwunel 服务端历史清理任务记录（累计已删{" "}
+                                {(r.totalPreviouslyPurged ?? 0).toLocaleString()}{" "}
+                                条）：
+                              </strong>
+                              <div className="preview-sample-list">
+                                {serverPurges.slice(0, 5).map((p: Data, i: number) => (
+                                  <span className="preview-sample-pill num" key={p.id || i}>
+                                    {fmtDate(p.at)} ·{" "}
+                                    {typeof p.purged === "number"
+                                      ? `删除 ${p.purged.toLocaleString()} 条`
+                                      : p.status}
+                                  </span>
+                                ))}
+                              </div>
+                              {(r.totalPreviouslyPurged ?? 0) > 0 &&
+                                (r.eligibleMessages ?? 0) === 0 && (
+                                  <small>
+                                    服务端数据库中的过期消息已在早先清理中物理清除；若客户端仍能看到这些旧消息，属于客户端本地离线缓存，请在客户端设置中「清除缓存并重载」或在隐身窗口重新登录核实。
+                                  </small>
+                                )}
+                            </div>
+                          )}
+
+                          {preds.length > 0 && (
+                            <div className="preview-subblock warn">
+                              <strong>
+                                检测到房间升级前身（客户端向上翻看历史时会自动拼接显示旧房间消息）：
+                              </strong>
+                              {preds.map((p: Data) => {
+                                const alreadyAdded = rooms.includes(p.roomId);
+                                return (
+                                  <div className="preview-pred-row" key={p.roomId}>
+                                    <div className="live-item-main">
+                                      <strong>
+                                        {p.roomName || "前身旧房间"}
+                                        {p.roomVersion ? ` (v${p.roomVersion})` : ""}
+                                      </strong>
+                                      <code>{p.roomId}</code>
+                                      <span className="live-item-note num">
+                                        {p.reason || "已检出"}
+                                        {p.oldestMessageTs
+                                          ? `（最早消息 ${fmtDate(p.oldestMessageTs)} ～ 最新 ${fmtDate(p.newestEventTs)}）`
+                                          : ""}
+                                      </span>
+                                    </div>
+                                    <div className="live-item-meta">
+                                      <Badge
+                                        tone={
+                                          p.eligibleMessages > 0 ? "amber" : ""
+                                        }
+                                      >
+                                        {p.eligibleMessages > 0
+                                          ? `旧房间可删 ${p.eligibleMessages.toLocaleString()}${p.eligibleTruncated ? "+" : ""} 条`
+                                          : "旧房间 0 条可删"}
+                                      </Badge>
+                                      {scope === "include" && (
+                                        <Button
+                                          kind={alreadyAdded ? "text" : "primary"}
+                                          disabled={alreadyAdded}
+                                          onClick={() =>
+                                            toggleRoom(
+                                              p.roomId,
+                                              p.roomName || "前身旧房间",
+                                              p.roomVersion,
+                                            )
+                                          }
+                                        >
+                                          {alreadyAdded ? "已在列表" : "加入清理列表"}
+                                        </Button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
                         </div>
-                        <div className="live-item-meta">
-                          <Badge tone={r.eligibleMessages > 0 ? "green" : ""}>
-                            {r.eligibleMessages > 0
-                              ? `可删 ${r.eligibleMessages.toLocaleString()}${r.eligibleTruncated ? "+" : ""} 条`
-                              : "0 条可删"}
-                          </Badge>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
