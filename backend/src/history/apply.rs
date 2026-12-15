@@ -32,6 +32,7 @@ pub(super) struct Action<'a> {
     pub sel: &'a Selection<'a>,
     pub plan: &'a RoomInspection,
     pub sync: bool,
+    pub allow_unsynced: bool,
     pub timeout: Option<u64>,
 }
 
@@ -48,27 +49,60 @@ impl Action<'_> {
             sel,
             plan,
             sync,
+            allow_unsynced,
             timeout,
         } = *self;
         let mut boundary = plan.boundary_event_id.clone();
         let mut purgeable = plan.purgeable;
-        let count = plan.targets.len() as u64;
+        let count = (plan.targets.len() - plan.unsynced()) as u64;
+        if sync && plan.unsynced() > 0 && !allow_unsynced {
+            return Err(AppError::new(
+                409,
+                format!(
+                    "{} 条消息无法通过管理员接口同步撤回，已保留本机历史。可在消息保留中选择管理员清理。",
+                    plan.unsynced()
+                ),
+            ));
+        }
         if sync && count > 0 {
             let mut receipts = Vec::new();
             progress(0, Phase::Sending).await;
-            for (i, event) in plan.targets.iter().enumerate() {
-                if i % 25 == 0 {
+            if let Some(batch) = &plan.admin {
+                let mut submitted = 0;
+                for ((sender, ts), slot) in &batch.slots {
                     auth.ensure_fresh(state, &matrix.origin).await?;
+                    admin::redact(
+                        matrix,
+                        &auth.token,
+                        room,
+                        sender,
+                        *ts,
+                        slot.ids.len(),
+                        timeout,
+                    )
+                    .await?;
+                    submitted += slot.ids.len() as u64;
+                    progress(submitted, Phase::Sending).await;
                 }
-                let receipt = scan::redact(matrix, &auth.token, room, event, timeout).await?;
-                if sel.kind == Kind::Replay {
-                    receipts.push((event.clone(), receipt));
+            } else {
+                for (i, event) in plan.targets.iter().enumerate() {
+                    if i % 25 == 0 {
+                        auth.ensure_fresh(state, &matrix.origin).await?;
+                    }
+                    let receipt = scan::redact(matrix, &auth.token, room, event, timeout).await?;
+                    if sel.kind == Kind::Replay {
+                        receipts.push((event.clone(), receipt));
+                    }
+                    progress(i as u64 + 1, Phase::Sending).await;
                 }
-                progress(i as u64 + 1, Phase::Sending).await;
             }
             progress(count, Phase::Checking).await;
             auth.ensure_fresh(state, &matrix.origin).await?;
-            let checked = scan(matrix, &auth.token, room, sel, timeout).await?;
+            let verify = Selection {
+                admin_redaction: false,
+                ..sel.clone()
+            };
+            let checked = scan(matrix, &auth.token, room, &verify, timeout).await?;
             if sel.kind == Kind::Replay {
                 if !receipts.iter().all(|pair| checked.receipts.contains(pair)) {
                     return Err(AppError::new(
@@ -79,9 +113,12 @@ impl Action<'_> {
                 progress(count, Phase::Verified).await;
                 return Ok(Outcome::RedactedOnly);
             }
+            let unsynced =
+                |id: &String| plan.admin.as_ref().is_some_and(|p| p.unsynced.contains(id));
             if !plan
                 .targets
                 .iter()
+                .filter(|id| !unsynced(id))
                 .all(|id| checked.redacted_ids.contains(id))
             {
                 return Err(AppError::new(
@@ -91,7 +128,8 @@ impl Action<'_> {
             }
             progress(count, Phase::Verified).await;
             if sel.kind != Kind::Media {
-                if checked.fingerprint != plan.fingerprint || !checked.targets.is_empty() {
+                if checked.fingerprint != plan.fingerprint || !checked.targets.iter().all(unsynced)
+                {
                     return Err(AppError::new(
                         409,
                         "执行中时间线已变化，已停止本机清理，请重新预览",

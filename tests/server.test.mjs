@@ -10,6 +10,13 @@ async function fake(t) {
   const calls = [];
   const redacted = new Set();
   const timelines = new Map();
+  const memberships = new Set([
+    "!diag_none:test",
+    "!alpha:test",
+    "!cleanup:test",
+    "!yB1w4A_V12RoomNoColon",
+  ]);
+  const adminTask = { status: "complete", failed_redactions: {} };
   const page = (room, events) =>
     events.map((event) =>
       redacted.has(room + "/" + event.event_id)
@@ -57,8 +64,35 @@ async function fake(t) {
       return send({ access_token: "password-token", user_id: "@admin:test" });
     if (url.pathname.endsWith("/whoami"))
       return send({ user_id: "@admin:test" });
-    if (decodeURIComponent(url.pathname) === "/_synapse/admin/v1/users/@admin:test/joined_rooms")
-      return send({ joined_rooms: ["!diag_none:test"], total: 1 });
+    if (
+      decodeURIComponent(url.pathname) ===
+      "/_synapse/admin/v1/users/@admin:test/joined_rooms"
+    )
+      return send({ joined_rooms: [...memberships], total: memberships.size });
+    if (url.pathname === "/_synapse/admin/v1/server_version")
+      return send({ server_version: "2.1.0" });
+    if (url.pathname.endsWith("/members"))
+      return send({ members: ["@a:test"], total: 1 });
+    if (
+      decodeURIComponent(url.pathname) ===
+      "/_synapse/admin/v1/user/@a:test/redact"
+    ) {
+      const { rooms, before_ts, after_ts, limit } = JSON.parse(text);
+      const room = rooms[0];
+      if (room === "!diag_old:test") redacted.add(room + "/$oldmsg1");
+      const matches = (timelines.get(room) || []).filter(
+        (e) =>
+          e.sender === "@a:test" &&
+          e.origin_server_ts >= after_ts &&
+          e.origin_server_ts <= before_ts,
+      );
+      for (const e of matches.slice(-limit)) {
+        if (e.event_id !== "$unverified") redacted.add(room + "/" + e.event_id);
+      }
+      return send({ redact_id: "task-1" });
+    }
+    if (url.pathname === "/_synapse/admin/v1/user/redact_status/task-1")
+      return send(adminTask);
     if (
       decodeURIComponent(url.pathname) ===
       "/_synapse/admin/v2/users/@admin:test"
@@ -95,14 +129,12 @@ async function fake(t) {
       if (revoke[2] !== "$unverified")
         redacted.add(revoke[1] + "/" + revoke[2]);
       if (revoke[2] === "$missing") {
-        timelines
-          .get(revoke[1])
-          .push(
-            event("receipt", "", {
-              type: "m.room.redaction",
-              content: { redacts: revoke[2] },
-            }),
-          );
+        timelines.get(revoke[1]).push(
+          event("receipt", "", {
+            type: "m.room.redaction",
+            content: { redacts: revoke[2] },
+          }),
+        );
       }
       return send({ event_id: "$receipt" });
     }
@@ -135,7 +167,7 @@ async function fake(t) {
           {
             event_id: "$oldmsg1",
             type: "m.room.message",
-            sender: "@admin:test",
+            sender: "@a:test",
             origin_server_ts: nowMs - 100 * 86400000,
           },
           {
@@ -316,6 +348,8 @@ async function fake(t) {
     origin: `http://127.0.0.1:${server.address().port}`,
     calls,
     timelines,
+    memberships,
+    adminTask,
     setAdmin: (v) => (isAdmin = v),
     setRemoteFailure: (v) => (failRemote = v),
     setRemoteTimeout: (v) => (timeoutRemote = v),
@@ -1482,4 +1516,107 @@ test("zero matches report a distinct outcome, with no writes and a frozen manual
   }
   assert.equal(r.lastResult.cutoffTs, previewAt - 80 * 86400000);
   assert.equal(redactCalls(f).length + purgeCalls(f).length, 0);
+});
+
+const localEvent = (id, ts, extra = {}) =>
+  event(id, "m.text", { sender: "@a:test", origin_server_ts: ts, ...extra });
+const outside = async (t, events) => {
+  const f = await setupRoom(t, [
+    ...events,
+    event("keep", "m.text", { origin_server_ts: Date.now() }),
+  ]);
+  f.upstream.memberships.delete(roomRequest.roomId);
+  return f;
+};
+const taskCalls = (f) =>
+  f.upstream.calls.filter((c) => c.path.endsWith("/redact"));
+test("non-member administrator scopes tasks to an exact room, sender and millisecond before purging", async (t) => {
+  const f = await outside(t, [
+    localEvent("edit", 100),
+    localEvent("enc", 100, { type: "m.room.encrypted" }),
+    localEvent("another", 102),
+  ]);
+  const result = await runPolicy(f);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.counts.verifiedRedactions, 3);
+  assert.equal(result.roomDetails[0].purgeMode, "admin_redact_then_purge");
+  const tasks = taskCalls(f);
+  assert.equal(tasks.length, 2);
+  for (const [i, c] of tasks.entries()) {
+    assert.equal(c.path, "/_synapse/admin/v1/user/@a:test/redact");
+    assert.deepEqual(c.body.rooms, [roomRequest.roomId]);
+    assert.equal(c.body.use_admin, false);
+    assert.equal(c.body.before_ts, i === 0 ? 100 : 102);
+    assert.equal(c.body.after_ts, c.body.before_ts);
+    assert.equal(c.body.limit, i === 0 ? 2 : 1);
+  }
+  assert.equal(purgeCalls(f)[0].body.purge_up_to_event_id, "$keep");
+  assert.ok(
+    !f.upstream.calls.some(
+      (c) =>
+        c.path.includes("/join/") ||
+        c.path.startsWith("/_matrix/client/v3/rooms/"),
+    ),
+  );
+});
+test("mixed retention requires explicit local cleanup approval for remote and departed senders", async (t) => {
+  const f = await outside(t, [
+    localEvent("ok", 101),
+    event("remote"),
+    localEvent("left", 102, { sender: "@left:test" }),
+  ]);
+  const strict = await runPolicy(f);
+  assert.equal(strict.ok, false);
+  assert.equal(taskCalls(f).length + purgeCalls(f).length, 0);
+  const result = await runPolicy(f, { allowUnsyncedPurge: true });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.deepEqual(result.roomDetails[0].adminRedaction, {
+    unsynced: 2,
+    remote: 1,
+    departed: 1,
+    ambiguous: 0,
+  });
+  assert.equal(result.counts.verifiedRedactions, 1);
+  assert.equal(taskCalls(f).length, 1);
+  assert.equal(purgeCalls(f).length, 1);
+});
+test("administrator never redacts an overlapping state event or retained message", async (t) => {
+  const f = await outside(t, [
+    localEvent("old", 123),
+    localEvent("state", 123, { type: "m.room.member", state_key: "@a:test" }),
+  ]);
+  const result = await runPolicy(f);
+  assert.equal(result.ok, false);
+  assert.equal(result.roomDetails[0].adminRedaction.ambiguous, 1);
+  f.upstream.timelines.set(roomRequest.roomId, [
+    localEvent("old", 100),
+    localEvent("fence", 100),
+  ]);
+  const { preview } = await prepareRoom(f, {
+    kind: "event",
+    eventId: "$fence",
+  });
+  assert.equal(preview.adminRedaction.ambiguous, 1);
+  assert.equal(taskCalls(f).length + purgeCalls(f).length, 0);
+});
+test("administrator task failure and missing redaction evidence block even an opted-in local purge", async (t) => {
+  const f = await outside(t, [localEvent("unverified", 100)]);
+  f.upstream.adminTask.failed_redactions = { $unverified: "denied" };
+  const failed = await runPolicy(f, { allowUnsyncedPurge: true });
+  assert.equal(failed.ok, false);
+  assert.match(failed.errors[0].error, /任务失败/);
+  f.upstream.adminTask.failed_redactions = {};
+  const missed = await runPolicy(f, { allowUnsyncedPurge: true });
+  assert.equal(missed.ok, false);
+  assert.match(missed.errors[0].error, /核实/);
+  assert.equal(purgeCalls(f).length, 0);
+});
+test("non-member remote-only administration runs the server purge with no redaction or join", async (t) => {
+  const f = await outside(t, [event("remote")]);
+  const result = await runPolicy(f, { allowUnsyncedPurge: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.counts.verifiedRedactions, 0);
+  assert.equal(purgeCalls(f).length, 1);
+  assert.equal(taskCalls(f).length + redactCalls(f).length, 0);
+  assert.ok(!f.upstream.calls.some((c) => c.path.includes("/join/")));
 });

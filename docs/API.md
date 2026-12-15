@@ -98,7 +98,7 @@
 
 采集器格式与 Docker 部署参见 [服务器监测](observability.md)。注册 IP 来自可信成功注册日志，而非 whois；读取配置再次使用字段白名单过滤，不向浏览器返回秘密配置。
 
-## 1.7 消息保留与单房间任务
+## 1.7.1 消息保留与单房间任务
 
 这些管理台接口需要已验证的管理员会话。写请求和预览均需要合法 Origin 与 `X-CSRF-Token`。单房间任务和消息保留策略共享同一 homeserver 的执行锁。任务运行中可通过 `/api/tasks/overview` 的 `roomCleanup` 查看进度。
 
@@ -143,3 +143,17 @@
 `eventIds` 须为 1 至 400 个不同的有效 ID。禁止同时指定 `beforeTs` 或 `eventId`。预览中的 `presentEvents` 和 `alreadyRedacted` 均被跳过。执行时沿用单房间确认流程，再次检查范围，在时间线中核对每个撤回事件 ID 及目标 ID。补发不会调用 `purge_history`。
 
 预检返回 `executor`，单房间预览及策略预检中的每个房间包含 `executorJoined`。其值为 `null` 代表没有核实，加入状态也不能证明撤回权限。策略预检的 `credentialType` 区分 `oauth`、`token` 和 `session`。后台执行策略可同时提交 `confirm: true`、`background: true` 和 `review`，其中 `review.settings` 为完整保存的策略参数，`review.previewAt` 为预检返回的 `nowTs`。策略不匹配或超过 10 分钟返回 409。策略结果的 `counts.verifiedRedactions` 表示通过服务器时间线复核的数量，不代表每台客户端已同步。
+
+### 管理员清理
+
+策略的预检、保存和 `review.settings` 共用以下参数。
+
+| syncRedactions | allowUnsyncedPurge | 行为 |
+|---|---|---|
+| true | true | 管理员清理，预检已识别为无法同步的消息允许仅清理本机 |
+| true | false 或省略 | 全部撤回后清理，检测到不支持的目标时停止该房间操作 |
+| false | 任意 | 仅清理服务器，不请求撤回 |
+
+管理员未加入目标房间时，按原本地发送者、单一房间和精确毫秒调用 `POST /_synapse/admin/v1/user/{user_id}/redact`。传入非空的单房间 `rooms`、相等的 `after_ts` 和 `before_ts`、本批实际数量 `limit` 与 `use_admin: false`。通过 `GET /_synapse/admin/v1/user/redact_status/{redact_id}` 等待完成，检查 `failed_redactions` 及目标事件的撤回标记。实现适配 Tuwunel 2.1 及之后的 2.x。不会自动入房、提权或为其他用户申请访问令牌。
+
+预检的 `totalUnsynced` 和结果的 `counts.unsyncedEvents` 统计无法同步的目标，不能当作实际清理数。房间明细的 `adminRedaction` 返回 `unsynced`、`remote`、`departed`、`ambiguous`。单房间预览和执行同样支持精确管理员撤回，但始终要求所有目标可撤回。缺失原事件的 `replay` 仍须通过房间成员发起。

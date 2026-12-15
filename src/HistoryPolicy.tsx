@@ -59,6 +59,7 @@ type Settings = {
   scope: Scope;
   rooms: string[];
   syncRedactions: boolean;
+  allowUnsyncedPurge: boolean;
   deleteLocalEvents: boolean;
 };
 type Room = {
@@ -82,6 +83,7 @@ const settings = (v: Data): Settings => ({
   scope: v.scope || "all",
   rooms: v.rooms || [],
   syncRedactions: v.syncRedactions !== false,
+  allowUnsyncedPurge: !!v.allowUnsyncedPurge,
   deleteLocalEvents: v.deleteLocalEvents !== false,
 });
 const range = (s: Settings) =>
@@ -100,6 +102,7 @@ function label(h: Data) {
   if (h.canceled) return "已停止";
   if (!h.ok) return "未全部完成";
   if (idle(h)) return "没有匹配的消息";
+  if (h.outcome === "limited_sync") return "已执行清理，部分消息无法同步";
   if (!h.counts?.redactedEvents) return "仅清理本机记录";
   return h.counts?.verifiedRedactions ? "已核验撤回" : "已提交撤回";
 }
@@ -233,10 +236,13 @@ function RoomRows({
         const none =
           r.status === "no_events" ||
           (preview && r.inspected && !r.eligibleMessages && !r.purgeableEvents);
-        const absent = preview && r.executorJoined === false && r.eligibleMessages > 0;
-        const err = absent || r.error || r.inspected === false;
+        const adminPlan = r.adminRedaction;
+        const err = r.error || r.inspected === false;
         return (
-          <details key={r.roomId || i} open={rows.length === 1 || !!err}>
+          <details
+            key={r.roomId || i}
+            open={rows.length === 1 || !!err || !!adminPlan?.unsynced}
+          >
             <summary>
               <ChevronRight size={15} />
               <span title={r.roomId}>{r.roomName || r.roomId}</span>
@@ -244,7 +250,7 @@ function RoomRows({
                 tone={
                   err
                     ? "red"
-                    : none
+                    : none || adminPlan?.unsynced
                       ? "amber"
                       : r.status === "running"
                         ? ""
@@ -252,7 +258,7 @@ function RoomRows({
                 }
               >
                 {err
-                  ? absent ? "执行账号未加入" : "读取或执行失败"
+                  ? "读取或执行失败"
                   : none
                     ? "未命中"
                     : r.status === "running"
@@ -268,9 +274,27 @@ function RoomRows({
                 最早消息 {fmtDate(r.oldestMessageTs)}　·　最新事件{" "}
                 {fmtDate(r.newestEventTs)}
               </div>
-              {absent ? (
-                <ErrorBox error={`匹配 ${fmt(r.eligibleMessages)} 条消息。请先让执行账号加入此房间并确认撤回权限，再重新预检。`} />
-              ) : r.error ? (
+              {adminPlan && (
+                <div>
+                  管理员接口 · 无需入房
+                  {adminPlan.unsynced > 0 && (
+                    <small>
+                      无法同步撤回 {fmt(adminPlan.unsynced)} 条，其中联邦消息{" "}
+                      {fmt(adminPlan.remote)} 条、 发送者已离房{" "}
+                      {fmt(adminPlan.departed)} 条、时间冲突{" "}
+                      {fmt(adminPlan.ambiguous)} 条， 其他类型{" "}
+                      {fmt(
+                        adminPlan.unsynced -
+                          adminPlan.remote -
+                          adminPlan.departed -
+                          adminPlan.ambiguous,
+                      )}{" "}
+                      条。
+                    </small>
+                  )}
+                </div>
+              )}
+              {r.error ? (
                 <ErrorBox error={r.error} />
               ) : (
                 <div>
@@ -414,9 +438,19 @@ function Editor({
   const counters = saved.running ? saved.liveCounts : last?.counts;
   const prior = saved.previousLocalPurges ?? {};
   const sync = draft.syncRedactions;
-  const actionText = sync
-    ? "先发出客户端撤回，核验后再清理本机历史。撤回会传播至联邦房间。"
-    : "仅清理本机历史。客户端可能保留旧消息，后续补发需提供原事件 ID。";
+  const mode = !sync ? "server" : draft.allowUnsyncedPurge ? "admin" : "strict";
+  const modeName = {
+    server: "仅清理服务器",
+    admin: "管理员清理",
+    strict: "全部撤回后清理",
+  }[mode];
+  const actionText = {
+    server: "只删除服务器历史，不发送撤回。客户端可能保留旧消息。",
+    admin:
+      "管理员无需入房。先同步撤回可处理的消息，其他消息只清理服务器副本，客户端可能继续显示。",
+    strict:
+      "使用管理员接口或现有房间权限撤回消息。无法全部撤回时保留该房间的服务器历史。",
+  }[mode];
   useEffect(() => {
     if (draft.scope === "all") return;
     let live = true;
@@ -437,11 +471,12 @@ function Editor({
     setPreview(null);
     setError("");
   }
-  async function inspect() {
+  async function inspect(nextDraft = draft) {
+    setPreview(null);
     setError("");
     setBusy("preview");
     try {
-      const next = await request("/history-policy/preview", "POST", draft);
+      const next = await request("/history-policy/preview", "POST", nextDraft);
       setPreview(next);
       requestAnimationFrame(() =>
         reviewRef.current?.scrollIntoView({
@@ -455,18 +490,20 @@ function Editor({
       setBusy("");
     }
   }
-  const membershipBlocked = sync && preview?.rooms.some(
-    (r: Data) => r.eligibleMessages > 0 && r.executorJoined === false,
-  );
+  const unsynced = preview?.totalUnsynced ?? 0;
+  const needsMode = mode === "strict" && unsynced > 0;
   const actionable =
     preview &&
-    (preview.truncatedRooms || preview.rooms.some((r: Data) =>
-      !(sync && r.executorJoined === false && r.eligibleMessages > 0) &&
-      (r.purgeableEvents > 0 || (sync && r.eligibleMessages > 0)),
-    ));
+    (preview.truncatedRooms ||
+      preview.rooms.some(
+        (r: Data) =>
+          !(mode === "strict" && r.adminRedaction?.unsynced) &&
+          (r.purgeableEvents > 0 ||
+            (sync && r.eligibleMessages > (r.adminRedaction?.unsynced ?? 0))),
+      ));
   const confirm = (run: boolean) => {
     const full = preview?.truncatedRooms;
-    const summary = `${range(draft)}，保留最近 ${draft.retentionDays} 天。${actionText}${draft.enabled ? "定时任务每 " + draft.intervalHours + " 小时执行。" : "定时任务关闭。"}`;
+    const summary = `${modeName} · ${range(draft)}，保留最近 ${draft.retentionDays} 天。${actionText}${run && unsynced ? "本次预检有 " + unsynced + " 条消息无法同步撤回。" : ""}${draft.enabled ? "定时任务每 " + draft.intervalHours + " 小时执行。" : "定时任务关闭。"}`;
     operate({
       title: run ? (dirty ? "保存并执行清理" : "执行清理") : "保存保留策略",
       danger: run || draft.enabled,
@@ -579,6 +616,7 @@ function Editor({
               ["已检查房间", counters.processed],
               ["提交撤回", counters.redactedEvents ?? 0],
               ["核验撤回", counters.verifiedRedactions],
+              ["无法同步", counters.unsyncedEvents],
               [
                 "本机清理",
                 counters.eventsCountKnown ? counters.purgedEvents : undefined,
@@ -726,22 +764,34 @@ function Editor({
                 尚未排除任何房间，将处理全部房间。
               </div>
             )}
-            <label className="ret-pair ret-border">
-              <span>
-                <b>同步撤回客户端消息</b>
-                <small>
-                  {sync
-                    ? "逐条撤回，核验成功后再清理本机记录。"
-                    : "仅删除本机记录，客户端仍可能显示原消息。"}
-                </small>
-              </span>
-              <input
-                type="checkbox"
-                role="switch"
-                checked={sync}
-                onChange={(e) => edit({ syncRedactions: e.target.checked })}
-              />
-            </label>
+            <div className="ret-method ret-border">
+              <b>清理方式</b>
+              <div role="group" aria-label="清理方式">
+                {(
+                  [
+                    ["admin", "管理员清理", "无需入房"],
+                    ["strict", "全部撤回后清理", "优先保证同步"],
+                    ["server", "仅清理服务器", "不发送撤回"],
+                  ] as const
+                ).map(([key, title, hint]) => (
+                  <button
+                    type="button"
+                    key={key}
+                    aria-pressed={mode === key}
+                    onClick={() =>
+                      edit({
+                        syncRedactions: key !== "server",
+                        allowUnsyncedPurge: key === "admin",
+                      })
+                    }
+                  >
+                    <b>{title}</b>
+                    <small>{hint}</small>
+                  </button>
+                ))}
+              </div>
+              <small>{actionText}</small>
+            </div>
             <label className="ret-pair">
               <span>
                 <b>包含本地用户的消息</b>
@@ -830,7 +880,7 @@ function Editor({
             </h3>
             <div className="ret-flow">
               {(sync
-                ? ["扫描消息", "发送撤回", "核验结果", "清理本机"]
+                ? ["扫描消息", "分类撤回", "核验结果", "清理本机"]
                 : ["扫描消息", "仅清理本机"]
               ).map((s, i) => (
                 <span key={s}>
@@ -841,7 +891,7 @@ function Editor({
             </div>
             <small>
               {sync
-                ? "执行账号需加入房间并有撤回权限。核验失败将停止该房间的本机清理。"
+                ? "管理员未入房时，服务器以仍在房间的本地发送者身份撤回其消息。任务失败或核验异常时停止该房间清理。"
                 : "仅本机模式不会通知任何客户端。已删除的消息需要原事件 ID 才可补发。"}
             </small>
             <small>核验统计反映服务器时间线，不代表所有设备已同步。</small>
@@ -854,8 +904,7 @@ function Editor({
       )}
       <div className="ret-card ret-actions">
         <span>
-          {range(draft)} · {draft.retentionDays || "—"} 天 ·{" "}
-          {sync ? "同步撤回" : "仅本机"}
+          {range(draft)} · {draft.retentionDays || "—"} 天 · {modeName}
         </span>
         {dirty && saved.homeserver && (
           <Button
@@ -877,7 +926,7 @@ function Editor({
         <Button
           kind={preview ? "" : "primary"}
           disabled={locked || invalid}
-          onClick={inspect}
+          onClick={() => inspect()}
         >
           {busy ? (
             <LoaderCircle className="spin" size={15} />
@@ -900,7 +949,21 @@ function Editor({
             {[
               ["已检查房间", preview.inspectedRooms],
               ["目标房间", preview.totalTargetRooms],
-              ["待撤回", sync ? preview.totalEligibleMessages : 0],
+              [
+                "可发起撤回",
+                sync
+                  ? preview.rooms.reduce(
+                      (sum: number, r: Data) =>
+                        sum +
+                        (mode === "strict" && r.adminRedaction?.unsynced
+                          ? 0
+                          : r.eligibleMessages -
+                            (r.adminRedaction?.unsynced ?? 0)),
+                      0,
+                    )
+                  : 0,
+              ],
+              ["无法同步", sync ? unsynced : 0],
               ["预计本机清理", preview.totalPurgeableEvents],
             ].map(([name, n]) => (
               <div key={name}>
@@ -914,13 +977,40 @@ function Editor({
             执行时按该截止时间重新扫描
           </small>
           <div className="muted">
-            {preview.credentialType === "session" ? "当前登录账号" : "后台授权账号"} · {preview.executor || "身份待核实"}
+            {preview.credentialType === "session"
+              ? "当前登录账号"
+              : "后台授权账号"}{" "}
+            · {preview.executor || "身份待核实"}
           </div>
-          {sync && preview.rooms.some((r: Data) => r.executorJoined == null) && (
-            <div className="notice warning">无法核实房间成员状态，请确认执行账号已加入并有撤回权限。</div>
-          )}
-          {membershipBlocked && (
-            <ErrorBox error="执行账号未加入部分目标房间。请在下方查看明细，这些房间的撤回和本机清理会失败。" />
+          {sync &&
+            preview.rooms.some((r: Data) => r.executorJoined == null) && (
+              <div className="notice warning">
+                无法核实执行账号的房间状态，撤回将由服务器判定权限。仅清理服务器无需房间权限。
+              </div>
+            )}
+          {unsynced > 0 && (
+            <div className="ret-help">
+              <div>
+                <b>{fmt(unsynced)} 条消息无法通过管理员接口同步撤回</b>
+                <p>
+                  {needsMode
+                    ? "当前规则会保留这些房间的历史。切换为管理员清理后，可以删除服务器副本，客户端仍可能显示原消息。"
+                    : "仅清理安全边界之前的服务器副本，相关客户端可能继续显示原消息。"}
+                </p>
+              </div>
+              {needsMode && (
+                <Button
+                  disabled={locked}
+                  onClick={() => {
+                    const next = { ...draft, allowUnsyncedPurge: true };
+                    setDraft(next);
+                    void inspect(next);
+                  }}
+                >
+                  改用管理员清理并重新预检
+                </Button>
+              )}
+            </div>
           )}
           {preview.truncatedRooms && (
             <div className="notice warning">
@@ -936,7 +1026,7 @@ function Editor({
             <span>
               {!actionable
                 ? "当前没有可执行的清理操作。"
-                : "已发出的撤回无法取消。"}
+                : "已发出的撤回和服务器清理无法取消。"}
             </span>
             <Button
               kind="danger"

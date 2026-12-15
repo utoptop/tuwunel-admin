@@ -151,6 +151,44 @@
   padding-top: 15px;
   border-top: 1px solid var(--border);
 }
+.ret-method,
+.ret-method > div {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+}
+.ret-method > div {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr));
+}
+.ret-method button {
+  border: 1px solid var(--border);
+  color: var(--text);
+  background: var(--bg-surface);
+  border-radius: 10px;
+  text-align: left;
+  padding: 11px 12px;
+  font-size: 13px;
+}
+.ret-method button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.ret-method button small {
+  margin-top: 3px;
+}
+@media (max-width: 600px) {
+  .ret-method > div {
+    grid-template-columns: 1fr;
+  }
+  .ret-method button {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    column-gap: 7px;
+  }
+}
 .ret-unit {
   display: flex;
   align-items: center;

@@ -10,6 +10,7 @@ pub(super) enum Kind {
     Replay,
 }
 
+#[derive(Clone)]
 pub(super) struct Selection<'a> {
     pub kind: Kind,
     pub cutoff: u64,
@@ -17,6 +18,7 @@ pub(super) struct Selection<'a> {
     pub replay_ids: &'a [String],
     pub delete_local: bool,
     pub server: &'a str,
+    pub admin_redaction: bool,
 }
 
 pub(super) fn valid_event_id(id: &str) -> bool {
@@ -63,6 +65,9 @@ pub(super) async fn scan(
     timeout: Option<u64>,
 ) -> Result<RoomInspection> {
     let mut out = RoomInspection::default();
+    if sel.admin_redaction && sel.kind != Kind::Replay {
+        out.admin = Some(admin::AdminPlan::default());
+    }
     let base = format!(
         "/_synapse/admin/v1/rooms/{}/messages?dir=f&limit=100",
         encode(room)
@@ -96,10 +101,6 @@ pub(super) async fn scan(
                     "单次扫描超过一百万个事件，请分段按事件 ID 清理",
                 ));
             }
-            if sel.kind == Kind::Event && sel.event_id == Some(id) {
-                out.boundary_event_id = Some(id.to_owned());
-                break 'pages;
-            }
             let ts = ev["origin_server_ts"].as_u64().ok_or_else(invalid)?;
             let ty = ev["type"]
                 .as_str()
@@ -110,6 +111,26 @@ pub(super) async fn scan(
                 .filter(|s| s.starts_with('@') && s.contains(':'))
                 .ok_or_else(invalid)?;
             let state = ev.get("state_key").is_some();
+            let local = sender_is_local(sender, sel.server);
+            let admin_message = matches!(ty, "m.room.message" | "m.room.encrypted");
+            if let Some(plan) = &mut out.admin
+                && local
+                && (admin_message || ty == "m.room.member")
+            {
+                plan.slots.entry((sender.to_owned(), ts)).or_default().seen += 1;
+            }
+            if sel.kind == Kind::Event {
+                if sel.event_id == Some(id) {
+                    out.boundary_event_id = Some(id.to_owned());
+                    if !sel.admin_redaction {
+                        break 'pages;
+                    }
+                }
+                // Beyond the fence, only look for timestamp collisions.
+                if out.boundary_event_id.is_some() {
+                    continue;
+                }
+            }
             let expired = sel.kind == Kind::Event || ts < sel.cutoff;
             let content = &ev["content"];
             last = Some(id.to_owned());
@@ -156,7 +177,7 @@ pub(super) async fn scan(
                 out.state_events_before_cutoff += 1;
                 continue;
             }
-            if !sel.delete_local && sender_is_local(sender, sel.server) {
+            if !sel.delete_local && local {
                 out.skipped_local_messages += 1;
                 continue;
             }
@@ -190,6 +211,17 @@ pub(super) async fn scan(
                 }
                 if !is_media(ty, content) {
                     continue;
+                }
+            }
+            if let Some(plan) = &mut out.admin {
+                if !local {
+                    plan.remote += 1;
+                } else if admin_message {
+                    plan.slots
+                        .entry((sender.to_owned(), ts))
+                        .or_default()
+                        .ids
+                        .push(id.to_owned());
                 }
             }
             out.targets.push(id.to_owned());
@@ -239,6 +271,9 @@ pub(super) async fn scan(
     out.inspected = true;
     out.fingerprint = format!("{:x}", fingerprint.finalize());
     out.eligible_messages = out.targets.len() as u64;
+    if let Some(plan) = &mut out.admin {
+        plan.prepare(matrix, token, room, &out.targets).await?;
+    }
     out.reason = Some(if out.out_of_order_ts {
         "消息时间乱序，保留首条未过期事件及之后的本机记录，过期消息仍可单独撤回".into()
     } else if out.eligible_messages > 0 {

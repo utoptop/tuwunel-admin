@@ -80,6 +80,7 @@ impl Request {
             replay_ids: &self.event_ids,
             delete_local: self.delete_local_events,
             server,
+            admin_redaction: false,
         })
     }
 
@@ -89,6 +90,14 @@ impl Request {
         digest.update(ts.to_be_bytes());
         digest.update(serde_json::to_vec(self).expect("serializable room request"));
         digest.update(plan.fingerprint.as_bytes());
+        digest.update([u8::from(plan.admin.is_some())]);
+        if let Some(batch) = &plan.admin {
+            for ((sender, ts), slot) in &batch.slots {
+                digest.update(
+                    serde_json::to_vec(&(sender, ts, &slot.ids)).expect("redaction selector"),
+                );
+            }
+        }
         if let Some(boundary) = &plan.boundary_event_id {
             digest.update(boundary.as_bytes());
         }
@@ -99,16 +108,26 @@ impl Request {
         format!("{:x}", digest.finalize())
     }
 
-    async fn inspect(&self, state: &AppState, session: &Session) -> Result<RoomInspection> {
+    async fn inspect(
+        &self,
+        state: &AppState,
+        session: &Session,
+    ) -> Result<(RoomInspection, Option<bool>)> {
         let server = local_server_name(&session.user_id, &session.matrix.origin);
-        scan(
+        let mut selection = self.select(&server)?;
+        let joined = joined_rooms(&session.matrix, &session.token, &session.user_id)
+            .await
+            .map(|ids| ids.contains(&self.room_id));
+        selection.admin_redaction = joined == Some(false);
+        let plan = scan(
             &session.matrix,
             &session.token,
             &self.room_id,
-            &self.select(&server)?,
+            &selection,
             Some(state.config.limits.request_timeout_seconds.max(60)),
         )
-        .await
+        .await?;
+        Ok((plan, joined))
     }
 }
 
@@ -118,11 +137,11 @@ pub async fn preview(
     Payload(input): Payload<Request>,
 ) -> Result<Json<Value>> {
     let (sid, s) = auth(&state, &headers, true).await?;
-    let plan = input.inspect(&state, &s).await?;
-    let joined = joined_rooms(&s.matrix, &s.token, &s.user_id).await;
+    let (plan, joined) = input.inspect(&state, &s).await?;
     let ts = now();
     Ok(Json(json!({
-        "executor":s.user_id, "executorJoined":joined.map(|ids| ids.contains(&input.room_id)),
+        "executor":s.user_id, "executorJoined":joined,
+        "adminRedaction":plan.admin.as_ref().map(admin::AdminPlan::summary),
         "roomId":input.room_id,"kind":input.kind,"previewAt":ts,"planId":input.hash(&sid,ts,&plan),
         "presentEvents":plan.present_events,
         "matched":plan.targets.len(),"encryptedSkipped":plan.encrypted_skipped,
@@ -150,7 +169,7 @@ pub async fn run(
     if now().saturating_sub(ts) > 600_000 {
         return Err(AppError::new(409, "预览已过期，请重新预览"));
     }
-    let plan = input.inspect(&state, &s).await?;
+    let (plan, _) = input.inspect(&state, &s).await?;
     let checked_at = now();
     if ts > checked_at
         || checked_at.saturating_sub(ts) > 600_000
@@ -210,6 +229,7 @@ pub async fn run(
             replay_ids: &input.event_ids,
             delete_local: input.delete_local_events,
             server: &server,
+            admin_redaction: plan.admin.is_some(),
         };
         let action = Action {
             state: &state,
@@ -218,6 +238,7 @@ pub async fn run(
             sel: &sel,
             plan: &plan,
             sync: true,
+            allow_unsynced: false,
             timeout: Some(state.config.limits.request_timeout_seconds.max(60)),
         };
         let state_ref = &state;

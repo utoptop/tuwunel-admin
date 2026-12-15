@@ -20,7 +20,7 @@ RUN --mount=type=cache,id=cargo-registry-${TARGETARCH},target=/usr/local/cargo/r
 FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.title="Tuwunel Admin" \
       org.opencontainers.image.description="Rust-powered Matrix Tuwunel administration console" \
-      org.opencontainers.image.version="1.7.0" \
+      org.opencontainers.image.version="1.7.1" \
       org.opencontainers.image.source="https://github.com/utoptop/tuwunel-admin" \
       org.opencontainers.image.licenses="MIT"
 WORKDIR /app

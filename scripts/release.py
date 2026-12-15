@@ -54,7 +54,7 @@ def cleanup(version, legacy_builder=None, dry_run=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--version', default='1.7')
+    parser.add_argument('--version', default='1.7.1')
     parser.add_argument('--cleanup-only', action='store_true')
     parser.add_argument('--dry-run', action='store_true')
     parser.add_argument('--legacy-builder', help='Only prune cache explicitly mentioning tuwunel-admin in this shared builder')
@@ -67,11 +67,13 @@ def main():
     builder = 'tuwunel-admin-release-' + uuid.uuid4().hex[:8]
     run('docker', 'buildx', 'create', '--name', builder, '--driver', 'docker-container')
     try:
+        # Keep the minor tag current when publishing a patch release.
+        tags = list(dict.fromkeys([args.version, '.'.join(args.version.split('.')[:2]), '1.0']))
         run('docker', 'buildx', 'build', '--builder', builder, '--platform', 'linux/amd64,linux/arm64',
-            '--tag', IMAGE + ':1.0', '--tag', IMAGE + ':' + args.version, '--push', '.')
+            *(part for tag in tags for part in ('--tag', IMAGE + ':' + tag)), '--push', '.')
         run('docker', 'buildx', 'imagetools', 'inspect', IMAGE + ':' + args.version)
-        run('docker', 'pull', IMAGE + ':' + args.version)
-        run('docker', 'pull', IMAGE + ':1.0')
+        for tag in tags:
+            run('docker', 'pull', IMAGE + ':' + tag)
         cleanup(args.version, args.legacy_builder)
     finally:
         # This randomly named builder belongs exclusively to this invocation.

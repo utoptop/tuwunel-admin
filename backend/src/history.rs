@@ -21,6 +21,7 @@ use tokio::sync::OwnedMutexGuard;
 const MAX_EXPLICIT_ROOMS: usize = 500;
 const MAX_SERVER_ROOMS: usize = 50_000;
 const MAX_RECORDED_ERRORS: usize = 40;
+mod admin;
 mod apply;
 use apply::{Action, Outcome};
 pub mod cleanup;
@@ -51,6 +52,7 @@ fn sender_is_local(sender: &str, local_server: &str) -> bool {
 
 #[derive(Default)]
 struct RoomInspection {
+    admin: Option<admin::AdminPlan>,
     inspected: bool,
     targets: Vec<String>,
     encrypted_skipped: u64,
@@ -78,10 +80,15 @@ struct RoomInspection {
 }
 
 impl RoomInspection {
+    fn unsynced(&self) -> usize {
+        self.admin.as_ref().map_or(0, |plan| plan.unsynced.len())
+    }
+
     fn expected_purge(&self, sync: bool) -> u64 {
         // When the latest event is expired, a new redaction can serve
         // as the exclusive boundary after verification.
-        self.purgeable + u64::from(sync && self.tail_eligible && !self.targets.is_empty())
+        self.purgeable
+            + u64::from(sync && self.tail_eligible && self.targets.len() > self.unsynced())
     }
 }
 
@@ -139,6 +146,7 @@ async fn inspect_room_for_cutoff(
     cutoff: u64,
     delete_local: bool,
     server: &str,
+    admin_redaction: bool,
     timeout: Option<u64>,
 ) -> RoomInspection {
     let sel = Selection {
@@ -148,6 +156,7 @@ async fn inspect_room_for_cutoff(
         replay_ids: &[],
         delete_local,
         server,
+        admin_redaction,
     };
     scan(matrix, token, room, &sel, timeout)
         .await
@@ -239,10 +248,12 @@ pub async fn preview(
     }
 
     let mut total_eligible = 0u64;
+    let mut total_unsynced = 0usize;
     let mut total_purgeable = 0u64;
     let mut any_truncated = false;
     let mut rooms_out = Vec::with_capacity(sample_targets.len());
     for room_id in &sample_targets {
+        let executor_joined = joined.as_ref().map(|ids| ids.contains(room_id));
         let insp = inspect_room_for_cutoff(
             matrix,
             token,
@@ -250,6 +261,7 @@ pub async fn preview(
             cutoff,
             settings.delete_local_events,
             &local_server,
+            executor_joined == Some(false),
             req_timeout,
         )
         .await;
@@ -293,6 +305,7 @@ pub async fn preview(
                 cutoff,
                 settings.delete_local_events,
                 &local_server,
+                false,
                 req_timeout,
             )
             .await;
@@ -313,13 +326,20 @@ pub async fn preview(
         }
 
         total_eligible = total_eligible.saturating_add(insp.eligible_messages);
-        total_purgeable += insp.expected_purge(settings.sync_redactions);
+        total_unsynced += insp.unsynced();
+        let purgeable = if insp.unsynced() > 0 && !settings.allow_unsynced_purge {
+            0
+        } else {
+            insp.expected_purge(settings.sync_redactions)
+        };
+        total_purgeable += purgeable;
         if insp.eligible_truncated {
             any_truncated = true;
         }
         rooms_out.push(json!({
             "roomId": room_id,
-            "executorJoined": joined.as_ref().map(|ids| ids.contains(room_id)),
+            "executorJoined": executor_joined,
+            "adminRedaction": insp.admin.as_ref().map(admin::AdminPlan::summary),
             "roomName": room_names.get(room_id).cloned(),
             "inspected": insp.inspected,
             "createTs": insp.create_ts,
@@ -330,7 +350,7 @@ pub async fn preview(
             "oldestMessages": insp.oldest_messages,
             "newestEventTs": insp.newest_event_ts,
             "eligibleMessages": insp.eligible_messages,
-            "purgeableEvents": insp.expected_purge(settings.sync_redactions),
+            "purgeableEvents": purgeable,
             "alreadyRedacted": insp.already_redacted,
             "eligibleTruncated": insp.eligible_truncated,
             "skippedLocalMessages": insp.skipped_local_messages,
@@ -356,6 +376,7 @@ pub async fn preview(
         "inspectedRooms": rooms_out.len(),
         "truncatedRooms": truncated_rooms,
         "totalEligibleMessages": total_eligible,
+        "totalUnsynced": total_unsynced,
         "totalPurgeableEvents":total_purgeable,
         "anyEligibleTruncated": any_truncated,
         "rooms": rooms_out,
@@ -400,6 +421,10 @@ pub struct HistorySettings {
     // Older persisted schedules only authorized a local purge.
     #[serde(default)]
     pub sync_redactions: bool,
+    // Only an explicit policy choice authorizes purging messages for which
+    // Tuwunel cannot generate room redactions. Never downgrade on a task error.
+    #[serde(default)]
+    pub allow_unsynced_purge: bool,
 }
 
 impl Default for HistorySettings {
@@ -412,6 +437,7 @@ impl Default for HistorySettings {
             rooms: Vec::new(),
             delete_local_events: true,
             sync_redactions: true,
+            allow_unsynced_purge: false,
         }
     }
 }
@@ -436,6 +462,9 @@ pub fn valid_room_id(id: &str) -> bool {
 
 impl HistorySettings {
     pub fn normalize_and_validate(&mut self) -> Result<()> {
+        if !self.sync_redactions {
+            self.allow_unsynced_purge = false;
+        }
         let max_days = now() / 86_400_000 - 1;
         if self.retention_days == 0
             || self.retention_days > max_days
@@ -514,9 +543,7 @@ pub fn public(
     let (has_credential, cred_type, cred_owner) = credential_summary(media_policy);
     object.insert("hasCredential".into(), json!(has_credential));
     object.insert("credentialType".into(), json!(cred_type));
-    if object.get("owner").is_none_or(Value::is_null)
-        && let Some(owner) = cred_owner
-    {
+    if has_credential && let Some(owner) = cred_owner {
         object.insert("owner".into(), json!(owner));
     }
     // Legacy runs have no syncRedactions field. Counts are a historical clue,
@@ -815,6 +842,7 @@ async fn execute(
         let mut redactions = 0u64;
         let mut verified = 0u64;
         let mut matched_events = 0u64;
+        let mut unsynced_events = 0usize;
         let mut redacted_rooms = 0usize;
         let mut skipped_rooms = 0usize;
         let mut failed_rooms = 0usize;
@@ -831,6 +859,11 @@ async fn execute(
         });
         let cutoff = cutoff_ts;
         let local_server = local_server_name(&actor_name, &origin);
+        let joined = if policy.settings.sync_redactions {
+            joined_rooms(&matrix, &auth.token, &actor_name).await
+        } else {
+            None
+        };
 
         for (idx, room_id) in targets.iter().enumerate() {
             if idx > 0 && idx % 10 == 0 {
@@ -867,6 +900,7 @@ async fn execute(
                 replay_ids: &[],
                 delete_local: policy.settings.delete_local_events,
                 server: &local_server,
+                admin_redaction: joined.as_ref().is_some_and(|ids| !ids.contains(room_id)),
             };
             let mut insp = RoomInspection::default();
             let mut sent = 0;
@@ -883,10 +917,12 @@ async fn execute(
                         sel: &sel,
                         plan: &insp,
                         sync,
+                        allow_unsynced: policy.settings.allow_unsynced_purge,
                         timeout: req_timeout,
                     };
-                    let matched = insp.targets.len();
-                    matched_events += matched as u64;
+                    let matched = insp.targets.len() - insp.unsynced();
+                    matched_events += insp.targets.len() as u64;
+                    unsynced_events += insp.unsynced();
                     let state_ref = &state;
                     let origin_ref = &origin;
                     action
@@ -922,7 +958,9 @@ async fn execute(
             if sent > 0 {
                 redacted_rooms += 1;
             }
-            let purge_mode = if sync {
+            let purge_mode = if insp.admin.is_some() {
+                "admin_redact_then_purge"
+            } else if sync {
                 "redact_then_purge"
             } else {
                 "event_boundary"
@@ -964,6 +1002,7 @@ async fn execute(
                 "redactedEvents":sent,
                 "verifiedRedactions":verified_here,
                 "matched":insp.targets.len(),
+                "adminRedaction":insp.admin.as_ref().map(admin::AdminPlan::summary),
                 "alreadyRedacted":insp.already_redacted,
                 "outOfOrderTs":insp.out_of_order_ts,
                 "predecessorRoomId": insp.predecessor_room_id,
@@ -1010,6 +1049,7 @@ async fn execute(
                 "redactedEvents":redactions,
                 "verifiedRedactions":verified,
                 "matchedEvents":matched_events,
+                "unsyncedEvents":unsynced_events,
                 "redactedRooms":redacted_rooms,
                 "skippedRooms": skipped_rooms,
                 "excludedRooms": excluded_rooms,
@@ -1130,12 +1170,15 @@ async fn execute(
         "failed"
     } else if no_change {
         "no_match"
+    } else if counts["unsyncedEvents"].as_u64().unwrap_or_default() > 0 {
+        "limited_sync"
     } else if counts["redactedEvents"].as_u64().unwrap_or_default() > 0 {
         "redacted"
     } else {
         "local_only"
     });
     last_result["syncRedactions"] = json!(policy.settings.sync_redactions);
+    last_result["allowUnsyncedPurge"] = json!(policy.settings.allow_unsynced_purge);
     last_result["retentionDays"] = json!(policy.settings.retention_days);
     eprintln!(
         "history_policy outcome={} sync={} cutoff_ms={} rooms={} matched={} submitted={} verified={} purged={} failed={}",
@@ -1154,13 +1197,14 @@ async fn execute(
         failed_rooms
     );
     let audit_detail_text = format!(
-        "{}已提交撤回 {} 条 · {audit_detail_text}",
+        "{}已提交撤回 {} 条 · 无法同步 {} 条 · {audit_detail_text}",
         if no_change {
             "没有匹配事件 · "
         } else {
             ""
         },
-        counts["redactedEvents"].as_u64().unwrap_or_default()
+        counts["redactedEvents"].as_u64().unwrap_or_default(),
+        counts["unsyncedEvents"].as_u64().unwrap_or_default()
     );
     let mut history_entry = last_result.clone();
     history_entry["at"] = json!(started);
@@ -1365,6 +1409,7 @@ mod tests {
             ],
             delete_local_events: true,
             sync_redactions: true,
+            allow_unsynced_purge: false,
         };
         s.normalize_and_validate().unwrap();
         assert_eq!(

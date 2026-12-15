@@ -276,14 +276,15 @@ try {
     )
   ).room_id;
   const prefix = "rooms/" + encodeURIComponent(privateRoom) + "/";
-  const untouched = (
+  const expired = (
     await client(
       prefix + "send/m.room.message/" + crypto.randomUUID(),
       "PUT",
-      { msgtype: "m.text", body: "protected" },
+      { msgtype: "m.text", body: "expired" },
       observer,
     )
   ).event_id;
+  await new Promise((r) => setTimeout(r, 10));
   const boundary = (
     await client(
       prefix + "send/m.room.message/" + crypto.randomUUID(),
@@ -300,31 +301,45 @@ try {
   };
   const guarded = await api("/room-cleanup/preview", "POST", scope);
   assert.equal(guarded.executorJoined, false);
+  assert.equal(guarded.adminRedaction.unsynced, 0);
+  const cursorBefore = await sync();
   await api("/room-cleanup/run", "POST", {
     ...scope,
     confirmRoom: privateRoom,
     planId: guarded.planId,
     previewAt: guarded.previewAt,
   });
-  let failed;
+  let outside;
   for (let i = 0; i < 100; i++) {
-    failed = await api("/room-cleanup");
-    if (!failed.running) break;
+    outside = await api("/room-cleanup");
+    if (!outside.running) break;
     await new Promise((r) => setTimeout(r, 100));
   }
-  assert.equal(failed.ok, false, JSON.stringify(failed));
+  assert.equal(outside.ok, true, JSON.stringify(outside));
+  assert.equal(outside.verifiedRedactions, 1);
+  const updated = await sync(cursorBefore.next_batch);
+  assert.ok(
+    updated.rooms.join[privateRoom].timeline.events.some(
+      (e) =>
+        e.type === "m.room.redaction" &&
+        (e.redacts ?? e.content.redacts) === expired,
+    ),
+  );
+  assert.ok(!(await client("joined_rooms")).joined_rooms.includes(privateRoom));
   assert.equal(
     (
       await client(
-        prefix + "event/" + encodeURIComponent(untouched),
+        prefix + "event/" + encodeURIComponent(boundary),
         "GET",
         undefined,
         observer,
       )
     ).content.body,
-    "protected",
+    "kept",
   );
-  console.log("Non-member admin denied. Peer message remains readable.");
+  console.log(
+    "Non-member admin redacted via the admin task. Peer received /sync, retained boundary intact, administrator stayed outside.",
+  );
 } finally {
   await app.stop();
 }

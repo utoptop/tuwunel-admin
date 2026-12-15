@@ -255,7 +255,8 @@ export function RoomCleanup({
             </span>
           </div>
           <small className="muted">
-            JSON 在浏览器内解析。只提交事件 ID，每批最多 400 条。编辑事件只提取编辑本身的 ID，原消息需单独核对。
+            JSON 在浏览器内解析。只提交事件 ID，每批最多 400
+            条。编辑事件只提取编辑本身的 ID，原消息需单独核对。
           </small>
           <ErrorBox error={parsed.error} />
         </>
@@ -371,16 +372,25 @@ export function RoomCleanup({
           )}
           <div className="muted">执行账号 · {preview.executor}</div>
           {preview.matched > 0 && preview.executorJoined == null && (
-            <div className="notice warning">无法核实成员状态，请先确认此账号已加入房间。</div>
+            <div className="notice warning">
+              无法核实成员状态，请先确认此账号已加入房间。
+            </div>
           )}
-          {preview.matched > 0 && preview.executorJoined === false ? (
-            <ErrorBox error="当前账号未加入房间。请先加入并确认撤回权限，再重新预览。" />
+          {preview.matched > 0 && replay && preview.executorJoined === false ? (
+            <ErrorBox error="补发目标已不在服务器上，无法按原发送者执行管理员撤回。补发需要有房间撤回权限的成员账号。" />
+          ) : preview.adminRedaction?.unsynced > 0 ? (
+            <ErrorBox
+              error={`${preview.adminRedaction.unsynced} 条消息无法按原发送者撤回。单房间任务不会跳过这些消息。按保留天数清理服务器副本，请使用消息保留中的管理员清理。`}
+            />
           ) : !preview.matched && !preview.purgeableEvents ? (
             <span className="muted">没有可操作的消息。</span>
           ) : (
             <>
               <p>
-                将使用当前管理员账号执行。撤回会同步到客户端及联邦房间，无法撤销。该账号需要房间内的撤回权限。
+                {preview.adminRedaction
+                  ? "使用服务器管理员接口，无需入房。服务器将以原本地发送者身份撤回对应消息。"
+                  : "将使用当前管理员账号的房间权限执行。"}
+                撤回会同步到客户端及联邦房间，无法撤销。
               </p>
               <label className="field">
                 <span>输入完整房间 ID 确认</span>

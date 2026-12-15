@@ -2,11 +2,23 @@
 
 中文 Tuwunel / Matrix 管理中心。**Rust + Tokio + Axum 后端，React / TypeScript 前端**。生产镜像不再需要 Node.js，所有运行设置通过 `config.toml` 管理，不读取 `.env`。
 
-当前版本 **1.7.0**。双架构镜像 `utoptop/tuwunel-admin:1.7`，同时更新原约定的 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+当前版本 **1.7.1**。双架构镜像 `utoptop/tuwunel-admin:1.7.1`，同步更新 `:1.7` 和 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+
+## 1.7.1 管理员无需加入房间即可清理服务器历史
+
+在「房间管理 → 消息保留 → 清理方式」选择执行规则，核对预检数量后确认。升级保留原策略。原先开启同步的策略沿用「全部撤回后清理」，可从预检结果直接切换到「管理员清理」并重新预检。
+
+| 清理方式 | 处理范围 |
+|---|---|
+| 管理员清理 | 优先同步撤回能处理的消息。对预检判定无法撤回的消息，只清理安全边界内的服务器副本，客户端可能仍显示原文 |
+| 全部撤回后清理 | 如果无法对所有目标消息发出并核实撤回，保留该房间的服务器历史 |
+| 仅清理服务器 | 不发撤回，直接通过管理员接口清理本机历史，无需加入房间 |
+
+执行账号未入房时，面板用服务器管理员凭据调用 [Tuwunel 管理员撤回任务](https://github.com/matrix-construct/tuwunel/blob/main/src/api/admin/users/redact.rs)。Tuwunel 以原发送者身份生成撤回事件。范围限于仍在房间的本地账号发送的普通消息和加密消息。只要同一毫秒的筛选范围还涉及其他记录或成员事件，就不会发起该批撤回。联邦发送者、已离房的发送者及其他事件类型可能无法同步。正式提交的任务失败或回读核验失败时，面板不会继续删除该房间的历史。
 
 ## 1.7 撤回预检与补发
 
-在「房间管理 → 消息保留」预检时，先核对执行账号、截止时间和各房间匹配数。策略优先使用后台授权账号，单房间清理使用当前登录账号。若预检显示未加入，先让对应账号加入房间并取得撤回权限，再重新预检。服务器管理员身份本身无法保证房间撤回权限。面板不会自动加入房间。
+在「房间管理 → 消息保留」预检时，先核对执行账号、截止时间和各房间匹配数。策略优先使用后台授权账号，单房间清理使用当前登录账号。对已经删除原始记录的补发任务，仍需使用具备房间撤回权限的成员账号。面板不会自动加入房间。
 
 - 执行记录分别显示匹配数量、服务器接受的撤回、时间线核验结果和本机清理数量。提交后核验失败会停止该房间后续的本机清理。定时任务与手动运行继续使用已保存的范围和凭据。
 - 旧版本如果已清理本机历史且客户端仍有副本，可在单房间「补发撤回」中粘贴消息链接、事件 ID 或 Matrix 事件 JSON，也可导入 JSON / TXT。浏览器仅提取事件 ID。编辑事件 `m.replace` 只对应一次编辑，原消息需单独核对。每批最多 400 个 ID。
@@ -18,13 +30,13 @@
 **升级后请先检查「房间管理 → 消息保留 → 同步撤回客户端消息」。** 新建策略默认开启同步撤回，旧策略保留原来的仅本机清理设置。开启并保存后才会向客户端和联邦房间发送撤回。原 TOML 和数据卷可以继续使用。
 
 1. 在「房间管理 → 消息保留」配置保留天数和房间范围，先预检。预检最多展示 20 个目标房间，实际执行覆盖所选范围。建议先选一个测试房间。
-2. 执行账号需要已加入房间，并有权撤回相应消息。定时任务和手动运行策略优先使用已配置的后台凭据。未配置时可用当前管理员会话手动执行。面板不会自动加入房间或提升权限。
+2. 通过客户端接口发送撤回需要房间权限。未入房时，1.7.1 会对支持的本地消息使用管理员撤回任务。定时任务和手动运行策略优先使用已配置的后台凭据。未配置时可用当前管理员会话手动执行。面板不会自动加入房间或提升权限。
 3. 在「房间管理 → 房间列表 → 查看 → 消息清理」可按时间、事件 ID 或媒体类型单独处理一个房间。选择「媒体消息」并留空时间即可扫描全部历史媒体消息。预览后输入完整房间 ID 确认。任务在后台执行，可从活动中心查看或停止。已发出的撤回和已提交的本机任务无法取消。
 4. 媒体模式识别图片、视频、音频、语音、文件、贴纸及媒体编辑。无法从 `m.room.encrypted` 确定类型时跳过并计数。按时间或事件边界清理历史则会包含范围内的密文。仅撤回媒体消息会保留 MXC 文件，避免影响其他引用。要释放文件空间，请单独评估「媒体与存储」的清理范围。
 
 ### 撤回和本机清理如何配合
 
-Tuwunel 的 [历史清理实现](https://github.com/matrix-construct/tuwunel/blob/main/src/service/rooms/timeline/purge.rs) 只处理本机记录。开启同步后，面板分页读取 [房间事件](https://matrix-construct.github.io/tuwunel/development/compliance/synapse-admin.html#rooms)，通过 [Matrix 撤回接口](https://github.com/matrix-construct/tuwunel/blob/main/src/api/client/redact.rs) 逐条发出撤回，再读取时间线核验。时间线读取失败、权限不足或核验未通过时，不提交该房间的历史删除。已撤回事件、撤回通知及房间状态不会重复撤回。
+Tuwunel 的 [历史清理实现](https://github.com/matrix-construct/tuwunel/blob/main/src/service/rooms/timeline/purge.rs) 只处理本机记录。开启同步后，面板分页读取 [房间事件](https://matrix-construct.github.io/tuwunel/development/compliance/synapse-admin.html#rooms)，通过管理员任务或 [Matrix 撤回接口](https://github.com/matrix-construct/tuwunel/blob/main/src/api/client/redact.rs) 逐条发出撤回，再读取时间线核验。时间线读取失败、权限不足或核验未通过时，不提交该房间的历史删除。已撤回事件、撤回通知及房间状态不会重复撤回。
 
 本机删除使用排他事件边界，保留边界本身和房间状态。时间戳乱序时，只清理第一条未过期事件之前的连续历史，后面的过期消息仍可单独撤回。单次扫描超过 100 万个事件或 2 万页会停止，不会以不完整的预览执行删除。大房间可按较早的事件 ID 分段处理。
 
@@ -284,13 +296,13 @@ user_prefix = "@telegrambot"
 ```bash
 # 完成检查后发布 AMD64 / ARM64；需预先 docker login
 npm run check
-python3 scripts/release.py --version 1.7
+python3 scripts/release.py --version 1.7.1
 
 # 仅预览将清理的旧镜像
-python3 scripts/release.py --version 1.7 --cleanup-only --dry-run
+python3 scripts/release.py --version 1.7.1 --cleanup-only --dry-run
 ```
 
-发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.0` 与 `:1.7`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
+发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.7.1`、`:1.7` 和 `:1.0`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
 
 以前在共享构建器留下的缓存，可追加 `--legacy-builder desktop-linux`；只清理描述明确包含 `tuwunel-admin` 且未被使用的记录，不推测其他缓存的归属。GitHub 发布工作流使用同一脚本。
 
@@ -334,7 +346,7 @@ cargo fmt --all -- --check
 
 真实联调使用独立临时 Tuwunel，操作流程见 [docs/TESTING.md](docs/TESTING.md)。生产运行目录只需 Rust 二进制、`dist/`、配置文件和可写数据目录。
 
-CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.0` 和 `:1.7` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
+CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.7.1`、`:1.7` 和 `:1.0` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
 
 ## 排错
 
