@@ -104,6 +104,26 @@ async function fake(t) {
     if (statusMatch) {
       return send({ status: "complete" });
     }
+    if (url.pathname === "/_synapse/admin/v1/scheduled_tasks") {
+      return send({
+        scheduled_tasks: [
+          {
+            id: "purge-!alpha:test",
+            action: "purge_history",
+            status: "complete",
+            resource_id: "!alpha:test",
+            result: { purged: 0 },
+          },
+          {
+            id: "purge-!yB1w4A_V12RoomNoColon",
+            action: "purge_history",
+            status: "complete",
+            resource_id: "!yB1w4A_V12RoomNoColon",
+            result: { purged: 14 },
+          },
+        ],
+      });
+    }
     if (url.pathname.endsWith("/purge_media_cache")) {
       if (slowRemoteMs > 0) {
         await new Promise((r) => setTimeout(r, slowRemoteMs));
@@ -774,8 +794,12 @@ test("message history retention supports exclude/include room scopes, skips 404 
   const runExc = await f.call("/history-policy/run", "POST", { confirm: true });
   assert.equal(runExc.status, 200, JSON.stringify(runExc.data));
   assert.equal(runExc.data.lastResult.ok, true);
-  assert.equal(runExc.data.lastResult.counts.purgedRooms, 2);
-  assert.equal(runExc.data.lastResult.counts.skippedRooms, 1);
+  // !alpha:test had result.purged=0 -> reclassified to skipped; !empty:test returned 404 -> skipped;
+  // !yB1w4A_V12RoomNoColon had result.purged=14 -> 1 purged room, 14 purged events!
+  assert.equal(runExc.data.lastResult.counts.eventsCountKnown, true);
+  assert.equal(runExc.data.lastResult.counts.purgedRooms, 1);
+  assert.equal(runExc.data.lastResult.counts.purgedEvents, 14);
+  assert.equal(runExc.data.lastResult.counts.skippedRooms, 2);
   assert.equal(runExc.data.lastResult.counts.excludedRooms, 1);
   assert.equal(runExc.data.lastResult.counts.failedRooms, 0);
   const purgeCalls = f.upstream.calls.filter((c) =>
@@ -832,4 +856,65 @@ test("message history retention supports exclude/include room scopes, skips 404 
       (e) => e.action === "消息历史保留清理" && e.status === "success",
     ),
   );
+});
+test("manual media tools sweep runs asynchronously in background, supports cancel, and reports exact count", async (t) => {
+  const f = await fixture(t);
+  await f.call("/login", "POST", { accessToken: "test" });
+
+  // Confirm required.
+  assert.equal(
+    (
+      await f.call("/media/sweep", "POST", {
+        kind: "local",
+        beforeTs: Date.now() - 86400000,
+        sizeGt: 0,
+        keepProfiles: true,
+      })
+    ).status,
+    400,
+  );
+
+  // Local media background sweep succeeds & records deleted count.
+  const localStart = await f.call("/media/sweep", "POST", {
+    kind: "local",
+    beforeTs: Date.now() - 86400000,
+    sizeGt: 50 * 1024 * 1024,
+    keepProfiles: true,
+    confirm: true,
+  });
+  assert.equal(localStart.status, 200, JSON.stringify(localStart.data));
+  assert.equal(localStart.data.running, true);
+  let state;
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 25));
+    state = (await f.call("/media/sweep")).data;
+    if (!state.running) break;
+  }
+  assert.equal(state.running, false);
+  assert.equal(state.lastResult.ok, true);
+  assert.equal(state.lastResult.kind, "local");
+  assert.equal(state.lastResult.deleted, 5);
+
+  // Slow remote media cache background sweep can be cancelled mid-flight and appears in overview.
+  f.upstream.setSlowRemoteMs(4000);
+  const remoteStart = await f.call("/media/sweep", "POST", {
+    kind: "remote",
+    beforeTs: Date.now() - 86400000,
+    confirm: true,
+  });
+  assert.equal(remoteStart.status, 200);
+  const overview = (await f.call("/tasks/overview")).data;
+  assert.equal(overview.mediaSweep.running, true);
+  assert.ok(overview.activeCount >= 1);
+
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal((await f.call("/media/sweep/cancel", "POST", {})).status, 200);
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 40));
+    state = (await f.call("/media/sweep")).data;
+    if (!state.running) break;
+  }
+  assert.equal(state.running, false);
+  assert.equal(state.lastResult.canceled, true);
+  assert.equal(state.lastResult.ok, false);
 });

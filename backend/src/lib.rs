@@ -8,6 +8,7 @@ pub mod error;
 pub mod history;
 pub mod matrix;
 pub mod media_jobs;
+pub mod media_sweep;
 pub mod observability;
 pub mod policy;
 pub mod store;

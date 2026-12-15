@@ -90,6 +90,10 @@ pub struct Inner {
     pub history_runtime: Mutex<HashMap<String, policy::RuntimeStatus>>,
     pub history_cancel: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
     history_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub media_sweep_runtime: Mutex<HashMap<String, crate::media_sweep::SweepRuntime>>,
+    pub media_sweep_cancel: Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    pub media_sweep_history: Mutex<HashMap<String, Vec<Value>>>,
+    media_sweep_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 pub type AppState = Arc<Inner>;
 impl Inner {
@@ -152,6 +156,10 @@ impl Inner {
             history_runtime: Mutex::new(HashMap::new()),
             history_cancel: Mutex::new(HashMap::new()),
             history_locks: Mutex::new(HashMap::new()),
+            media_sweep_runtime: Mutex::new(HashMap::new()),
+            media_sweep_cancel: Mutex::new(HashMap::new()),
+            media_sweep_history: Mutex::new(HashMap::new()),
+            media_sweep_locks: Mutex::new(HashMap::new()),
         }))
     }
     pub async fn policy_lock(&self, origin: &str) -> Arc<Mutex<()>> {
@@ -162,6 +170,11 @@ impl Inner {
     }
     pub async fn history_lock(&self, origin: &str) -> Arc<Mutex<()>> {
         let mut locks = self.history_locks.lock().await;
+        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        locks.entry(origin.into()).or_default().clone()
+    }
+    pub async fn media_sweep_lock(&self, origin: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.media_sweep_locks.lock().await;
         locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         locks.entry(origin.into()).or_default().clone()
     }
@@ -404,6 +417,11 @@ pub fn router(state: AppState) -> Router {
             get(crate::media_jobs::list).post(crate::media_jobs::start),
         )
         .route("/api/media/jobs/cancel", post(crate::media_jobs::cancel))
+        .route(
+            "/api/media/sweep",
+            get(crate::media_sweep::status).post(crate::media_sweep::start),
+        )
+        .route("/api/media/sweep/cancel", post(crate::media_sweep::cancel))
         .route("/api/observability", get(crate::observability::read))
         .route(
             "/api/observability/reload",
@@ -788,6 +806,8 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
     let history_mutex = state.history_lock(&origin).await;
     let history_running = history_mutex.try_lock().is_err();
     let history_runtime = state.history_runtime.lock().await.get(&origin).cloned();
+    let (media_sweep_running, media_sweep) =
+        crate::media_sweep::overview_snapshot(&state, &origin).await;
     let sweep_timeout = state.config.limits.sweep_timeout_seconds;
     let payload = store::access(&state.store, false, move |store| {
         let media_policy = store.data.policies.get(&origin);
@@ -834,12 +854,14 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
 
         let active_count = usize::from(policy_running)
             + usize::from(history_running)
+            + usize::from(media_sweep_running)
             + media_running
             + bridge_running;
         Ok(json!({
             "activeCount": active_count,
             "policy": policy,
             "historyPolicy": history_policy,
+            "mediaSweep": media_sweep,
             "mediaJobs": media_jobs,
             "bridgeJobs": bridge_jobs
         }))

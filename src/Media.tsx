@@ -306,190 +306,393 @@ export function MediaPage({
           clearPolicyAuth={() => setPolicyAuth("")}
         />
       ) : (
-        <div className="stack">
-          <Panel
-            title="查找媒体"
-            subtitle="通过 MXC 地址查询元数据或删除本地媒体"
-          >
-            <div className="panel-body">
-              <form
-                className="inline-form"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  setError("");
-                  setMetadata(undefined);
-                  setBusy(true);
-                  try {
-                    setMetadata(await admin("media", params()));
-                  } catch (e) {
-                    setError((e as Error).message);
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                <input
-                  aria-label="MXC 地址"
-                  placeholder="mxc://example.com/media_id"
-                  value={mxc}
-                  onChange={(e) => {
-                    setMxc(e.target.value);
-                    setMetadata(undefined);
-                  }}
-                  required
-                />
-                <Button type="submit" disabled={busy}>
-                  <Search size={16} />
-                  查询
-                </Button>
-                <Button
-                  kind="danger-soft"
-                  disabled={!metadata}
-                  onClick={() =>
-                    operate({
-                      title: "删除本地媒体",
-                      description: mxc,
-                      danger: true,
-                      run: () => admin("deleteMedia", params(), {}, {}, true),
-                      onDone: () => setMetadata(undefined),
-                    })
-                  }
-                >
-                  <Trash2 size={16} />
-                  删除
-                </Button>
-              </form>
-              <ErrorBox error={error} />
-              {metadata && (
-                <>
-                  {metadata.media_type?.startsWith("image/") &&
-                    session?.homeserver && (
-                      <div className="user-room-row">
-                        <Avatar
-                          name={metadata.upload_name || mxc}
-                          mxc={mxc.trim()}
-                          homeserver={session.homeserver}
-                          large
-                        />
-                        <div>
-                          <strong>
-                            {metadata.upload_name || "图片媒体缩略预览"}
-                          </strong>
-                          <code>{mxc.trim()}</code>
-                          <small>
-                            {metadata.media_type} ·{" "}
-                            {bytes(metadata.media_length)}
-                          </small>
-                        </div>
-                      </div>
-                    )}
-                  <JsonView value={metadata} />
-                </>
-              )}
-            </div>
-          </Panel>
-          <Panel
-            title="手动清理"
-            subtitle="操作立即生效，官方 API 不提供删除预览"
-          >
-            <div className="tool-cards">
-              <div>
-                <HardDrive size={24} />
-                <h3>本地媒体</h3>
-                <p>按文件时间与最小大小删除。可保留用户和房间头像。</p>
-                <Button
-                  onClick={() =>
-                    operate({
-                      title: "按条件清理本地媒体",
-                      description:
-                        "截止时间按文件修改时间计算，不是最后访问时间。没有 dry-run，执行后无法撤销。",
-                      danger: true,
-                      fields: [
-                        {
-                          key: "before",
-                          label: "截止时间",
-                          type: "datetime-local",
-                          required: true,
-                        },
-                        {
-                          key: "size",
-                          label: "仅清理大于此大小的文件（MiB）",
-                          type: "number",
-                          value: 0,
-                        },
-                        {
-                          key: "keep_profiles",
-                          label: "保留头像等资料媒体",
-                          type: "checkbox",
-                          value: true,
-                        },
-                      ],
-                      run: (v) => {
-                        const ts = new Date(v.before).getTime();
-                        if (!Number.isFinite(ts))
-                          throw new Error("请选择有效的截止时间");
-                        if (v.size < 0) throw new Error("文件大小不能为负数");
-                        return admin(
-                          "deleteOldMedia",
-                          {},
-                          {
-                            before_ts: ts,
-                            size_gt: Math.round(v.size * 1048576),
-                            keep_profiles: v.keep_profiles,
-                          },
-                          {},
-                          true,
-                        );
-                      },
-                      showResult: true,
-                      onDone: stats.reload,
-                    })
-                  }
-                >
-                  设置清理条件
-                </Button>
-              </div>
-              <div>
-                <Clock3 size={24} />
-                <h3>远程媒体缓存</h3>
-                <p>删除指定时间之前的远程缓存。再次访问时可能重新下载。</p>
-                <Button
-                  onClick={() =>
-                    operate({
-                      title: "清理远程媒体缓存",
-                      danger: true,
-                      fields: [
-                        {
-                          key: "before",
-                          label: "截止时间",
-                          type: "datetime-local",
-                          required: true,
-                        },
-                      ],
-                      run: (v) => {
-                        const ts = new Date(v.before).getTime();
-                        if (!Number.isFinite(ts))
-                          throw new Error("请选择有效的截止时间");
-                        return admin(
-                          "purgeRemote",
-                          {},
-                          { before_ts: ts },
-                          {},
-                          true,
-                        );
-                      },
-                      showResult: true,
-                    })
-                  }
-                >
-                  清理远程缓存
-                </Button>
-              </div>
-            </div>
-          </Panel>
-        </div>
+        <MediaTools
+          operate={operate}
+          session={session}
+          mxc={mxc}
+          setMxc={setMxc}
+          metadata={metadata}
+          setMetadata={setMetadata}
+          error={error}
+          setError={setError}
+          busy={busy}
+          setBusy={setBusy}
+          params={params}
+          onReloadStats={stats.reload}
+        />
       )}
     </>
+  );
+}
+
+function MediaTools({
+  operate,
+  session,
+  mxc,
+  setMxc,
+  metadata,
+  setMetadata,
+  error,
+  setError,
+  busy,
+  setBusy,
+  params,
+  onReloadStats,
+}: {
+  operate: Operate;
+  session?: Session;
+  mxc: string;
+  setMxc: (v: string) => void;
+  metadata?: Data;
+  setMetadata: (v?: Data) => void;
+  error: string;
+  setError: (v: string) => void;
+  busy: boolean;
+  setBusy: (v: boolean) => void;
+  params: () => { server_name: string; media_id: string };
+  onReloadStats: () => void;
+}) {
+  const sweepLoad = useLoad(() => request("/media/sweep"));
+  const [sweep, setSweep] = useState<Data | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [cancelError, setCancelError] = useState("");
+
+  useEffect(() => {
+    if (sweepLoad.data) setSweep(sweepLoad.data);
+  }, [sweepLoad.data]);
+
+  const currentSweep = sweep || sweepLoad.data;
+
+  useEffect(() => {
+    if (!currentSweep?.running) return;
+    let active = true;
+    const poll = setInterval(async () => {
+      try {
+        const fresh = await request("/media/sweep");
+        if (active) {
+          setSweep(fresh);
+          if (!fresh.running) {
+            notifyTasks();
+            notifyAudit();
+            onReloadStats();
+            const last = fresh.lastResult;
+            toast(
+              last?.ok
+                ? `手动后台清理完成：共删除 ${last.deleted ?? 0} 个文件`
+                : last?.canceled
+                  ? "手动媒体清理已停止"
+                  : "手动媒体清理失败，请查看详情",
+              last?.ok ? "success" : "error",
+            );
+          }
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 2500);
+    const clock = setInterval(() => {
+      if (active) setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      active = false;
+      clearInterval(poll);
+      clearInterval(clock);
+    };
+  }, [currentSweep?.running, onReloadStats]);
+
+  const elapsedSec =
+    currentSweep?.running && currentSweep?.runningSince
+      ? Math.max(0, Math.floor((nowMs - currentSweep.runningSince) / 1000))
+      : 0;
+  const lastSweep = currentSweep?.lastResult;
+
+  return (
+    <div className="stack">
+      {currentSweep?.running && (
+        <div className="live-banner" role="status">
+          <LoaderCircle size={16} className="spin" />
+          <div className="live-banner-copy">
+            <strong>
+              手动媒体清理正在后台运行 · 已运行 {elapsedSec} 秒
+            </strong>
+            <span>
+              {currentSweep.stage || "正在后台扫描并清理到期媒体…"}
+              {currentSweep.sweepTimeoutSeconds
+                ? `（超时上限 ${Math.round(currentSweep.sweepTimeoutSeconds / 60)} 分钟）`
+                : ""}
+            </span>
+          </div>
+          <div className="actions">
+            <Button
+              kind="danger-soft"
+              disabled={cancelBusy}
+              onClick={async () => {
+                setCancelBusy(true);
+                setCancelError("");
+                try {
+                  await request("/media/sweep/cancel", "POST", {});
+                  toast("已发出停止手动媒体清理信号", "info");
+                  notifyTasks();
+                  notifyAudit();
+                } catch (e) {
+                  setCancelError((e as Error).message);
+                } finally {
+                  setCancelBusy(false);
+                }
+              }}
+            >
+              <StopCircle size={14} />
+              {cancelBusy ? "正在停止…" : "停止清理"}
+            </Button>
+            <Button kind="text" onClick={() => openActivityDrawer("tasks")}>
+              任务窗口
+            </Button>
+          </div>
+        </div>
+      )}
+      <ErrorBox error={cancelError} />
+      <Panel
+        title="查找媒体"
+        subtitle="通过 MXC 地址查询元数据或删除本地媒体"
+      >
+        <div className="panel-body">
+          <form
+            className="inline-form"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setError("");
+              setMetadata(undefined);
+              setBusy(true);
+              try {
+                setMetadata(await admin("media", params()));
+              } catch (e) {
+                setError((e as Error).message);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            <input
+              aria-label="MXC 地址"
+              placeholder="mxc://example.com/media_id"
+              value={mxc}
+              onChange={(e) => {
+                setMxc(e.target.value);
+                setMetadata(undefined);
+              }}
+              required
+            />
+            <Button type="submit" disabled={busy}>
+              <Search size={16} />
+              查询
+            </Button>
+            <Button
+              kind="danger-soft"
+              disabled={!metadata}
+              onClick={() =>
+                operate({
+                  title: "删除本地媒体",
+                  description: mxc,
+                  danger: true,
+                  run: () => admin("deleteMedia", params(), {}, {}, true),
+                  onDone: () => setMetadata(undefined),
+                })
+              }
+            >
+              <Trash2 size={16} />
+              删除
+            </Button>
+          </form>
+          <ErrorBox error={error} />
+          {metadata && (
+            <>
+              {metadata.media_type?.startsWith("image/") &&
+                session?.homeserver && (
+                  <div className="user-room-row">
+                    <Avatar
+                      name={metadata.upload_name || mxc}
+                      mxc={mxc.trim()}
+                      homeserver={session.homeserver}
+                      large
+                    />
+                    <div>
+                      <strong>
+                        {metadata.upload_name || "图片媒体缩略预览"}
+                      </strong>
+                      <code>{mxc.trim()}</code>
+                      <small>
+                        {metadata.media_type} · {bytes(metadata.media_length)}
+                      </small>
+                    </div>
+                  </div>
+                )}
+              <JsonView value={metadata} />
+            </>
+          )}
+        </div>
+      </Panel>
+      <Panel
+        title="手动清理（后台挂起执行）"
+        subtitle="任务自动转入后台异步执行不阻塞页面，可在任务窗口随时查看进度或停止"
+      >
+        <div className="tool-cards">
+          <div>
+            <HardDrive size={24} />
+            <h3>本地媒体</h3>
+            <p>
+              按对象修改时间与最小大小后台清理本地上传文件（默认保留用户和房间头像）。
+            </p>
+            <Button
+              disabled={Boolean(currentSweep?.running)}
+              onClick={() =>
+                operate({
+                  title: "后台清理本地媒体",
+                  description:
+                    "任务将立即挂起至后台执行，不阻塞前台操作。截止时间按存储对象修改时间（LastModified）计算，没有 dry-run，执行后无法撤销。",
+                  danger: true,
+                  submitLabel: "挂起至后台执行",
+                  fields: [
+                    {
+                      key: "before",
+                      label: "截止时间（清理此时间之前的对象）",
+                      type: "datetime-local",
+                      required: true,
+                    },
+                    {
+                      key: "size",
+                      label: "仅清理大于此大小的文件（MB，0 表示不限）",
+                      type: "number",
+                      value: 0,
+                    },
+                    {
+                      key: "keep_profiles",
+                      label: "保留用户与房间头像等资料媒体",
+                      type: "checkbox",
+                      value: true,
+                    },
+                  ],
+                  run: async (v) => {
+                    const ts = new Date(v.before).getTime();
+                    if (!Number.isFinite(ts))
+                      throw new Error("请选择有效的截止时间");
+                    if (Number(v.size) < 0)
+                      throw new Error("文件大小不能为负数");
+                    const started = await request("/media/sweep", "POST", {
+                      kind: "local",
+                      beforeTs: ts,
+                      sizeGt: Math.round(Number(v.size || 0) * 1048576),
+                      keepProfiles: Boolean(v.keep_profiles),
+                      confirm: true,
+                    });
+                    setSweep(started);
+                    notifyTasks();
+                    notifyAudit();
+                    toast("本地媒体清理已挂起至后台执行", "success");
+                    return started;
+                  },
+                })
+              }
+            >
+              {currentSweep?.running && currentSweep?.kind === "local" ? (
+                <LoaderCircle size={15} className="spin" />
+              ) : null}
+              {currentSweep?.running ? "后台清理中…" : "设置清理条件（后台）"}
+            </Button>
+          </div>
+          <div>
+            <Clock3 size={24} />
+            <h3>远程媒体缓存</h3>
+            <p>
+              后台扫描并清理指定时间之前的联邦远程缓存（R2/S3 对象存储可能需要数分钟）。
+            </p>
+            <Button
+              disabled={Boolean(currentSweep?.running)}
+              onClick={() =>
+                operate({
+                  title: "后台清理远程媒体缓存",
+                  description:
+                    "任务将立即挂起至后台执行（支持最长 60 分钟对象存储扫描），不阻塞前台操作。删除后再次访问时可能从远端重新下载。",
+                  danger: true,
+                  submitLabel: "挂起至后台执行",
+                  fields: [
+                    {
+                      key: "before",
+                      label: "截止时间（清理此时间之前的远程缓存）",
+                      type: "datetime-local",
+                      required: true,
+                    },
+                  ],
+                  run: async (v) => {
+                    const ts = new Date(v.before).getTime();
+                    if (!Number.isFinite(ts))
+                      throw new Error("请选择有效的截止时间");
+                    const started = await request("/media/sweep", "POST", {
+                      kind: "remote",
+                      beforeTs: ts,
+                      confirm: true,
+                    });
+                    setSweep(started);
+                    notifyTasks();
+                    notifyAudit();
+                    toast("远程媒体缓存清理已挂起至后台执行", "success");
+                    return started;
+                  },
+                })
+              }
+            >
+              {currentSweep?.running && currentSweep?.kind === "remote" ? (
+                <LoaderCircle size={15} className="spin" />
+              ) : null}
+              {currentSweep?.running ? "后台清理中…" : "清理远程缓存（后台）"}
+            </Button>
+          </div>
+        </div>
+        {lastSweep && (
+          <div className="panel-body">
+            <div
+              className={`reload-status ${lastSweep.ok ? "ok" : "err"}`}
+              style={{ marginBottom: 0 }}
+            >
+              <div className="reload-status-head">
+                <strong>
+                  最近一次手动
+                  {lastSweep.kind === "local" ? "本地媒体" : "远程缓存"}清理
+                </strong>
+                <div className="inline">
+                  <Badge
+                    tone={
+                      lastSweep.ok
+                        ? "green"
+                        : lastSweep.canceled
+                          ? "amber"
+                          : "red"
+                    }
+                  >
+                    {lastSweep.ok
+                      ? `已删除 ${(lastSweep.deleted ?? 0).toLocaleString()} 个文件`
+                      : lastSweep.canceled
+                        ? "已取消"
+                        : "失败"}
+                  </Badge>
+                  <small className="num">
+                    {fmtDate(lastSweep.at)} · {fmtDuration(lastSweep.durationMs)}
+                  </small>
+                </div>
+              </div>
+              {lastSweep.ok && (lastSweep.deleted ?? 0) === 0 && (
+                <p>
+                  本次匹配到 0 个符合条件的文件。提示：Tuwunel 按存储对象修改时间（LastModified）过滤；若媒体托管在 R2/S3 且在截止时间之后上传或迁移，对象的修改时间会晚于截止时间，且默认跳过用户/房间头像。
+                </p>
+              )}
+              {!lastSweep.ok && lastSweep.error && (
+                <p>{lastSweep.error}</p>
+              )}
+            </div>
+          </div>
+        )}
+      </Panel>
+    </div>
   );
 }
 const POLICY_AUTH_MESSAGES: Record<string, string> = {
@@ -945,7 +1148,12 @@ function PolicyForm({
                   confirm: true,
                 });
                 onUpdate(saved);
-                toast("媒体生命周期策略已保存", "success");
+                toast(
+                  form.enabled
+                    ? "媒体生命周期策略已保存；如需马上运行请点击「立即执行（后台）」"
+                    : "媒体生命周期策略已保存",
+                  "success",
+                );
                 return saved;
               },
               onDone: () => {
@@ -1459,6 +1667,12 @@ function PolicyForm({
                           本地 {value.lastResult.counts.deleteOldMedia ?? 0} 个 ·
                           远程缓存 {value.lastResult.counts.purgeRemote ?? 0} 个
                         </strong>
+                        {value.lastResult.ok &&
+                          value.lastResult.counts.deleteOldMedia === 0 && (
+                            <small className="muted" style={{ display: "block", marginTop: 4 }}>
+                              本地匹配 0 个：按对象修改时间（LastModified）过滤，若对象近期迁移/上传至 R2/S3 或均小于最小阈值则会跳过。
+                            </small>
+                          )}
                         {Array.isArray(value.lastResult.counts.localTiers) &&
                           value.lastResult.counts.localTiers.length > 1 && (
                             <div className="tier-breakdown">

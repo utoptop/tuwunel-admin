@@ -30,6 +30,7 @@ export type TasksOverview = {
   activeCount: number;
   policy: Data;
   historyPolicy?: Data;
+  mediaSweep?: Data;
   mediaJobs: Data[];
   bridgeJobs: Data[];
 };
@@ -155,16 +156,27 @@ export function ActivityDrawer({
   }, [open, onClose, tab, loadAudit]);
 
   useEffect(() => {
-    if (!open || (!overview?.policy?.running && !overview?.historyPolicy?.running))
+    if (
+      !open ||
+      (!overview?.policy?.running &&
+        !overview?.historyPolicy?.running &&
+        !overview?.mediaSweep?.running)
+    )
       return;
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [open, overview?.policy?.running, overview?.historyPolicy?.running]);
+  }, [
+    open,
+    overview?.policy?.running,
+    overview?.historyPolicy?.running,
+    overview?.mediaSweep?.running,
+  ]);
 
   if (!open) return null;
 
   const policy = overview?.policy;
   const historyPolicy = overview?.historyPolicy;
+  const mediaSweep = overview?.mediaSweep;
   const mediaJobs = overview?.mediaJobs || [];
   const bridgeJobs = overview?.bridgeJobs || [];
   const policyElapsed =
@@ -174,6 +186,10 @@ export function ActivityDrawer({
   const historyElapsed =
     historyPolicy?.running && historyPolicy?.runningSince
       ? Math.max(0, Math.floor((nowMs - historyPolicy.runningSince) / 1000))
+      : 0;
+  const sweepElapsed =
+    mediaSweep?.running && mediaSweep?.runningSince
+      ? Math.max(0, Math.floor((nowMs - mediaSweep.runningSince) / 1000))
       : 0;
 
   const filteredAudit = auditEntries
@@ -468,8 +484,10 @@ export function ActivityDrawer({
                       <div className="drawer-task-meta">
                         {historyPolicy.lastResult.ok ? (
                           <span>
-                            清理 {historyPolicy.lastResult.counts?.purgedRooms ?? 0}{" "}
-                            房间 · 跳过{" "}
+                            {historyPolicy.lastResult.counts?.eventsCountKnown
+                              ? `删除 ${historyPolicy.lastResult.counts?.purgedEvents ?? 0} 条消息（${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 房间）`
+                              : `清理 ${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 房间`}{" "}
+                            · 跳过{" "}
                             {historyPolicy.lastResult.counts?.skippedRooms ?? 0} ·
                             耗时 {fmtDuration(historyPolicy.lastResult.durationMs)}
                           </span>
@@ -485,6 +503,107 @@ export function ActivityDrawer({
                   <Loading />
                 )}
               </div>
+
+              {(mediaSweep?.running || mediaSweep?.lastResult) && (
+                <div className="drawer-section">
+                  <div className="drawer-section-head">
+                    <span>
+                      <HardDrive size={14} />
+                      手动媒体清理（后台）
+                    </span>
+                    <button
+                      className="drawer-link"
+                      onClick={() => {
+                        onClose();
+                        navigate("media", "tools");
+                      }}
+                    >
+                      媒体工具
+                      <ArrowRight size={12} />
+                    </button>
+                  </div>
+                  <div
+                    className={`drawer-task-card ${mediaSweep.running ? "running" : mediaSweep.lastResult?.ok === false ? "failed" : ""}`}
+                  >
+                    <div className="drawer-task-top">
+                      <span
+                        className={`job-state-icon ${mediaSweep.running ? "running" : mediaSweep.lastResult?.ok === false ? "partial" : "complete"}`}
+                      >
+                        {mediaSweep.running ? (
+                          <LoaderCircle size={16} className="spin" />
+                        ) : mediaSweep.lastResult?.ok === false ? (
+                          <AlertCircle size={16} />
+                        ) : (
+                          <CheckCircle2 size={16} />
+                        )}
+                      </span>
+                      <div className="drawer-task-info">
+                        <strong>
+                          {mediaSweep.running
+                            ? `手动${mediaSweep.kind === "local" ? "本地媒体" : "远程缓存"}清理运行中`
+                            : `手动${mediaSweep.lastResult?.kind === "local" ? "本地媒体" : "远程缓存"}清理`}
+                        </strong>
+                        <small>
+                          {mediaSweep.running
+                            ? mediaSweep.stage || "正在后台扫描清理…"
+                            : `完成于 ${fmtDate(mediaSweep.lastResult?.at)}`}
+                        </small>
+                      </div>
+                      <Badge
+                        tone={
+                          mediaSweep.running
+                            ? "amber"
+                            : mediaSweep.lastResult?.ok
+                              ? "green"
+                              : "red"
+                        }
+                      >
+                        {mediaSweep.running
+                          ? `${sweepElapsed}s`
+                          : mediaSweep.lastResult?.ok
+                            ? `删除 ${mediaSweep.lastResult.deleted ?? 0}`
+                            : "未完成"}
+                      </Badge>
+                    </div>
+                    {mediaSweep.running && (
+                      <div className="drawer-task-meta drawer-task-actions">
+                        <span>后台异步执行中</span>
+                        <Button
+                          kind="danger-soft"
+                          onClick={async () => {
+                            setActionError("");
+                            try {
+                              await request("/media/sweep/cancel", "POST", {});
+                              toast("已发出停止手动媒体清理信号", "info");
+                              notifyTasks();
+                              notifyAudit();
+                            } catch (e) {
+                              setActionError((e as Error).message);
+                            }
+                          }}
+                        >
+                          <StopCircle size={13} />
+                          停止
+                        </Button>
+                      </div>
+                    )}
+                    {!mediaSweep.running && mediaSweep.lastResult && (
+                      <div className="drawer-task-meta">
+                        {mediaSweep.lastResult.ok ? (
+                          <span>
+                            删除 {mediaSweep.lastResult.deleted ?? 0} 个文件 ·
+                            耗时 {fmtDuration(mediaSweep.lastResult.durationMs)}
+                          </span>
+                        ) : (
+                          <span className="drawer-task-err">
+                            {mediaSweep.lastResult.error || "执行未完成"}
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div className="drawer-section">
                 <div className="drawer-section-head">
@@ -780,13 +899,20 @@ export function FloatingTaskPill({
             0,
             Math.floor((nowMs - overview.historyPolicy.runningSince) / 1000),
           )
-        : null;
+        : overview.mediaSweep?.running && overview.mediaSweep?.runningSince
+          ? Math.max(
+              0,
+              Math.floor((nowMs - overview.mediaSweep.runningSince) / 1000),
+            )
+          : null;
 
   const summary = overview.policy?.running
     ? `${overview.policy.stage || "媒体生命周期后台清理中"}${elapsed !== null ? ` · ${elapsed}s` : ""}`
     : overview.historyPolicy?.running
       ? `${overview.historyPolicy.stage || "消息历史后台清理中"}${elapsed !== null ? ` · ${elapsed}s` : ""}`
-      : `${overview.activeCount} 项后台任务运行中`;
+      : overview.mediaSweep?.running
+        ? `${overview.mediaSweep.stage || "手动媒体后台清理中"}${elapsed !== null ? ` · ${elapsed}s` : ""}`
+        : `${overview.activeCount} 项后台任务运行中`;
 
   return (
     <button

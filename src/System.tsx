@@ -791,8 +791,11 @@ export function TasksPage({
                 </small>
                 {!historyPolicy.running && historyPolicy.lastResult?.ok && (
                   <small className="num">
-                    上次清理：{historyPolicy.lastResult.counts?.purgedRooms ?? 0}{" "}
-                    个房间 · 跳过{" "}
+                    上次清理：
+                    {historyPolicy.lastResult.counts?.eventsCountKnown
+                      ? `删除 ${historyPolicy.lastResult.counts?.purgedEvents ?? 0} 条消息（${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 个房间）`
+                      : `${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 个房间`}
+                    {" · "}跳过{" "}
                     {historyPolicy.lastResult.counts?.skippedRooms ?? 0} 个 · 耗时{" "}
                     {fmtDuration(historyPolicy.lastResult.durationMs)}
                   </small>

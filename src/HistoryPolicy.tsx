@@ -718,10 +718,10 @@ function HistoryPolicyForm({
             接口按时间戳精确清理，同步移除过期消息文本、全文搜索索引与消息关联记录。
           </p>
           <p>
-            <strong>安全保障：</strong>Tuwunel 始终保留所有房间状态事件（创建、成员、权限、端到端加密配置）和前向极值，不会破坏房间结构。对没有过期消息的房间会自动跳过。
+            <strong>安全保障与生效说明：</strong>Tuwunel 始终保留所有房间状态事件（创建、成员、权限、端到端加密配置）和前向极值，不会破坏房间结构。
           </p>
           <p className="muted">
-            仅清理本服务器数据库中的历史副本，不会删除其他联邦服务器上的消息副本；如需释放附件空间，请配合「媒体与存储 → 生命周期」使用。
+            <strong>客户端仍看到旧消息？</strong>Matrix 客户端（Element / Cinny / FluffyChat 等）会在本地缓存历史时间线，服务端清理后需在客户端清除缓存或新设备登录刷新（可在「房间列表 → 查看 → 事件」直接查看 Tuwunel 服务端真实剩余事件）。联邦房间向上翻看历史时，可能触发从远端服务器回填。
           </p>
           <Button
             kind="text"
@@ -775,17 +775,36 @@ function HistoryPolicyForm({
                 </div>
                 {value.lastResult.counts && (
                   <>
-                    <span>房间统计</span>
-                    <strong className="num">
-                      清理 {value.lastResult.counts.purgedRooms ?? 0} · 跳过{" "}
-                      {value.lastResult.counts.skippedRooms ?? 0}
-                      {(value.lastResult.counts.excludedRooms ?? 0) > 0
-                        ? ` · 排除 ${value.lastResult.counts.excludedRooms}`
-                        : ""}
-                      {(value.lastResult.counts.failedRooms ?? 0) > 0
-                        ? ` · 失败 ${value.lastResult.counts.failedRooms}`
-                        : ""}
-                    </strong>
+                    <span>清理统计</span>
+                    <div>
+                      <strong className="num">
+                        {value.lastResult.counts.eventsCountKnown
+                          ? `删除 ${value.lastResult.counts.purgedEvents ?? 0} 条消息（${value.lastResult.counts.purgedRooms ?? 0} 房间）`
+                          : `清理 ${value.lastResult.counts.purgedRooms ?? 0} 房间`}
+                        {" · "}无过期跳过{" "}
+                        {value.lastResult.counts.skippedRooms ?? 0}
+                        {(value.lastResult.counts.excludedRooms ?? 0) > 0
+                          ? ` · 排除 ${value.lastResult.counts.excludedRooms}`
+                          : ""}
+                        {(value.lastResult.counts.failedRooms ?? 0) > 0
+                          ? ` · 失败 ${value.lastResult.counts.failedRooms}`
+                          : ""}
+                      </strong>
+                      {value.lastResult.ok &&
+                        value.lastResult.counts.eventsCountKnown &&
+                        (value.lastResult.counts.purgedEvents ?? 0) === 0 && (
+                          <small className="muted" style={{ display: "block", marginTop: 4 }}>
+                            该截止时间之前实际删除了 0 条聊天消息（可能早于截止时间的仅有房间状态事件，或消息均在保留天数以内）。
+                          </small>
+                        )}
+                      {value.lastResult.ok &&
+                        value.lastResult.counts.eventsCountKnown &&
+                        (value.lastResult.counts.purgedEvents ?? 0) > 0 && (
+                          <small className="muted" style={{ display: "block", marginTop: 4 }}>
+                            服务端数据库已物理清除上述消息；客户端需清除本地缓存或重登以刷新显示，联邦房间翻看历史时可能由远端回填。
+                          </small>
+                        )}
+                    </div>
                   </>
                 )}
                 {value.lastResult.error && (
@@ -819,8 +838,10 @@ function HistoryPolicyForm({
                   <div className="history-meta">
                     {h.ok ? (
                       <span className="num">
-                        清理 {h.counts?.purgedRooms ?? 0} 房间 · 跳过{" "}
-                        {h.counts?.skippedRooms ?? 0}
+                        {h.counts?.eventsCountKnown
+                          ? `删除 ${h.counts?.purgedEvents ?? 0} 条消息（${h.counts?.purgedRooms ?? 0} 房间）`
+                          : `清理 ${h.counts?.purgedRooms ?? 0} 房间`}
+                        {" · "}跳过 {h.counts?.skippedRooms ?? 0}
                         {(h.counts?.excludedRooms ?? 0) > 0
                           ? ` · 排除 ${h.counts.excludedRooms}`
                           : ""}

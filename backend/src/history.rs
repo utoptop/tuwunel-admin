@@ -12,7 +12,10 @@ use axum::http::StatusCode;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::sync::OwnedMutexGuard;
 
 const MAX_EXPLICIT_ROOMS: usize = 500;
@@ -290,6 +293,40 @@ pub fn select_target_rooms(
     }
 }
 
+async fn fetch_purged_event_counts(
+    matrix: &Matrix,
+    token: &str,
+    timeout: Option<u64>,
+) -> HashMap<String, u64> {
+    let mut map = HashMap::new();
+    let Ok(resp) = matrix
+        .request_with_timeout(
+            token,
+            Method::GET,
+            "/_synapse/admin/v1/scheduled_tasks?action_name=purge_history",
+            None,
+            timeout,
+        )
+        .await
+    else {
+        return map;
+    };
+    let Some(tasks) = resp.get("scheduled_tasks").and_then(Value::as_array) else {
+        return map;
+    };
+    for task in tasks {
+        if let Some(id) = task.get("id").and_then(Value::as_str)
+            && let Some(purged) = task
+                .get("result")
+                .and_then(|r| r.get("purged"))
+                .and_then(Value::as_u64)
+        {
+            map.insert(id.to_owned(), purged);
+        }
+    }
+    map
+}
+
 async fn execute(
     state: AppState,
     origin: String,
@@ -302,11 +339,15 @@ async fn execute(
         "totalRooms": 0,
         "processed": 0,
         "purgedRooms": 0,
+        "purgedEvents": 0,
+        "eventsCountKnown": false,
         "skippedRooms": 0,
         "excludedRooms": 0,
         "failedRooms": 0,
     });
     let mut errors: Vec<Value> = Vec::new();
+    let mut room_details: Vec<Value> = Vec::new();
+    let mut completed_purges: Vec<(String, String)> = Vec::new();
     let mut credential_type: &'static str = "none";
     let mut actor_name = policy.owner.clone().unwrap_or_else(|| "scheduler".into());
     state.history_runtime.lock().await.insert(
@@ -353,6 +394,8 @@ async fn execute(
             "totalRooms": total_rooms,
             "processed": 0,
             "purgedRooms": 0,
+            "purgedEvents": 0,
+            "eventsCountKnown": false,
             "skippedRooms": 0,
             "excludedRooms": excluded_rooms,
             "failedRooms": 0,
@@ -393,9 +436,10 @@ async fn execute(
                         counts["purgedRooms"] = json!(purged_rooms);
                         continue;
                     };
+                    let purge_id = purge_id.to_owned();
                     let status_path = format!(
                         "/_synapse/admin/v1/purge_history_status/{}",
-                        encode(purge_id)
+                        encode(&purge_id)
                     );
                     let deadline = tokio::time::Instant::now()
                         + Duration::from_secs(sweep_timeout.unwrap_or(600));
@@ -413,6 +457,7 @@ async fn execute(
                             Ok(st) => match st.get("status").and_then(Value::as_str) {
                                 Some("complete") => {
                                     purged_rooms += 1;
+                                    completed_purges.push((room_id.clone(), purge_id.clone()));
                                     break;
                                 }
                                 Some("failed") => {
@@ -456,6 +501,13 @@ async fn execute(
                 Err(err) if err.status == StatusCode::NOT_FOUND => {
                     // Tuwunel returns 404 M_NOT_FOUND when a room has no events older than cutoff.
                     skipped_rooms += 1;
+                    if room_details.len() < MAX_RECORDED_ERRORS {
+                        room_details.push(json!({
+                            "roomId": room_id,
+                            "status": "no_events",
+                            "purgedEvents": 0,
+                        }));
+                    }
                 }
                 Err(err) if err.status == StatusCode::UNAUTHORIZED => return Err(err),
                 Err(err) => {
@@ -473,6 +525,48 @@ async fn execute(
                 "totalRooms": total_rooms,
                 "processed": processed,
                 "purgedRooms": purged_rooms,
+                "purgedEvents": 0,
+                "eventsCountKnown": false,
+                "skippedRooms": skipped_rooms,
+                "excludedRooms": excluded_rooms,
+                "failedRooms": failed_rooms,
+            });
+        }
+
+        // Reconcile exact deleted event counts from Tuwunel's scheduled_tasks endpoint.
+        if !completed_purges.is_empty() {
+            let task_counts = fetch_purged_event_counts(&matrix, &auth.token, req_timeout).await;
+            let mut purged_events = 0u64;
+            let mut known_any = false;
+            for (room_id, purge_id) in &completed_purges {
+                if let Some(&n) = task_counts.get(purge_id) {
+                    known_any = true;
+                    purged_events = purged_events.saturating_add(n);
+                    if n == 0 {
+                        purged_rooms = purged_rooms.saturating_sub(1);
+                        skipped_rooms += 1;
+                    }
+                    if room_details.len() < MAX_RECORDED_ERRORS {
+                        room_details.push(json!({
+                            "roomId": room_id,
+                            "status": if n > 0 { "purged" } else { "no_events" },
+                            "purgedEvents": n,
+                        }));
+                    }
+                } else if room_details.len() < MAX_RECORDED_ERRORS {
+                    room_details.push(json!({
+                        "roomId": room_id,
+                        "status": "purged",
+                        "purgedEvents": null,
+                    }));
+                }
+            }
+            counts = json!({
+                "totalRooms": total_rooms,
+                "processed": processed,
+                "purgedRooms": purged_rooms,
+                "purgedEvents": purged_events,
+                "eventsCountKnown": known_any,
                 "skippedRooms": skipped_rooms,
                 "excludedRooms": excluded_rooms,
                 "failedRooms": failed_rooms,
@@ -499,6 +593,8 @@ async fn execute(
 
     let failed_rooms = counts["failedRooms"].as_u64().unwrap_or(0);
     let purged_rooms = counts["purgedRooms"].as_u64().unwrap_or(0);
+    let purged_events = counts["purgedEvents"].as_u64().unwrap_or(0);
+    let events_known = counts["eventsCountKnown"].as_bool().unwrap_or(false);
     let skipped_rooms = counts["skippedRooms"].as_u64().unwrap_or(0);
     let excluded_rooms = counts["excludedRooms"].as_u64().unwrap_or(0);
     let ok = result.is_ok() && failed_rooms == 0;
@@ -506,10 +602,17 @@ async fn execute(
 
     let (last_result, audit_detail_text) = match result {
         Ok(()) if failed_rooms == 0 => {
-            let mut parts = vec![
-                format!("清理 {purged_rooms} 个房间"),
-                format!("无过期跳过 {skipped_rooms} 个"),
-            ];
+            let mut parts = if events_known {
+                vec![
+                    format!("删除 {purged_events} 条消息（{purged_rooms} 个房间）"),
+                    format!("无过期消息跳过 {skipped_rooms} 个"),
+                ]
+            } else {
+                vec![
+                    format!("清理 {purged_rooms} 个房间"),
+                    format!("无过期跳过 {skipped_rooms} 个"),
+                ]
+            };
             if excluded_rooms > 0 {
                 parts.push(format!("排除 {excluded_rooms} 个"));
             }
@@ -519,6 +622,7 @@ async fn execute(
                     "ok": true,
                     "canceled": false,
                     "counts": counts,
+                    "roomDetails": room_details,
                     "errors": errors,
                     "durationMs": duration_ms,
                     "credentialType": credential_type,
@@ -536,6 +640,7 @@ async fn execute(
                     "ok": false,
                     "canceled": false,
                     "counts": counts,
+                    "roomDetails": room_details,
                     "errors": errors,
                     "error": msg,
                     "durationMs": duration_ms,
@@ -551,6 +656,7 @@ async fn execute(
                     "ok": false,
                     "canceled": canceled,
                     "counts": counts,
+                    "roomDetails": room_details,
                     "errors": errors,
                     "error": e.message,
                     "durationMs": duration_ms,
