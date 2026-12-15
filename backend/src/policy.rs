@@ -409,6 +409,51 @@ async fn prepare(
     }
     Ok(Some((guard, policy)))
 }
+fn build_step_items(settings: &Settings) -> Vec<Value> {
+    let rules = settings.effective_local_rules();
+    let mut step_items: Vec<Value> = Vec::new();
+    if settings.clean_local {
+        for (idx, rule) in rules.iter().enumerate() {
+            let title = if rule.label.is_empty() {
+                format!(
+                    "本地媒体 · {} · 保留 {} 天",
+                    format_size_bytes(rule.size_gt),
+                    rule.days
+                )
+            } else {
+                format!(
+                    "本地媒体 · {}（{} · 保留 {} 天）",
+                    rule.label,
+                    format_size_bytes(rule.size_gt),
+                    rule.days
+                )
+            };
+            step_items.push(json!({
+                "id": format!("local-{idx}"),
+                "kind": "local",
+                "title": title,
+                "sizeGt": rule.size_gt,
+                "days": rule.days,
+                "status": "pending",
+                "deleted": 0,
+                "durationMs": null,
+                "deletedMedia": [],
+            }));
+        }
+    }
+    if settings.clean_remote {
+        step_items.push(json!({
+            "id": "remote",
+            "kind": "remote",
+            "title": format!("远程媒体缓存 · 保留 {} 天", settings.remote_days),
+            "days": settings.remote_days,
+            "status": "pending",
+            "deleted": 0,
+            "durationMs": null,
+        }));
+    }
+    step_items
+}
 async fn execute(
     state: AppState,
     origin: String,
@@ -419,12 +464,36 @@ async fn execute(
     let mut counts = json!({});
     let (_, initial_cred_type, _) = credential_summary(Some(&policy));
     let mut credential_type = initial_cred_type;
+    let rules = policy.settings.effective_local_rules();
+    let mut step_items = build_step_items(&policy.settings);
+    let total_steps = step_items.len();
+    let mut completed_steps = 0usize;
+    let mut total_deleted = 0u64;
+    let mut deleted_media_samples: Vec<String> = Vec::new();
+
+    let live_snapshot = |completed: usize, total_del: u64, counts: &Value, steps: &[Value]| {
+        let pct = if total_steps == 0 {
+            100
+        } else {
+            ((completed * 100) / total_steps).min(100)
+        };
+        json!({
+            "totalSteps": total_steps,
+            "completedSteps": completed,
+            "percent": pct,
+            "deleteOldMedia": counts.get("deleteOldMedia").cloned().unwrap_or(Value::Null),
+            "purgeRemote": counts.get("purgeRemote").cloned().unwrap_or(Value::Null),
+            "totalDeleted": total_del,
+            "steps": steps,
+        })
+    };
+
     state.policy_runtime.lock().await.insert(
         origin.clone(),
         RuntimeStatus {
             started_at: started,
             stage: "正在校验后台调度凭据…".into(),
-            counts: counts.clone(),
+            counts: live_snapshot(0, 0, &counts, &step_items),
         },
     );
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -434,7 +503,7 @@ async fn execute(
         .await
         .insert(origin.clone(), cancel_tx);
     let mut canceled = false;
-    let rules = policy.settings.effective_local_rules();
+
     let sweep_fut = async {
         // Reapply current address policy for every run, including migrated jobs.
         let matrix = Matrix::new(&state.config, &origin)?;
@@ -442,12 +511,17 @@ async fn execute(
         credential_type = auth.credential_type;
         // Long-running storage sweeps (e.g., S3/R2 remote-cache scans) use a dedicated wide timeout.
         let sweep_timeout = Some(state.config.limits.sweep_timeout_seconds);
+        let mut step_cursor = 0usize;
         if policy.settings.clean_local {
             let mut local_total = 0u64;
             let mut tier_results = Vec::with_capacity(rules.len());
             for (idx, rule) in rules.iter().enumerate() {
                 if idx > 0 {
                     auth.ensure_fresh(&state, &origin).await?;
+                }
+                let step_start = now();
+                if let Some(step) = step_items.get_mut(step_cursor) {
+                    step["status"] = json!("running");
                 }
                 let stage = if rules.len() > 1 {
                     let tag = if rule.label.is_empty() {
@@ -465,7 +539,13 @@ async fn execute(
                 } else {
                     "正在清理本地到期媒体…".to_owned()
                 };
-                set_stage(&state, &origin, &stage, &counts).await;
+                set_stage(
+                    &state,
+                    &origin,
+                    &stage,
+                    &live_snapshot(completed_steps, total_deleted, &counts, &step_items),
+                )
+                .await;
                 let cutoff = started.saturating_sub(rule.days * 86400000);
                 let path = format!(
                     "/_synapse/admin/v1/media/delete?before_ts={cutoff}&size_gt={}&keep_profiles={}",
@@ -479,9 +559,45 @@ async fn execute(
                         Some(&json!({})),
                         sweep_timeout,
                     )
-                    .await?;
+                    .await;
+                let local = match local {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(step) = step_items.get_mut(step_cursor) {
+                            step["status"] = json!("failed");
+                            step["durationMs"] = json!(now().saturating_sub(step_start));
+                            step["error"] = json!(e.message);
+                        }
+                        return Err(e);
+                    }
+                };
                 let deleted = local.get("total").and_then(Value::as_u64).unwrap_or(0);
+                let sample_ids: Vec<String> = local
+                    .get("deleted_media")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .take(30)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for id in &sample_ids {
+                    if deleted_media_samples.len() < 50 {
+                        deleted_media_samples.push(id.clone());
+                    }
+                }
                 local_total = local_total.saturating_add(deleted);
+                total_deleted = total_deleted.saturating_add(deleted);
+                completed_steps += 1;
+                if let Some(step) = step_items.get_mut(step_cursor) {
+                    step["status"] = json!("done");
+                    step["deleted"] = json!(deleted);
+                    step["durationMs"] = json!(now().saturating_sub(step_start));
+                    step["deletedMedia"] = json!(sample_ids);
+                }
+                step_cursor += 1;
                 tier_results.push(json!({
                     "sizeGt": rule.size_gt,
                     "days": rule.days,
@@ -492,14 +608,25 @@ async fn execute(
                 if rules.len() > 1 {
                     counts["localTiers"] = json!(tier_results);
                 }
+                set_stage(
+                    &state,
+                    &origin,
+                    &format!("已完成 {completed_steps}/{total_steps} 步 · 累计清理 {total_deleted} 个文件"),
+                    &live_snapshot(completed_steps, total_deleted, &counts, &step_items),
+                )
+                .await;
             }
         }
         if policy.settings.clean_remote {
+            let step_start = now();
+            if let Some(step) = step_items.get_mut(step_cursor) {
+                step["status"] = json!("running");
+            }
             set_stage(
                 &state,
                 &origin,
                 "正在清理远程媒体缓存（对象存储逐条扫描可能耗时较长）…",
-                &counts,
+                &live_snapshot(completed_steps, total_deleted, &counts, &step_items),
             )
             .await;
             auth.ensure_fresh(&state, &origin).await?;
@@ -512,8 +639,36 @@ async fn execute(
                     Some(&json!({})),
                     sweep_timeout,
                 )
-                .await?;
-            counts["purgeRemote"] = remote.get("deleted").cloned().unwrap_or(json!(0));
+                .await;
+            let remote = match remote {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(step) = step_items.get_mut(step_cursor) {
+                        step["status"] = json!("failed");
+                        step["durationMs"] = json!(now().saturating_sub(step_start));
+                        step["error"] = json!(e.message);
+                    }
+                    return Err(e);
+                }
+            };
+            let deleted = remote.get("deleted").and_then(Value::as_u64).unwrap_or(0);
+            total_deleted = total_deleted.saturating_add(deleted);
+            completed_steps += 1;
+            if let Some(step) = step_items.get_mut(step_cursor) {
+                step["status"] = json!("done");
+                step["deleted"] = json!(deleted);
+                step["durationMs"] = json!(now().saturating_sub(step_start));
+            }
+            counts["purgeRemote"] = json!(deleted);
+            set_stage(
+                &state,
+                &origin,
+                &format!(
+                    "已完成 {completed_steps}/{total_steps} 步 · 累计清理 {total_deleted} 个文件"
+                ),
+                &live_snapshot(completed_steps, total_deleted, &counts, &step_items),
+            )
+            .await;
         }
         Ok(())
     };
@@ -553,7 +708,7 @@ async fn execute(
                 .map(|v| format!("远程缓存 {v} 个"))
                 .unwrap_or_else(|| "远程跳过".into());
             let detail = format!(
-                "{local_n} · {remote_n} · 耗时 {:.1}s",
+                "共清理 {total_deleted} 个（{local_n} · {remote_n}）· 耗时 {:.1}s",
                 duration_ms as f64 / 1000.0
             );
             (
@@ -561,6 +716,9 @@ async fn execute(
                     "ok": true,
                     "canceled": false,
                     "counts": counts,
+                    "totalDeleted": total_deleted,
+                    "steps": step_items,
+                    "deletedMedia": deleted_media_samples,
                     "durationMs": duration_ms,
                     "credentialType": credential_type
                 }),
@@ -589,6 +747,9 @@ async fn execute(
                     "ok": false,
                     "canceled": canceled,
                     "counts": counts,
+                    "totalDeleted": total_deleted,
+                    "steps": step_items,
+                    "deletedMedia": deleted_media_samples,
                     "error": error_msg,
                     "durationMs": duration_ms,
                     "credentialType": credential_type
@@ -652,10 +813,17 @@ pub async fn spawn(state: AppState, origin: String, force: bool) -> Result<Value
     let Some((guard, policy)) = prepare(&state, &origin, force).await? else {
         return Ok(Value::Null);
     };
+    let initial_steps = build_step_items(&policy.settings);
     let runtime = RuntimeStatus {
         started_at: now(),
         stage: "已挂起至后台，正在启动清理任务…".into(),
-        counts: json!({}),
+        counts: json!({
+            "totalSteps": initial_steps.len(),
+            "completedSteps": 0,
+            "percent": 0,
+            "totalDeleted": 0,
+            "steps": initial_steps,
+        }),
     };
     state
         .policy_runtime

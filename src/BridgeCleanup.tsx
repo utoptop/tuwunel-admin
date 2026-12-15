@@ -201,10 +201,18 @@ export function BridgeJobs({
           const completed = job.results.filter(
             (r: Data) => r.status === "complete",
           );
+          const totalMediaDeleted = job.results.reduce(
+            (n: number, r: Data) => n + (r.mediaDeleted || 0),
+            0,
+          );
           const retry = job.targets.filter(
             (id: string) => !completed.some((r: Data) => r.user_id === id),
           );
           const running = job.status === "running";
+          const pct =
+            job.total > 0
+              ? Math.min(100, Math.round((job.processed * 100) / job.total))
+              : 100;
           return (
             <details
               key={job.id}
@@ -224,9 +232,13 @@ export function BridgeJobs({
                 <div>
                   <strong>
                     {job.processed} / {job.total} 个桥接账号已处理
+                    {totalMediaDeleted > 0
+                      ? ` · 删除 ${totalMediaDeleted.toLocaleString()} 个媒体`
+                      : ""}
                   </strong>
                   <small>
-                    {fmtDate(job.created)} · 已核实擦除 {completed.length} 个
+                    进度 {pct}% · 已核实擦除 {completed.length} 个 ·{" "}
+                    {fmtDate(job.created)}
                   </small>
                 </div>
                 <Badge
@@ -239,7 +251,7 @@ export function BridgeJobs({
                   }
                 >
                   {{
-                    running: "清理中",
+                    running: `清理中 ${pct}%`,
                     complete: "已完成",
                     partial: "部分失败",
                     interrupted: "已中断",
@@ -247,6 +259,15 @@ export function BridgeJobs({
                   }[job.status as string] || job.status}
                 </Badge>
               </summary>
+              <div className="job-progress-wrap">
+                <div className="progress-track">
+                  <div
+                    className={`progress-fill ${running ? "running" : job.status === "complete" ? "ok" : "err"}`}
+                    style={{ width: `${running ? Math.max(pct, 6) : pct}%` }}
+                  />
+                </div>
+                <span className="progress-pct num">{pct}%</span>
+              </div>
               {job.message && <p className="notice">{job.message}</p>}
               {running && (
                 <div className="job-actions">

@@ -52,16 +52,37 @@ async function fake(t) {
       return send({ name: "@admin:test", admin: isAdmin });
     if (url.pathname.endsWith("/media/delete")) {
       const gt = Number(url.searchParams.get("size_gt") || 0);
+      const total =
+        gt >= 300 * 1024 * 1024
+          ? 2
+          : gt >= 50 * 1024 * 1024
+            ? 5
+            : gt === 0
+              ? 11
+              : 3;
+      const prefix =
+        gt >= 300 * 1024 * 1024
+          ? "mid-large"
+          : gt >= 50 * 1024 * 1024
+            ? "mid-mid"
+            : "mid-std";
       return send({
-        total:
-          gt >= 300 * 1024 * 1024
-            ? 2
-            : gt >= 50 * 1024 * 1024
-              ? 5
-              : gt === 0
-                ? 11
-                : 3,
+        total,
+        deleted_media: [`${prefix}-1`, `${prefix}-2`],
       });
+    }
+    const singleRoomMatch = decodeURIComponent(url.pathname).match(
+      /^\/_synapse\/admin\/v1\/rooms\/([^/]+)$/,
+    );
+    if (singleRoomMatch && req.method === "GET") {
+      if (singleRoomMatch[1] === "!yB1w4A_V12RoomNoColon") {
+        return send({
+          room_id: "!yB1w4A_V12RoomNoColon",
+          name: "V12 Room",
+          version: "12",
+        });
+      }
+      return send({ room_id: singleRoomMatch[1], name: "Alpha" });
     }
     if (url.pathname === "/_synapse/admin/v1/rooms") {
       const from = Number(url.searchParams.get("from") || 0);
@@ -723,7 +744,11 @@ test("tiered local media lifecycle sorts descending, rejects conflicts, and runs
   assert.equal(ran.status, 200, JSON.stringify(ran.data));
   assert.equal(ran.data.lastResult.ok, true);
   assert.equal(ran.data.lastResult.counts.deleteOldMedia, 2 + 5 + 11);
+  assert.equal(ran.data.lastResult.totalDeleted, 18);
   assert.equal(ran.data.lastResult.counts.localTiers.length, 3);
+  assert.equal(ran.data.lastResult.steps.length, 3);
+  assert.ok(ran.data.lastResult.steps.every((s) => s.status === "done"));
+  assert.ok(ran.data.lastResult.deletedMedia.includes("mid-large-1"));
   const mediaCalls = f.upstream.calls.filter((c) =>
     c.path.endsWith("/media/delete"),
   );
@@ -797,11 +822,19 @@ test("message history retention supports exclude/include room scopes, skips 404 
   // !alpha:test had result.purged=0 -> reclassified to skipped; !empty:test returned 404 -> skipped;
   // !yB1w4A_V12RoomNoColon had result.purged=14 -> 1 purged room, 14 purged events!
   assert.equal(runExc.data.lastResult.counts.eventsCountKnown, true);
+  assert.equal(runExc.data.lastResult.counts.percent, 100);
   assert.equal(runExc.data.lastResult.counts.purgedRooms, 1);
   assert.equal(runExc.data.lastResult.counts.purgedEvents, 14);
   assert.equal(runExc.data.lastResult.counts.skippedRooms, 2);
   assert.equal(runExc.data.lastResult.counts.excludedRooms, 1);
   assert.equal(runExc.data.lastResult.counts.failedRooms, 0);
+  assert.equal(runExc.data.lastResult.roomDetails.length, 3);
+  const v12Detail = runExc.data.lastResult.roomDetails.find(
+    (d) => d.roomId === "!yB1w4A_V12RoomNoColon",
+  );
+  assert.equal(v12Detail.roomName, "V12 Room");
+  assert.equal(v12Detail.status, "purged");
+  assert.equal(v12Detail.purgedEvents, 14);
   const purgeCalls = f.upstream.calls.filter((c) =>
     c.path.startsWith("/_synapse/admin/v1/purge_history/"),
   );
@@ -834,6 +867,9 @@ test("message history retention supports exclude/include room scopes, skips 404 
   assert.equal(runInc.status, 200);
   assert.equal(runInc.data.lastResult.ok, true);
   assert.equal(runInc.data.lastResult.counts.purgedRooms, 1);
+  assert.equal(runInc.data.lastResult.counts.purgedEvents, 14);
+  assert.equal(runInc.data.lastResult.counts.percent, 100);
+  assert.equal(runInc.data.lastResult.roomDetails[0].roomName, "V12 Room");
   assert.ok(
     !f.upstream.calls.some((c) => c.path === "/_synapse/admin/v1/rooms"),
   );
@@ -894,6 +930,7 @@ test("manual media tools sweep runs asynchronously in background, supports cance
   assert.equal(state.lastResult.ok, true);
   assert.equal(state.lastResult.kind, "local");
   assert.equal(state.lastResult.deleted, 5);
+  assert.ok(state.lastResult.deletedMedia.includes("mid-mid-1"));
 
   // Slow remote media cache background sweep can be cancelled mid-flight and appears in overview.
   f.upstream.setSlowRemoteMs(4000);

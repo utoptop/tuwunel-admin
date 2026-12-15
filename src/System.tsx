@@ -470,13 +470,23 @@ export function TasksPage({
   }, [upstream.data]);
 
   useEffect(() => {
-    if (!overview?.policy?.running && !overview?.historyPolicy?.running) return;
+    if (
+      !overview?.policy?.running &&
+      !overview?.historyPolicy?.running &&
+      !overview?.mediaSweep?.running
+    )
+      return;
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [overview?.policy?.running, overview?.historyPolicy?.running]);
+  }, [
+    overview?.policy?.running,
+    overview?.historyPolicy?.running,
+    overview?.mediaSweep?.running,
+  ]);
 
   const policy = overview?.policy;
   const historyPolicy = overview?.historyPolicy;
+  const mediaSweep = overview?.mediaSweep;
   const mediaJobs = overview?.mediaJobs || [];
   const bridgeJobs = overview?.bridgeJobs || [];
   const scheduled = upstream.data?.scheduled_tasks || [];
@@ -487,6 +497,10 @@ export function TasksPage({
   const historyElapsedSec =
     historyPolicy?.running && historyPolicy?.runningSince
       ? Math.max(0, Math.floor((nowMs - historyPolicy.runningSince) / 1000))
+      : 0;
+  const sweepElapsedSec =
+    mediaSweep?.running && mediaSweep?.runningSince
+      ? Math.max(0, Math.floor((nowMs - mediaSweep.runningSince) / 1000))
       : 0;
 
   return (
@@ -658,14 +672,45 @@ export function TasksPage({
                 </div>
                 <small>
                   {policy.running
-                    ? `${policy.stage || "执行中…"}${policy.liveCounts?.deleteOldMedia !== undefined ? ` · 已清理本地媒体 ${policy.liveCounts.deleteOldMedia} 个` : ""}`
+                    ? `${policy.stage || "执行中…"}${typeof policy.liveCounts?.totalDeleted === "number" ? ` · 累计已清理 ${policy.liveCounts.totalDeleted.toLocaleString()} 个文件` : ""}`
                     : `上次执行：${fmtDate(policy.lastRun)} · 下次计划：${policy.enabled ? fmtDate(policy.nextRun) : "未启用"}`}
                 </small>
+                {policy.running && (() => {
+                  const lc = policy.liveCounts;
+                  const totalSteps = Number(lc?.totalSteps || 0);
+                  const completedSteps = Number(lc?.completedSteps || 0);
+                  const pct =
+                    typeof lc?.percent === "number"
+                      ? lc.percent
+                      : totalSteps > 0
+                        ? Math.min(100, Math.round((completedSteps * 100) / totalSteps))
+                        : 0;
+                  const indet = totalSteps <= 1 && completedSteps === 0;
+                  return (
+                    <div className="progress-bar-row" style={{ marginTop: 8 }}>
+                      <div className="progress-track">
+                        <div
+                          className={`progress-fill ${indet ? "indeterminate" : "running"}`}
+                          style={{ width: `${indet ? 38 : Math.max(pct, 8)}%` }}
+                        />
+                      </div>
+                      <span className="progress-pct num">
+                        {indet ? "扫描中" : `${pct}%`}
+                      </span>
+                    </div>
+                  );
+                })()}
                 {!policy.running && policy.lastResult?.ok && (
                   <small className="num">
-                    上次清理：本地 {policy.lastResult.counts?.deleteOldMedia ?? 0}{" "}
-                    个 · 远程缓存 {policy.lastResult.counts?.purgeRemote ?? 0}{" "}
-                    个 · 耗时 {fmtDuration(policy.lastResult.durationMs)}
+                    上次最终清理：共{" "}
+                    {(
+                      policy.lastResult.totalDeleted ??
+                      Number(policy.lastResult.counts?.deleteOldMedia || 0) +
+                        Number(policy.lastResult.counts?.purgeRemote || 0)
+                    ).toLocaleString()}{" "}
+                    个（本地 {policy.lastResult.counts?.deleteOldMedia ?? 0}{" "}
+                    · 远程缓存 {policy.lastResult.counts?.purgeRemote ?? 0}）·
+                    耗时 {fmtDuration(policy.lastResult.durationMs)}
                   </small>
                 )}
                 {!policy.running && policy.lastResult?.error && (
@@ -786,14 +831,38 @@ export function TasksPage({
                 </div>
                 <small>
                   {historyPolicy.running
-                    ? `${historyPolicy.stage || "执行中…"}${historyPolicy.liveCounts?.totalRooms ? ` · 已处理 ${historyPolicy.liveCounts.processed ?? 0}/${historyPolicy.liveCounts.totalRooms}` : ""}`
+                    ? `${historyPolicy.stage || "执行中…"}${historyPolicy.liveCounts?.totalRooms ? ` · 已处理 ${historyPolicy.liveCounts.processed ?? 0}/${historyPolicy.liveCounts.totalRooms} 房间 · 已删 ${(historyPolicy.liveCounts.purgedEvents ?? 0).toLocaleString()} 条消息` : ""}`
                     : `上次执行：${fmtDate(historyPolicy.lastRun)} · 下次计划：${historyPolicy.enabled ? fmtDate(historyPolicy.nextRun) : "未启用"}`}
                 </small>
+                {historyPolicy.running && (() => {
+                  const lc = historyPolicy.liveCounts;
+                  const total = Number(lc?.totalRooms || 0);
+                  const processed = Number(lc?.processed || 0);
+                  const pct =
+                    typeof lc?.percent === "number"
+                      ? lc.percent
+                      : total > 0
+                        ? Math.min(100, Math.round((processed * 100) / total))
+                        : 0;
+                  return (
+                    <div className="progress-bar-row" style={{ marginTop: 8 }}>
+                      <div className="progress-track">
+                        <div
+                          className={`progress-fill ${total > 0 ? "running" : "indeterminate"}`}
+                          style={{ width: `${total > 0 ? pct : 38}%` }}
+                        />
+                      </div>
+                      <span className="progress-pct num">
+                        {total > 0 ? `${pct}%` : "扫描中"}
+                      </span>
+                    </div>
+                  );
+                })()}
                 {!historyPolicy.running && historyPolicy.lastResult?.ok && (
                   <small className="num">
-                    上次清理：
+                    上次最终清理：
                     {historyPolicy.lastResult.counts?.eventsCountKnown
-                      ? `删除 ${historyPolicy.lastResult.counts?.purgedEvents ?? 0} 条消息（${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 个房间）`
+                      ? `删除 ${(historyPolicy.lastResult.counts?.purgedEvents ?? 0).toLocaleString()} 条消息（${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 个房间）`
                       : `${historyPolicy.lastResult.counts?.purgedRooms ?? 0} 个房间`}
                     {" · "}跳过{" "}
                     {historyPolicy.lastResult.counts?.skippedRooms ?? 0} 个 · 耗时{" "}
@@ -808,6 +877,99 @@ export function TasksPage({
           )}
         </div>
       </Panel>
+
+      {(mediaSweep?.running || mediaSweep?.lastResult) && (
+        <Panel
+          title="手动媒体清理（后台）"
+          subtitle="来自「媒体与存储 → 媒体工具」触发的异步本地/远程清理任务"
+          action={
+            <div className="actions">
+              {mediaSweep.running && (
+                <Button
+                  kind="danger-soft"
+                  onClick={async () => {
+                    setActionError("");
+                    try {
+                      await request("/media/sweep/cancel", "POST", {});
+                      toast("已发出停止手动媒体清理信号", "info");
+                      notifyTasks();
+                      notifyAudit();
+                      onReloadOverview();
+                    } catch (e) {
+                      setActionError((e as Error).message);
+                    }
+                  }}
+                >
+                  <StopCircle size={14} />
+                  停止清理
+                </Button>
+              )}
+              <Button kind="text" onClick={() => navigate("media", "tools")}>
+                媒体工具
+                <ArrowRight size={14} />
+              </Button>
+            </div>
+          }
+        >
+          <div className="panel-body">
+            <div className="task-policy-row">
+              <span
+                className={`job-state-icon ${mediaSweep.running ? "running" : mediaSweep.lastResult?.ok === false ? "partial" : "complete"}`}
+              >
+                {mediaSweep.running ? (
+                  <LoaderCircle size={18} className="spin" />
+                ) : mediaSweep.lastResult?.ok === false ? (
+                  <AlertCircle size={18} />
+                ) : (
+                  <HardDrive size={18} />
+                )}
+              </span>
+              <div className="task-policy-copy">
+                <div className="inline">
+                  <strong>
+                    {mediaSweep.running
+                      ? `正在后台清理${mediaSweep.kind === "local" ? "本地媒体" : "远程媒体缓存"}`
+                      : `最近一次手动${mediaSweep.lastResult?.kind === "local" ? "本地媒体" : "远程缓存"}清理`}
+                  </strong>
+                  <Badge
+                    tone={
+                      mediaSweep.running
+                        ? "amber"
+                        : mediaSweep.lastResult?.ok
+                          ? "green"
+                          : "red"
+                    }
+                  >
+                    {mediaSweep.running
+                      ? `已运行 ${sweepElapsedSec}s`
+                      : mediaSweep.lastResult?.ok
+                        ? `删除 ${(mediaSweep.lastResult.deleted ?? 0).toLocaleString()} 个文件`
+                        : mediaSweep.lastResult?.canceled
+                          ? "已取消"
+                          : "失败"}
+                  </Badge>
+                </div>
+                <small>
+                  {mediaSweep.running
+                    ? mediaSweep.stage || "后台异步扫描清理中…"
+                    : `执行于 ${fmtDate(mediaSweep.lastResult?.at)} · 耗时 ${fmtDuration(mediaSweep.lastResult?.durationMs)}`}
+                </small>
+                {mediaSweep.running && (
+                  <div className="progress-bar-row" style={{ marginTop: 8 }}>
+                    <div className="progress-track">
+                      <div className="progress-fill indeterminate" />
+                    </div>
+                    <span className="progress-pct num">扫描中</span>
+                  </div>
+                )}
+                {!mediaSweep.running && mediaSweep.lastResult?.error && (
+                  <ErrorBox error={mediaSweep.lastResult.error} />
+                )}
+              </div>
+            </div>
+          </div>
+        </Panel>
+      )}
 
       <div className="tasks-two-col">
         <Panel
@@ -876,12 +1038,28 @@ export function TasksPage({
                         }
                       </Badge>
                     </summary>
+                    <div className="job-progress-wrap">
+                      <div className="progress-track">
+                        <div
+                          className={`progress-fill ${running ? "running" : j.status === "complete" ? "ok" : "err"}`}
+                          style={{
+                            width: `${running ? Math.max(8, j.users?.length ? Math.round((done * 100) / j.users.length) : 8) : j.users?.length ? Math.round((done * 100) / j.users.length) : 100}%`,
+                          }}
+                        />
+                      </div>
+                      <span className="progress-pct num">
+                        {j.users?.length
+                          ? Math.round((done * 100) / j.users.length)
+                          : 100}
+                        %
+                      </span>
+                    </div>
                     <div className="job-results">
                       {(j.users || []).map((u: Data) => (
-                        <div className="job-row" key={u.userId}>
+                        <div className={`job-row ${u.status || ""}`} key={u.userId}>
                           <code>{u.userId}</code>
                           <span className="job-row-meta">
-                            已删 {u.deleted}
+                            已删 {(u.deleted ?? 0).toLocaleString()}
                             {u.preserved > 0 ? ` · 保留头像 ${u.preserved}` : ""}
                           </span>
                           {u.error && <ErrorBox error={u.error} />}
@@ -979,6 +1157,20 @@ export function TasksPage({
                         }
                       </Badge>
                     </summary>
+                    <div className="job-progress-wrap">
+                      <div className="progress-track">
+                        <div
+                          className={`progress-fill ${running ? "running" : j.status === "complete" ? "ok" : "err"}`}
+                          style={{
+                            width: `${running ? Math.max(8, j.total ? Math.round((j.processed * 100) / j.total) : 8) : j.total ? Math.round((j.processed * 100) / j.total) : 100}%`,
+                          }}
+                        />
+                      </div>
+                      <span className="progress-pct num">
+                        {j.total ? Math.round((j.processed * 100) / j.total) : 100}
+                        %
+                      </span>
+                    </div>
                     <div className="job-results">
                       {(j.results || []).map((r: Data) => (
                         <div className="job-row" key={r.user_id}>

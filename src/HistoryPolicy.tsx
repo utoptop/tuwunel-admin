@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
 import {
+  AlertCircle,
   Check,
+  CheckCircle2,
   KeyRound,
   LoaderCircle,
   MessageSquareOff,
+  MinusCircle,
   Play,
   Plus,
   Save,
@@ -102,20 +105,23 @@ export function HistoryPolicyPanel({
           if (!fresh.running) {
             notifyTasks();
             notifyAudit();
+            const last = fresh.lastResult;
             toast(
-              fresh.lastResult?.ok
-                ? "消息历史保留清理已完成"
-                : fresh.lastResult?.canceled
+              last?.ok
+                ? last.counts?.eventsCountKnown
+                  ? `消息历史清理完成：共删除 ${(last.counts.purgedEvents ?? 0).toLocaleString()} 条消息（${last.counts.purgedRooms ?? 0} 个房间）`
+                  : `消息历史清理完成：处理 ${last.counts?.processed ?? 0} 个房间`
+                : last?.canceled
                   ? "消息历史清理已停止"
                   : "消息历史清理未全部完成，请查看详情",
-              fresh.lastResult?.ok ? "success" : "error",
+              last?.ok ? "success" : "error",
             );
           }
         }
       } catch {
         // Ignore transient poll errors while task runs in background
       }
-    }, 2500);
+    }, 1500);
     const clockTimer = setInterval(() => {
       if (active) setNowMs(Date.now());
     }, 1000);
@@ -130,49 +136,167 @@ export function HistoryPolicyPanel({
     current?.running && current?.runningSince
       ? Math.max(0, Math.floor((nowMs - current.runningSince) / 1000))
       : 0;
+  const liveCounts = current?.liveCounts;
+  const liveTotal = Number(liveCounts?.totalRooms || 0);
+  const liveProcessed = Number(liveCounts?.processed || 0);
+  const livePercent =
+    typeof liveCounts?.percent === "number"
+      ? liveCounts.percent
+      : liveTotal > 0
+        ? Math.min(100, Math.round((liveProcessed * 100) / liveTotal))
+        : 0;
+  const liveItems: Data[] = Array.isArray(liveCounts?.items)
+    ? liveCounts.items
+    : [];
 
   return (
     <>
       {current?.running && (
-        <div className="live-banner" role="status">
-          <LoaderCircle size={16} className="spin" />
-          <div className="live-banner-copy">
-            <strong>
-              消息历史保留清理正在后台运行 · 已运行 {elapsedSeconds} 秒
-            </strong>
-            <span>
-              {current.stage || "正在扫描并清理过期消息…"}
-              {current.liveCounts?.totalRooms > 0
-                ? `（已处理 ${current.liveCounts.processed ?? 0}/${current.liveCounts.totalRooms} · 清理 ${current.liveCounts.purgedRooms ?? 0} · 跳过 ${current.liveCounts.skippedRooms ?? 0}）`
-                : ""}
+        <div className="progress-card" role="status">
+          <div className="progress-card-head">
+            <div className="progress-card-title">
+              <LoaderCircle size={18} className="spin" />
+              <div>
+                <strong>
+                  消息历史保留清理正在后台运行
+                  <Badge tone="amber">已运行 {elapsedSeconds} 秒</Badge>
+                  {liveTotal > 0 && (
+                    <Badge tone="indigo">{livePercent}%</Badge>
+                  )}
+                </strong>
+                <span>{current.stage || "正在扫描并清理过期消息…"}</span>
+              </div>
+            </div>
+            <div className="actions">
+              <Button
+                kind="danger-soft"
+                disabled={cancelBusy}
+                onClick={async () => {
+                  setCancelBusy(true);
+                  setCancelError("");
+                  try {
+                    await request("/history-policy/cancel", "POST", {});
+                    toast("已发出停止消息历史清理信号", "info");
+                    notifyTasks();
+                    notifyAudit();
+                  } catch (e) {
+                    setCancelError((e as Error).message);
+                  } finally {
+                    setCancelBusy(false);
+                  }
+                }}
+              >
+                <StopCircle size={14} />
+                {cancelBusy ? "正在停止…" : "停止清理"}
+              </Button>
+              <Button kind="text" onClick={() => openActivityDrawer("tasks")}>
+                任务窗口
+              </Button>
+            </div>
+          </div>
+
+          <div className="progress-bar-row">
+            <div className="progress-track">
+              <div
+                className={`progress-fill ${liveTotal > 0 ? "running" : "indeterminate"}`}
+                style={{ width: `${liveTotal > 0 ? livePercent : 38}%` }}
+              />
+            </div>
+            <span className="progress-pct num">
+              {liveTotal > 0 ? `${livePercent}%` : "扫描中"}
             </span>
           </div>
-          <div className="actions">
-            <Button
-              kind="danger-soft"
-              disabled={cancelBusy}
-              onClick={async () => {
-                setCancelBusy(true);
-                setCancelError("");
-                try {
-                  await request("/history-policy/cancel", "POST", {});
-                  toast("已发出停止消息历史清理信号", "info");
-                  notifyTasks();
-                  notifyAudit();
-                } catch (e) {
-                  setCancelError((e as Error).message);
-                } finally {
-                  setCancelBusy(false);
-                }
-              }}
-            >
-              <StopCircle size={14} />
-              {cancelBusy ? "正在停止…" : "停止清理"}
-            </Button>
-            <Button kind="text" onClick={() => openActivityDrawer("tasks")}>
-              任务窗口
-            </Button>
+
+          <div className="progress-stats">
+            <span className="progress-stat-chip">
+              <span>房间进度</span>
+              <strong>
+                {liveProcessed} / {liveTotal || "…"}
+              </strong>
+            </span>
+            <span className="progress-stat-chip accent">
+              <span>累计删除消息</span>
+              <strong>
+                {(liveCounts?.purgedEvents ?? 0).toLocaleString()} 条
+              </strong>
+            </span>
+            <span className="progress-stat-chip ok">
+              <span>已清理房间</span>
+              <strong>{liveCounts?.purgedRooms ?? 0}</strong>
+            </span>
+            <span className="progress-stat-chip">
+              <span>无过期跳过</span>
+              <strong>{liveCounts?.skippedRooms ?? 0}</strong>
+            </span>
+            {(liveCounts?.excludedRooms ?? 0) > 0 && (
+              <span className="progress-stat-chip">
+                <span>已排除</span>
+                <strong>{liveCounts.excludedRooms}</strong>
+              </span>
+            )}
+            {(liveCounts?.failedRooms ?? 0) > 0 && (
+              <span className="progress-stat-chip err">
+                <span>失败</span>
+                <strong>{liveCounts.failedRooms}</strong>
+              </span>
+            )}
           </div>
+
+          {liveItems.length > 0 && (
+            <div className="live-items-wrap">
+              <div className="live-items-head">
+                <strong>实时清理条目</strong>
+                <span className="num">最近 {liveItems.length} 个房间</span>
+              </div>
+              <div className="live-items-list">
+                {liveItems.map((item, idx) => (
+                  <div
+                    className={`live-item-row ${item.status || ""}`}
+                    key={`${item.roomId}-${idx}`}
+                  >
+                    <span className="live-item-icon">
+                      {item.status === "running" ? (
+                        <LoaderCircle size={14} className="spin" />
+                      ) : item.status === "purged" ? (
+                        <CheckCircle2 size={14} />
+                      ) : item.status === "failed" ? (
+                        <AlertCircle size={14} />
+                      ) : (
+                        <MinusCircle size={14} />
+                      )}
+                    </span>
+                    <div className="live-item-main">
+                      <strong title={item.roomName || item.roomId}>
+                        {item.roomName || "未命名房间"}
+                      </strong>
+                      <code title={item.roomId}>{item.roomId}</code>
+                      {item.error && (
+                        <span className="live-item-err">{item.error}</span>
+                      )}
+                    </div>
+                    <div className="live-item-meta">
+                      {item.status === "running" ? (
+                        <Badge tone="amber">清理中…</Badge>
+                      ) : item.status === "failed" ? (
+                        <Badge tone="red">失败</Badge>
+                      ) : item.status === "purged" ? (
+                        <Badge tone="green">
+                          {typeof item.purgedEvents === "number"
+                            ? `删除 ${item.purgedEvents.toLocaleString()} 条`
+                            : "已清理"}
+                        </Badge>
+                      ) : (
+                        <Badge>0 条 · 无过期</Badge>
+                      )}
+                      {typeof item.durationMs === "number" && (
+                        <span>{fmtDuration(item.durationMs)}</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
       <ErrorBox error={result.error || cancelError} />
@@ -750,66 +874,162 @@ function HistoryPolicyForm({
             </strong>
             {value.lastResult && (
               <>
-                <span>最近结果</span>
-                <div className="inline">
-                  <Badge
-                    tone={
-                      value.lastResult.ok
-                        ? "green"
-                        : value.lastResult.canceled
-                          ? "amber"
-                          : "red"
-                    }
-                  >
-                    {value.lastResult.ok
-                      ? "成功"
-                      : value.lastResult.canceled
-                        ? "已取消"
-                        : "部分失败 / 异常"}
-                  </Badge>
-                  {typeof value.lastResult.durationMs === "number" && (
-                    <small className="muted num">
-                      耗时 {fmtDuration(value.lastResult.durationMs)}
-                    </small>
-                  )}
-                </div>
-                {value.lastResult.counts && (
-                  <>
-                    <span>清理统计</span>
-                    <div>
-                      <strong className="num">
-                        {value.lastResult.counts.eventsCountKnown
-                          ? `删除 ${value.lastResult.counts.purgedEvents ?? 0} 条消息（${value.lastResult.counts.purgedRooms ?? 0} 房间）`
-                          : `清理 ${value.lastResult.counts.purgedRooms ?? 0} 房间`}
-                        {" · "}无过期跳过{" "}
-                        {value.lastResult.counts.skippedRooms ?? 0}
-                        {(value.lastResult.counts.excludedRooms ?? 0) > 0
-                          ? ` · 排除 ${value.lastResult.counts.excludedRooms}`
-                          : ""}
-                        {(value.lastResult.counts.failedRooms ?? 0) > 0
-                          ? ` · 失败 ${value.lastResult.counts.failedRooms}`
-                          : ""}
+                <div
+                  className={`final-summary-card ${value.lastResult.ok ? "ok" : "err"}`}
+                >
+                  <div className="final-summary-top">
+                    <div className="final-summary-hero">
+                      <strong>
+                        {value.lastResult.counts?.eventsCountKnown
+                          ? `${(value.lastResult.counts.purgedEvents ?? 0).toLocaleString()} 条`
+                          : `${(value.lastResult.counts?.purgedRooms ?? 0).toLocaleString()} 房间`}
                       </strong>
-                      {value.lastResult.ok &&
-                        value.lastResult.counts.eventsCountKnown &&
-                        (value.lastResult.counts.purgedEvents ?? 0) === 0 && (
-                          <small className="muted" style={{ display: "block", marginTop: 4 }}>
-                            该截止时间之前实际删除了 0 条聊天消息（可能早于截止时间的仅有房间状态事件，或消息均在保留天数以内）。
-                          </small>
-                        )}
-                      {value.lastResult.ok &&
-                        value.lastResult.counts.eventsCountKnown &&
-                        (value.lastResult.counts.purgedEvents ?? 0) > 0 && (
-                          <small className="muted" style={{ display: "block", marginTop: 4 }}>
-                            服务端数据库已物理清除上述消息；客户端需清除本地缓存或重登以刷新显示，联邦房间翻看历史时可能由远端回填。
-                          </small>
-                        )}
+                      <span>
+                        {value.lastResult.counts?.eventsCountKnown
+                          ? "最终清理消息条目数"
+                          : "最终清理房间数"}
+                      </span>
                     </div>
-                  </>
-                )}
-                {value.lastResult.error && (
-                  <ErrorBox error={value.lastResult.error} />
-                )}
+                    <div className="inline">
+                      <Badge
+                        tone={
+                          value.lastResult.ok
+                            ? "green"
+                            : value.lastResult.canceled
+                              ? "amber"
+                              : "red"
+                        }
+                      >
+                        {value.lastResult.ok
+                          ? "执行成功"
+                          : value.lastResult.canceled
+                            ? "已取消"
+                            : "部分失败 / 异常"}
+                      </Badge>
+                      {typeof value.lastResult.durationMs === "number" && (
+                        <small className="muted num">
+                          耗时 {fmtDuration(value.lastResult.durationMs)}
+                        </small>
+                      )}
+                    </div>
+                  </div>
+
+                  {value.lastResult.counts && (
+                    <div className="progress-stats">
+                      <span className="progress-stat-chip">
+                        <span>扫描房间</span>
+                        <strong>
+                          {value.lastResult.counts.processed ?? 0} /{" "}
+                          {value.lastResult.counts.totalRooms ?? 0}
+                        </strong>
+                      </span>
+                      <span className="progress-stat-chip ok">
+                        <span>实际清理房间</span>
+                        <strong>
+                          {value.lastResult.counts.purgedRooms ?? 0}
+                        </strong>
+                      </span>
+                      <span className="progress-stat-chip">
+                        <span>无过期跳过</span>
+                        <strong>
+                          {value.lastResult.counts.skippedRooms ?? 0}
+                        </strong>
+                      </span>
+                      {(value.lastResult.counts.excludedRooms ?? 0) > 0 && (
+                        <span className="progress-stat-chip">
+                          <span>已排除</span>
+                          <strong>
+                            {value.lastResult.counts.excludedRooms}
+                          </strong>
+                        </span>
+                      )}
+                      {(value.lastResult.counts.failedRooms ?? 0) > 0 && (
+                        <span className="progress-stat-chip err">
+                          <span>失败</span>
+                          <strong>{value.lastResult.counts.failedRooms}</strong>
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {value.lastResult.ok &&
+                    value.lastResult.counts?.eventsCountKnown &&
+                    (value.lastResult.counts.purgedEvents ?? 0) === 0 && (
+                      <p className="final-summary-note">
+                        该截止时间之前实际删除了 0 条聊天消息（可能早于截止时间的仅有房间状态事件，或消息均在保留天数以内）。
+                      </p>
+                    )}
+                  {value.lastResult.ok &&
+                    value.lastResult.counts?.eventsCountKnown &&
+                    (value.lastResult.counts.purgedEvents ?? 0) > 0 && (
+                      <p className="final-summary-note">
+                        服务端数据库已物理清除上述消息；客户端需清除本地缓存或重登以刷新显示，联邦房间翻看历史时可能由远端回填。
+                      </p>
+                    )}
+                  {value.lastResult.error && (
+                    <ErrorBox error={value.lastResult.error} />
+                  )}
+
+                  {Array.isArray(value.lastResult.roomDetails) &&
+                    value.lastResult.roomDetails.length > 0 && (
+                      <div className="live-items-wrap">
+                        <div className="live-items-head">
+                          <strong>本次清理房间明细</strong>
+                          <span className="num">
+                            共 {value.lastResult.roomDetails.length} 个房间
+                          </span>
+                        </div>
+                        <div className="live-items-list">
+                          {value.lastResult.roomDetails.map(
+                            (item: Data, idx: number) => (
+                              <div
+                                className={`live-item-row ${item.status || ""}`}
+                                key={`${item.roomId}-${idx}`}
+                              >
+                                <span className="live-item-icon">
+                                  {item.status === "purged" ? (
+                                    <CheckCircle2 size={14} />
+                                  ) : item.status === "failed" ? (
+                                    <AlertCircle size={14} />
+                                  ) : (
+                                    <MinusCircle size={14} />
+                                  )}
+                                </span>
+                                <div className="live-item-main">
+                                  <strong title={item.roomName || item.roomId}>
+                                    {item.roomName || "未命名房间"}
+                                  </strong>
+                                  <code title={item.roomId}>{item.roomId}</code>
+                                  {item.error && (
+                                    <span className="live-item-err">
+                                      {item.error}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="live-item-meta">
+                                  {item.status === "failed" ? (
+                                    <Badge tone="red">失败</Badge>
+                                  ) : item.status === "purged" ? (
+                                    <Badge tone="green">
+                                      {typeof item.purgedEvents === "number"
+                                        ? `删除 ${item.purgedEvents.toLocaleString()} 条`
+                                        : "已清理"}
+                                    </Badge>
+                                  ) : (
+                                    <Badge>0 条 · 无过期</Badge>
+                                  )}
+                                  {typeof item.durationMs === "number" && (
+                                    <span>{fmtDuration(item.durationMs)}</span>
+                                  )}
+                                </div>
+                              </div>
+                            ),
+                          )}
+                        </div>
+                      </div>
+                    )}
+                </div>
+
                 <details className="raw">
                   <summary>查看原始执行结果</summary>
                   <JsonView value={value.lastResult} />

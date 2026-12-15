@@ -200,15 +200,26 @@ export function MediaJobs({
       <ErrorBox error={error} />
       <div className="job-list">
         {jobs.map((j) => {
+          const totalUsers = j.users.length || 0;
+          const finished = j.users.filter(
+            (u: Data) => u.status === "complete" || u.status === "failed",
+          ).length;
           const complete = j.users.filter(
-              (u: Data) => u.status === "complete",
-            ).length,
-            deleted = j.users.reduce((n: number, u: Data) => n + u.deleted, 0),
-            preserved = j.users.reduce(
-              (n: number, u: Data) => n + (u.preserved || 0),
-              0,
-            ),
-            running = j.status === "running";
+            (u: Data) => u.status === "complete",
+          ).length;
+          const deleted = j.users.reduce(
+            (n: number, u: Data) => n + u.deleted,
+            0,
+          );
+          const preserved = j.users.reduce(
+            (n: number, u: Data) => n + (u.preserved || 0),
+            0,
+          );
+          const running = j.status === "running";
+          const pct =
+            totalUsers > 0
+              ? Math.min(100, Math.round((finished * 100) / totalUsers))
+              : 100;
           return (
             <details
               className="job-card"
@@ -231,7 +242,7 @@ export function MediaJobs({
                     {preserved > 0 && ` · 已保留 ${preserved} 个头像`}
                   </strong>
                   <small>
-                    {complete} / {j.users.length} 位用户完成 ·{" "}
+                    进度 {pct}% · {complete} / {totalUsers} 位用户完成 ·{" "}
                     {fmtDate(j.created)}
                   </small>
                 </div>
@@ -251,7 +262,7 @@ export function MediaJobs({
                     {
                       (
                         {
-                          running: "运行中",
+                          running: `运行中 ${pct}%`,
                           complete: "全部完成",
                           partial: "部分未完成",
                           canceled: "已取消",
@@ -262,22 +273,31 @@ export function MediaJobs({
                   </Badge>
                 </div>
               </summary>
+              <div className="job-progress-wrap">
+                <div className="progress-track">
+                  <div
+                    className={`progress-fill ${running ? "running" : j.status === "complete" ? "ok" : "err"}`}
+                    style={{ width: `${running ? Math.max(pct, 6) : pct}%` }}
+                  />
+                </div>
+                <span className="progress-pct num">{pct}%</span>
+              </div>
               <div className="job-results">
                 {j.users.map((u: Data) => (
-                  <div className="job-row" key={u.userId}>
+                  <div className={`job-row ${u.status || ""}`} key={u.userId}>
                     <code>{u.userId}</code>
                     <span className="job-row-meta">
                       {
                         (
                           {
                             pending: "等待中",
-                            running: "清理中",
+                            running: "清理中…",
                             complete: "已清空",
                             failed: "未完成",
                           } as Data
                         )[u.status]
                       }{" "}
-                      · 已删除 {u.deleted}
+                      · 已删除 {(u.deleted ?? 0).toLocaleString()}
                       {u.preserved > 0 ? ` · 已保留头像 ${u.preserved}` : ""}
                       {u.remaining !== undefined &&
                       u.remaining !== null &&

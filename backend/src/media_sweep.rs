@@ -234,6 +234,17 @@ async fn execute(
                 SweepKind::Local => data.get("total").and_then(Value::as_u64).unwrap_or(0),
                 SweepKind::Remote => data.get("deleted").and_then(Value::as_u64).unwrap_or(0),
             };
+            let deleted_media: Vec<String> = data
+                .get("deleted_media")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .take(50)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
             let detail = match runtime.kind {
                 SweepKind::Local => format!(
                     "删除 {deleted} 个本地文件（{} · 耗时 {:.1}s）",
@@ -256,6 +267,7 @@ async fn execute(
                     "sizeGt": runtime.size_gt,
                     "keepProfiles": runtime.keep_profiles,
                     "deleted": deleted,
+                    "deletedMedia": deleted_media,
                     "durationMs": duration_ms,
                     "raw": data,
                 }),

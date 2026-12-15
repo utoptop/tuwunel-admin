@@ -223,7 +223,11 @@ async fn prepare(
     Ok(Some((guard, policy, media_policy)))
 }
 
-async fn list_all_rooms(matrix: &Matrix, token: &str, timeout: Option<u64>) -> Result<Vec<String>> {
+async fn list_all_rooms(
+    matrix: &Matrix,
+    token: &str,
+    timeout: Option<u64>,
+) -> Result<Vec<(String, Option<String>)>> {
     let mut rooms = Vec::new();
     let mut from: Option<String> = None;
     let mut seen_batches = HashSet::new();
@@ -247,7 +251,13 @@ async fn list_all_rooms(matrix: &Matrix, token: &str, timeout: Option<u64>) -> R
             if let Some(id) = row.get("room_id").and_then(Value::as_str)
                 && valid_room_id(id)
             {
-                rooms.push(id.to_owned());
+                let name = row
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                rooms.push((id.to_owned(), name));
                 if rooms.len() >= MAX_SERVER_ROOMS {
                     return Ok(rooms);
                 }
@@ -293,38 +303,33 @@ pub fn select_target_rooms(
     }
 }
 
-async fn fetch_purged_event_counts(
+async fn fetch_room_purged_count(
     matrix: &Matrix,
     token: &str,
+    room_id: &str,
+    purge_id: &str,
     timeout: Option<u64>,
-) -> HashMap<String, u64> {
-    let mut map = HashMap::new();
-    let Ok(resp) = matrix
-        .request_with_timeout(
-            token,
-            Method::GET,
-            "/_synapse/admin/v1/scheduled_tasks?action_name=purge_history",
-            None,
-            timeout,
-        )
+) -> Option<u64> {
+    let path = format!(
+        "/_synapse/admin/v1/scheduled_tasks?action_name=purge_history&resource_id={}",
+        encode(room_id)
+    );
+    let resp = matrix
+        .request_with_timeout(token, Method::GET, &path, None, timeout)
         .await
-    else {
-        return map;
-    };
-    let Some(tasks) = resp.get("scheduled_tasks").and_then(Value::as_array) else {
-        return map;
-    };
+        .ok()?;
+    let tasks = resp.get("scheduled_tasks").and_then(Value::as_array)?;
     for task in tasks {
-        if let Some(id) = task.get("id").and_then(Value::as_str)
+        if task.get("id").and_then(Value::as_str) == Some(purge_id)
             && let Some(purged) = task
                 .get("result")
                 .and_then(|r| r.get("purged"))
                 .and_then(Value::as_u64)
         {
-            map.insert(id.to_owned(), purged);
+            return Some(purged);
         }
     }
-    map
+    None
 }
 
 async fn execute(
@@ -338,6 +343,7 @@ async fn execute(
     let mut counts = json!({
         "totalRooms": 0,
         "processed": 0,
+        "percent": 0,
         "purgedRooms": 0,
         "purgedEvents": 0,
         "eventsCountKnown": false,
@@ -347,7 +353,7 @@ async fn execute(
     });
     let mut errors: Vec<Value> = Vec::new();
     let mut room_details: Vec<Value> = Vec::new();
-    let mut completed_purges: Vec<(String, String)> = Vec::new();
+    let mut live_items: Vec<Value> = Vec::new();
     let mut credential_type: &'static str = "none";
     let mut actor_name = policy.owner.clone().unwrap_or_else(|| "scheduler".into());
     state.history_runtime.lock().await.insert(
@@ -355,7 +361,18 @@ async fn execute(
         RuntimeStatus {
             started_at: started,
             stage: "正在校验清理凭据…".into(),
-            counts: counts.clone(),
+            counts: json!({
+                "totalRooms": 0,
+                "processed": 0,
+                "percent": 0,
+                "purgedRooms": 0,
+                "purgedEvents": 0,
+                "eventsCountKnown": false,
+                "skippedRooms": 0,
+                "excludedRooms": 0,
+                "failedRooms": 0,
+                "items": [],
+            }),
         },
     );
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -365,6 +382,17 @@ async fn execute(
         .await
         .insert(origin.clone(), cancel_tx);
     let mut canceled = false;
+
+    let build_live = |base: &Value, active: Option<Value>, items: &[Value]| {
+        let mut out = base.clone();
+        let mut combined = Vec::with_capacity(items.len().min(29) + 1);
+        if let Some(cur) = active {
+            combined.push(cur);
+        }
+        combined.extend(items.iter().take(29).cloned());
+        out["items"] = json!(combined);
+        out
+    };
 
     let sweep_fut = async {
         let matrix = Matrix::new(&state.config, &origin)?;
@@ -376,23 +404,57 @@ async fn execute(
         let sweep_timeout = Some(state.config.limits.sweep_timeout_seconds);
         let req_timeout = Some(state.config.limits.request_timeout_seconds.max(60));
 
-        set_stage(&state, &origin, "正在获取目标房间列表…", &counts).await;
+        set_stage(
+            &state,
+            &origin,
+            "正在获取目标房间列表…",
+            &build_live(&counts, None, &live_items),
+        )
+        .await;
+        let mut room_names: HashMap<String, String> = HashMap::new();
         let server_rooms = match policy.settings.scope {
             RoomScope::Include => Vec::new(),
             RoomScope::All | RoomScope::Exclude => {
-                list_all_rooms(&matrix, &auth.token, req_timeout).await?
+                let fetched = list_all_rooms(&matrix, &auth.token, req_timeout).await?;
+                let mut ids = Vec::with_capacity(fetched.len());
+                for (id, name) in fetched {
+                    if let Some(n) = name {
+                        room_names.insert(id.clone(), n);
+                    }
+                    ids.push(id);
+                }
+                ids
             }
         };
         let (targets, excluded_rooms) =
             select_target_rooms(&policy.settings.scope, &policy.settings.rooms, server_rooms);
+        if matches!(policy.settings.scope, RoomScope::Include) && targets.len() <= 20 {
+            for room_id in &targets {
+                let info_path = format!("/_synapse/admin/v1/rooms/{}", encode(room_id));
+                if let Ok(info) = matrix
+                    .request_with_timeout(&auth.token, Method::GET, &info_path, None, req_timeout)
+                    .await
+                    && let Some(name) = info
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                {
+                    room_names.insert(room_id.clone(), name.to_owned());
+                }
+            }
+        }
         let total_rooms = targets.len();
         let mut processed = 0usize;
         let mut purged_rooms = 0usize;
+        let mut purged_events = 0u64;
+        let mut known_any = false;
         let mut skipped_rooms = 0usize;
         let mut failed_rooms = 0usize;
         counts = json!({
             "totalRooms": total_rooms,
             "processed": 0,
+            "percent": if total_rooms == 0 { 100 } else { 0 },
             "purgedRooms": 0,
             "purgedEvents": 0,
             "eventsCountKnown": false,
@@ -406,18 +468,39 @@ async fn execute(
             if idx > 0 && idx % 10 == 0 {
                 auth.ensure_fresh(&state, &origin).await?;
             }
+            let room_start = now();
+            let room_name = room_names.get(room_id).cloned();
+            let display_room = room_name
+                .as_deref()
+                .map(|n| format!("{n}（{room_id}）"))
+                .unwrap_or_else(|| room_id.clone());
+            let active_item = json!({
+                "roomId": room_id,
+                "roomName": room_name,
+                "status": "running",
+                "purgedEvents": null,
+                "at": room_start,
+            });
             set_stage(
                 &state,
                 &origin,
-                &format!("正在清理房间历史（{}/{total_rooms}）：{room_id}", idx + 1),
-                &counts,
+                &format!(
+                    "正在清理房间历史（{}/{total_rooms}）：{display_room}",
+                    idx + 1
+                ),
+                &build_live(&counts, Some(active_item), &live_items),
             )
             .await;
+
             let purge_path = format!("/_synapse/admin/v1/purge_history/{}", encode(room_id));
             let body = json!({
                 "purge_up_to_ts": cutoff,
                 "delete_local_events": policy.settings.delete_local_events,
             });
+            let item_status;
+            let item_purged: Option<u64>;
+            let mut item_error: Option<String> = None;
+
             match matrix
                 .request_with_timeout(
                     &auth.token,
@@ -429,141 +512,164 @@ async fn execute(
                 .await
             {
                 Ok(resp) => {
-                    let Some(purge_id) = resp.get("purge_id").and_then(Value::as_str) else {
-                        purged_rooms += 1;
-                        processed += 1;
-                        counts["processed"] = json!(processed);
-                        counts["purgedRooms"] = json!(purged_rooms);
-                        continue;
-                    };
-                    let purge_id = purge_id.to_owned();
-                    let status_path = format!(
-                        "/_synapse/admin/v1/purge_history_status/{}",
-                        encode(&purge_id)
-                    );
-                    let deadline = tokio::time::Instant::now()
-                        + Duration::from_secs(sweep_timeout.unwrap_or(600));
-                    loop {
-                        match matrix
-                            .request_with_timeout(
-                                &auth.token,
-                                Method::GET,
-                                &status_path,
-                                None,
-                                req_timeout,
-                            )
-                            .await
-                        {
-                            Ok(st) => match st.get("status").and_then(Value::as_str) {
-                                Some("complete") => {
-                                    purged_rooms += 1;
-                                    completed_purges.push((room_id.clone(), purge_id.clone()));
-                                    break;
-                                }
-                                Some("failed") => {
-                                    failed_rooms += 1;
-                                    if errors.len() < MAX_RECORDED_ERRORS {
-                                        errors.push(json!({
-                                            "roomId": room_id,
-                                            "error": st.get("error").and_then(Value::as_str).unwrap_or("历史清理任务失败")
-                                        }));
+                    if let Some(purge_id) = resp.get("purge_id").and_then(Value::as_str) {
+                        let purge_id = purge_id.to_owned();
+                        let status_path = format!(
+                            "/_synapse/admin/v1/purge_history_status/{}",
+                            encode(&purge_id)
+                        );
+                        let deadline = tokio::time::Instant::now()
+                            + Duration::from_secs(sweep_timeout.unwrap_or(600));
+                        loop {
+                            match matrix
+                                .request_with_timeout(
+                                    &auth.token,
+                                    Method::GET,
+                                    &status_path,
+                                    None,
+                                    req_timeout,
+                                )
+                                .await
+                            {
+                                Ok(st) => match st.get("status").and_then(Value::as_str) {
+                                    Some("complete") => {
+                                        if let Some(n) = fetch_room_purged_count(
+                                            &matrix,
+                                            &auth.token,
+                                            room_id,
+                                            &purge_id,
+                                            req_timeout,
+                                        )
+                                        .await
+                                        {
+                                            known_any = true;
+                                            purged_events = purged_events.saturating_add(n);
+                                            item_purged = Some(n);
+                                            if n > 0 {
+                                                purged_rooms += 1;
+                                                item_status = "purged";
+                                            } else {
+                                                skipped_rooms += 1;
+                                                item_status = "no_events";
+                                            }
+                                        } else {
+                                            purged_rooms += 1;
+                                            item_status = "purged";
+                                            item_purged = None;
+                                        }
+                                        break;
                                     }
-                                    break;
-                                }
-                                _ => {
-                                    if tokio::time::Instant::now() >= deadline {
+                                    Some("failed") => {
                                         failed_rooms += 1;
+                                        item_status = "failed";
+                                        item_purged = Some(0);
+                                        let msg = st
+                                            .get("error")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("历史清理任务失败")
+                                            .to_owned();
+                                        item_error = Some(msg.clone());
                                         if errors.len() < MAX_RECORDED_ERRORS {
                                             errors.push(json!({
                                                 "roomId": room_id,
-                                                "error": "等待房间历史清理完成超时"
+                                                "roomName": room_name,
+                                                "error": msg,
                                             }));
                                         }
                                         break;
                                     }
-                                    tokio::time::sleep(Duration::from_millis(350)).await;
+                                    _ => {
+                                        if tokio::time::Instant::now() >= deadline {
+                                            failed_rooms += 1;
+                                            item_status = "failed";
+                                            item_purged = Some(0);
+                                            let msg = "等待房间历史清理完成超时".to_owned();
+                                            item_error = Some(msg.clone());
+                                            if errors.len() < MAX_RECORDED_ERRORS {
+                                                errors.push(json!({
+                                                    "roomId": room_id,
+                                                    "roomName": room_name,
+                                                    "error": msg,
+                                                }));
+                                            }
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(350)).await;
+                                    }
+                                },
+                                Err(err) if err.status == StatusCode::UNAUTHORIZED => {
+                                    return Err(err);
                                 }
-                            },
-                            Err(err) if err.status == StatusCode::UNAUTHORIZED => return Err(err),
-                            Err(err) => {
-                                failed_rooms += 1;
-                                if errors.len() < MAX_RECORDED_ERRORS {
-                                    errors.push(json!({
-                                        "roomId": room_id,
-                                        "error": err.message
-                                    }));
+                                Err(err) => {
+                                    failed_rooms += 1;
+                                    item_status = "failed";
+                                    item_purged = Some(0);
+                                    item_error = Some(err.message.clone());
+                                    if errors.len() < MAX_RECORDED_ERRORS {
+                                        errors.push(json!({
+                                            "roomId": room_id,
+                                            "roomName": room_name,
+                                            "error": err.message,
+                                        }));
+                                    }
+                                    break;
                                 }
-                                break;
                             }
                         }
+                    } else {
+                        purged_rooms += 1;
+                        item_status = "purged";
+                        item_purged = None;
                     }
                 }
                 Err(err) if err.status == StatusCode::NOT_FOUND => {
                     // Tuwunel returns 404 M_NOT_FOUND when a room has no events older than cutoff.
                     skipped_rooms += 1;
-                    if room_details.len() < MAX_RECORDED_ERRORS {
-                        room_details.push(json!({
-                            "roomId": room_id,
-                            "status": "no_events",
-                            "purgedEvents": 0,
-                        }));
-                    }
+                    item_status = "no_events";
+                    item_purged = Some(0);
                 }
                 Err(err) if err.status == StatusCode::UNAUTHORIZED => return Err(err),
                 Err(err) => {
                     failed_rooms += 1;
+                    item_status = "failed";
+                    item_purged = Some(0);
+                    item_error = Some(err.message.clone());
                     if errors.len() < MAX_RECORDED_ERRORS {
                         errors.push(json!({
                             "roomId": room_id,
-                            "error": err.message
+                            "roomName": room_name,
+                            "error": err.message,
                         }));
                     }
                 }
             }
-            processed += 1;
-            counts = json!({
-                "totalRooms": total_rooms,
-                "processed": processed,
-                "purgedRooms": purged_rooms,
-                "purgedEvents": 0,
-                "eventsCountKnown": false,
-                "skippedRooms": skipped_rooms,
-                "excludedRooms": excluded_rooms,
-                "failedRooms": failed_rooms,
-            });
-        }
 
-        // Reconcile exact deleted event counts from Tuwunel's scheduled_tasks endpoint.
-        if !completed_purges.is_empty() {
-            let task_counts = fetch_purged_event_counts(&matrix, &auth.token, req_timeout).await;
-            let mut purged_events = 0u64;
-            let mut known_any = false;
-            for (room_id, purge_id) in &completed_purges {
-                if let Some(&n) = task_counts.get(purge_id) {
-                    known_any = true;
-                    purged_events = purged_events.saturating_add(n);
-                    if n == 0 {
-                        purged_rooms = purged_rooms.saturating_sub(1);
-                        skipped_rooms += 1;
-                    }
-                    if room_details.len() < MAX_RECORDED_ERRORS {
-                        room_details.push(json!({
-                            "roomId": room_id,
-                            "status": if n > 0 { "purged" } else { "no_events" },
-                            "purgedEvents": n,
-                        }));
-                    }
-                } else if room_details.len() < MAX_RECORDED_ERRORS {
-                    room_details.push(json!({
-                        "roomId": room_id,
-                        "status": "purged",
-                        "purgedEvents": null,
-                    }));
-                }
+            processed += 1;
+            let room_dur = now().saturating_sub(room_start);
+            let detail_entry = json!({
+                "roomId": room_id,
+                "roomName": room_name,
+                "status": item_status,
+                "purgedEvents": item_purged,
+                "durationMs": room_dur,
+                "error": item_error,
+                "at": now(),
+            });
+            if room_details.len() < 60 {
+                room_details.push(detail_entry.clone());
             }
+            live_items.insert(0, detail_entry);
+            live_items.truncate(40);
+
+            let percent = if total_rooms == 0 {
+                100
+            } else {
+                ((processed * 100) / total_rooms).min(100)
+            };
             counts = json!({
                 "totalRooms": total_rooms,
                 "processed": processed,
+                "percent": percent,
                 "purgedRooms": purged_rooms,
                 "purgedEvents": purged_events,
                 "eventsCountKnown": known_any,
@@ -571,6 +677,15 @@ async fn execute(
                 "excludedRooms": excluded_rooms,
                 "failedRooms": failed_rooms,
             });
+            set_stage(
+                &state,
+                &origin,
+                &format!(
+                    "已扫描 {processed}/{total_rooms} 个房间（{percent}%）· 已删除 {purged_events} 条消息"
+                ),
+                &build_live(&counts, None, &live_items),
+            )
+            .await;
         }
         Ok(())
     };
@@ -737,10 +852,14 @@ pub async fn spawn(
         counts: json!({
             "totalRooms": 0,
             "processed": 0,
+            "percent": 0,
             "purgedRooms": 0,
+            "purgedEvents": 0,
+            "eventsCountKnown": false,
             "skippedRooms": 0,
             "excludedRooms": 0,
             "failedRooms": 0,
+            "items": [],
         }),
     };
     state

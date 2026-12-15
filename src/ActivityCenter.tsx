@@ -63,7 +63,7 @@ export function useTasksOverview(enabled: boolean) {
         if (!active) return;
         setOverview(data);
         setError("");
-        timer = setTimeout(tick, data.activeCount > 0 ? 3000 : 25000);
+        timer = setTimeout(tick, data.activeCount > 0 ? 1500 : 25000);
       } catch (e) {
         if (!active) return;
         setError((e as Error).message);
@@ -334,42 +334,76 @@ export function ActivityDrawer({
                               : "未启用"}
                       </Badge>
                     </div>
-                    {policy.running && (
-                      <div className="drawer-task-meta drawer-task-actions">
-                        <span>
-                          {policy.liveCounts?.deleteOldMedia !== undefined
-                            ? `本地已清理 ${policy.liveCounts.deleteOldMedia} 个`
-                            : "任务在后台执行中"}
-                          {policy.sweepTimeoutSeconds
-                            ? ` · 上限 ${Math.round(policy.sweepTimeoutSeconds / 60)} 分钟`
-                            : ""}
-                        </span>
-                        <Button
-                          kind="danger-soft"
-                          onClick={async () => {
-                            setActionError("");
-                            try {
-                              await request("/policy/cancel", "POST", {});
-                              toast("已发出停止媒体清理信号", "info");
-                              notifyTasks();
-                              notifyAudit();
-                            } catch (e) {
-                              setActionError((e as Error).message);
-                            }
-                          }}
-                        >
-                          <StopCircle size={13} />
-                          停止
-                        </Button>
-                      </div>
-                    )}
+                    {policy.running && (() => {
+                      const lc = policy.liveCounts;
+                      const steps: Data[] = Array.isArray(lc?.steps)
+                        ? lc.steps
+                        : [];
+                      const totalSteps = Number(lc?.totalSteps ?? steps.length);
+                      const completedSteps = Number(lc?.completedSteps ?? 0);
+                      const pct =
+                        typeof lc?.percent === "number"
+                          ? lc.percent
+                          : totalSteps > 0
+                            ? Math.min(100, Math.round((completedSteps * 100) / totalSteps))
+                            : 0;
+                      const totalDel = Number(
+                        lc?.totalDeleted ??
+                          (Number(lc?.deleteOldMedia || 0) +
+                            Number(lc?.purgeRemote || 0)),
+                      );
+                      const indet = totalSteps <= 1 && completedSteps === 0;
+                      return (
+                        <>
+                          <div className="progress-track slim">
+                            <div
+                              className={`progress-fill ${indet ? "indeterminate" : "running"}`}
+                              style={{
+                                width: `${indet ? 38 : Math.max(pct, 8)}%`,
+                              }}
+                            />
+                          </div>
+                          <div className="drawer-task-meta drawer-task-actions">
+                            <span className="num">
+                              {totalSteps > 0
+                                ? `步骤 ${completedSteps}/${totalSteps} · 累计清理 ${totalDel.toLocaleString()} 个`
+                                : "任务在后台执行中"}
+                            </span>
+                            <Button
+                              kind="danger-soft"
+                              onClick={async () => {
+                                setActionError("");
+                                try {
+                                  await request("/policy/cancel", "POST", {});
+                                  toast("已发出停止媒体清理信号", "info");
+                                  notifyTasks();
+                                  notifyAudit();
+                                } catch (e) {
+                                  setActionError((e as Error).message);
+                                }
+                              }}
+                            >
+                              <StopCircle size={13} />
+                              停止
+                            </Button>
+                          </div>
+                        </>
+                      );
+                    })()}
                     {!policy.running && policy.lastResult && (
                       <div className="drawer-task-meta">
                         {policy.lastResult.ok ? (
-                          <span>
-                            本地 {policy.lastResult.counts?.deleteOldMedia ?? 0}{" "}
-                            · 远程缓存{" "}
-                            {policy.lastResult.counts?.purgeRemote ?? 0} · 耗时{" "}
+                          <span className="num">
+                            共清理{" "}
+                            {(
+                              policy.lastResult.totalDeleted ??
+                              Number(policy.lastResult.counts?.deleteOldMedia || 0) +
+                                Number(policy.lastResult.counts?.purgeRemote || 0)
+                            ).toLocaleString()}{" "}
+                            个（本地{" "}
+                            {policy.lastResult.counts?.deleteOldMedia ?? 0} ·
+                            远程{" "}
+                            {policy.lastResult.counts?.purgeRemote ?? 0}）·{" "}
                             {fmtDuration(policy.lastResult.durationMs)}
                           </span>
                         ) : (
@@ -454,32 +488,51 @@ export function ActivityDrawer({
                               : "未启用"}
                       </Badge>
                     </div>
-                    {historyPolicy.running && (
-                      <div className="drawer-task-meta drawer-task-actions">
-                        <span>
-                          已处理 {historyPolicy.liveCounts?.processed ?? 0}/
-                          {historyPolicy.liveCounts?.totalRooms ?? 0} 房间 · 清理{" "}
-                          {historyPolicy.liveCounts?.purgedRooms ?? 0}
-                        </span>
-                        <Button
-                          kind="danger-soft"
-                          onClick={async () => {
-                            setActionError("");
-                            try {
-                              await request("/history-policy/cancel", "POST", {});
-                              toast("已发出停止消息历史清理信号", "info");
-                              notifyTasks();
-                              notifyAudit();
-                            } catch (e) {
-                              setActionError((e as Error).message);
-                            }
-                          }}
-                        >
-                          <StopCircle size={13} />
-                          停止
-                        </Button>
-                      </div>
-                    )}
+                    {historyPolicy.running && (() => {
+                      const lc = historyPolicy.liveCounts;
+                      const total = Number(lc?.totalRooms || 0);
+                      const processed = Number(lc?.processed || 0);
+                      const pct =
+                        typeof lc?.percent === "number"
+                          ? lc.percent
+                          : total > 0
+                            ? Math.min(100, Math.round((processed * 100) / total))
+                            : 0;
+                      return (
+                        <>
+                          <div className="progress-track slim">
+                            <div
+                              className={`progress-fill ${total > 0 ? "running" : "indeterminate"}`}
+                              style={{ width: `${total > 0 ? pct : 38}%` }}
+                            />
+                          </div>
+                          <div className="drawer-task-meta drawer-task-actions">
+                            <span className="num">
+                              {total > 0
+                                ? `${pct}% · ${processed}/${total} 房间 · 已删 ${(lc?.purgedEvents ?? 0).toLocaleString()} 条`
+                                : "正在获取目标房间…"}
+                            </span>
+                            <Button
+                              kind="danger-soft"
+                              onClick={async () => {
+                                setActionError("");
+                                try {
+                                  await request("/history-policy/cancel", "POST", {});
+                                  toast("已发出停止消息历史清理信号", "info");
+                                  notifyTasks();
+                                  notifyAudit();
+                                } catch (e) {
+                                  setActionError((e as Error).message);
+                                }
+                              }}
+                            >
+                              <StopCircle size={13} />
+                              停止
+                            </Button>
+                          </div>
+                        </>
+                      );
+                    })()}
                     {!historyPolicy.running && historyPolicy.lastResult && (
                       <div className="drawer-task-meta">
                         {historyPolicy.lastResult.ok ? (
@@ -566,26 +619,31 @@ export function ActivityDrawer({
                       </Badge>
                     </div>
                     {mediaSweep.running && (
-                      <div className="drawer-task-meta drawer-task-actions">
-                        <span>后台异步执行中</span>
-                        <Button
-                          kind="danger-soft"
-                          onClick={async () => {
-                            setActionError("");
-                            try {
-                              await request("/media/sweep/cancel", "POST", {});
-                              toast("已发出停止手动媒体清理信号", "info");
-                              notifyTasks();
-                              notifyAudit();
-                            } catch (e) {
-                              setActionError((e as Error).message);
-                            }
-                          }}
-                        >
-                          <StopCircle size={13} />
-                          停止
-                        </Button>
-                      </div>
+                      <>
+                        <div className="progress-track slim">
+                          <div className="progress-fill indeterminate" />
+                        </div>
+                        <div className="drawer-task-meta drawer-task-actions">
+                          <span>后台异步扫描清理中…</span>
+                          <Button
+                            kind="danger-soft"
+                            onClick={async () => {
+                              setActionError("");
+                              try {
+                                await request("/media/sweep/cancel", "POST", {});
+                                toast("已发出停止手动媒体清理信号", "info");
+                                notifyTasks();
+                                notifyAudit();
+                              } catch (e) {
+                                setActionError((e as Error).message);
+                              }
+                            }}
+                          >
+                            <StopCircle size={13} />
+                            停止
+                          </Button>
+                        </div>
+                      </>
                     )}
                     {!mediaSweep.running && mediaSweep.lastResult && (
                       <div className="drawer-task-meta">
@@ -690,6 +748,16 @@ export function ActivityDrawer({
                             </Badge>
                           )}
                         </div>
+                        {running && (
+                          <div className="progress-track slim">
+                            <div
+                              className="progress-fill running"
+                              style={{
+                                width: `${Math.max(8, j.users?.length ? Math.round((done * 100) / j.users.length) : 8)}%`,
+                              }}
+                            />
+                          </div>
+                        )}
                       </div>
                     );
                   })
@@ -777,6 +845,16 @@ export function ActivityDrawer({
                             </Badge>
                           )}
                         </div>
+                        {running && (
+                          <div className="progress-track slim">
+                            <div
+                              className="progress-fill running"
+                              style={{
+                                width: `${Math.max(8, j.total ? Math.round((j.processed * 100) / j.total) : 8)}%`,
+                              }}
+                            />
+                          </div>
+                        )}
                       </div>
                     );
                   })
@@ -907,9 +985,9 @@ export function FloatingTaskPill({
           : null;
 
   const summary = overview.policy?.running
-    ? `${overview.policy.stage || "媒体生命周期后台清理中"}${elapsed !== null ? ` · ${elapsed}s` : ""}`
+    ? `媒体清理${typeof overview.policy.liveCounts?.totalSteps === "number" && overview.policy.liveCounts.totalSteps > 1 ? ` ${overview.policy.liveCounts.completedSteps ?? 0}/${overview.policy.liveCounts.totalSteps} 步` : ""}${typeof overview.policy.liveCounts?.totalDeleted === "number" && overview.policy.liveCounts.totalDeleted > 0 ? ` · 已删 ${overview.policy.liveCounts.totalDeleted} 个` : ""}${elapsed !== null ? ` · ${elapsed}s` : ""}`
     : overview.historyPolicy?.running
-      ? `${overview.historyPolicy.stage || "消息历史后台清理中"}${elapsed !== null ? ` · ${elapsed}s` : ""}`
+      ? `消息历史清理${overview.historyPolicy.liveCounts?.totalRooms > 0 ? ` ${overview.historyPolicy.liveCounts.percent ?? 0}%（${overview.historyPolicy.liveCounts.processed ?? 0}/${overview.historyPolicy.liveCounts.totalRooms}）· 已删 ${overview.historyPolicy.liveCounts.purgedEvents ?? 0} 条` : ""}${elapsed !== null ? ` · ${elapsed}s` : ""}`
       : overview.mediaSweep?.running
         ? `${overview.mediaSweep.stage || "手动媒体后台清理中"}${elapsed !== null ? ` · ${elapsed}s` : ""}`
         : `${overview.activeCount} 项后台任务运行中`;

@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
 import {
+  AlertCircle,
+  CheckCircle2,
+  CircleDashed,
   Clock3,
   HardDrive,
   KeyRound,
@@ -390,7 +393,7 @@ function MediaTools({
       } catch {
         // Ignore transient poll errors
       }
-    }, 2500);
+    }, 1500);
     const clock = setInterval(() => {
       if (active) setNowMs(Date.now());
     }, 1000);
@@ -406,48 +409,98 @@ function MediaTools({
       ? Math.max(0, Math.floor((nowMs - currentSweep.runningSince) / 1000))
       : 0;
   const lastSweep = currentSweep?.lastResult;
+  const sweepHistory: Data[] = Array.isArray(currentSweep?.history)
+    ? currentSweep.history
+    : [];
 
   return (
     <div className="stack">
       {currentSweep?.running && (
-        <div className="live-banner" role="status">
-          <LoaderCircle size={16} className="spin" />
-          <div className="live-banner-copy">
-            <strong>
-              手动媒体清理正在后台运行 · 已运行 {elapsedSec} 秒
-            </strong>
-            <span>
-              {currentSweep.stage || "正在后台扫描并清理到期媒体…"}
-              {currentSweep.sweepTimeoutSeconds
-                ? `（超时上限 ${Math.round(currentSweep.sweepTimeoutSeconds / 60)} 分钟）`
-                : ""}
-            </span>
+        <div className="progress-card" role="status">
+          <div className="progress-card-head">
+            <div className="progress-card-title">
+              <LoaderCircle size={18} className="spin" />
+              <div>
+                <strong>
+                  手动{currentSweep.kind === "local" ? "本地媒体" : "远程缓存"}
+                  清理正在后台运行
+                  <Badge tone="amber">已运行 {elapsedSec} 秒</Badge>
+                </strong>
+                <span>
+                  {currentSweep.stage || "正在后台扫描并清理到期媒体…"}
+                </span>
+              </div>
+            </div>
+            <div className="actions">
+              <Button
+                kind="danger-soft"
+                disabled={cancelBusy}
+                onClick={async () => {
+                  setCancelBusy(true);
+                  setCancelError("");
+                  try {
+                    await request("/media/sweep/cancel", "POST", {});
+                    toast("已发出停止手动媒体清理信号", "info");
+                    notifyTasks();
+                    notifyAudit();
+                  } catch (e) {
+                    setCancelError((e as Error).message);
+                  } finally {
+                    setCancelBusy(false);
+                  }
+                }}
+              >
+                <StopCircle size={14} />
+                {cancelBusy ? "正在停止…" : "停止清理"}
+              </Button>
+              <Button kind="text" onClick={() => openActivityDrawer("tasks")}>
+                任务窗口
+              </Button>
+            </div>
           </div>
-          <div className="actions">
-            <Button
-              kind="danger-soft"
-              disabled={cancelBusy}
-              onClick={async () => {
-                setCancelBusy(true);
-                setCancelError("");
-                try {
-                  await request("/media/sweep/cancel", "POST", {});
-                  toast("已发出停止手动媒体清理信号", "info");
-                  notifyTasks();
-                  notifyAudit();
-                } catch (e) {
-                  setCancelError((e as Error).message);
-                } finally {
-                  setCancelBusy(false);
-                }
-              }}
-            >
-              <StopCircle size={14} />
-              {cancelBusy ? "正在停止…" : "停止清理"}
-            </Button>
-            <Button kind="text" onClick={() => openActivityDrawer("tasks")}>
-              任务窗口
-            </Button>
+
+          <div className="progress-bar-row">
+            <div className="progress-track">
+              <div className="progress-fill indeterminate" />
+            </div>
+            <span className="progress-pct num">扫描中</span>
+          </div>
+
+          <div className="progress-stats">
+            <span className="progress-stat-chip accent">
+              <span>任务类型</span>
+              <strong>
+                {currentSweep.kind === "local" ? "本地媒体清理" : "远程缓存清理"}
+              </strong>
+            </span>
+            {currentSweep.beforeTs && (
+              <span className="progress-stat-chip">
+                <span>截止时间</span>
+                <strong>{fmtDate(currentSweep.beforeTs)}</strong>
+              </span>
+            )}
+            {currentSweep.kind === "local" && (
+              <>
+                <span className="progress-stat-chip">
+                  <span>大小阈值</span>
+                  <strong>{fmtTierSize(Number(currentSweep.sizeGt || 0))}</strong>
+                </span>
+                <span className="progress-stat-chip">
+                  <span>头像保护</span>
+                  <strong>
+                    {currentSweep.keepProfiles !== false ? "保留头像" : "含头像"}
+                  </strong>
+                </span>
+              </>
+            )}
+            {currentSweep.sweepTimeoutSeconds && (
+              <span className="progress-stat-chip">
+                <span>超时上限</span>
+                <strong>
+                  {Math.round(currentSweep.sweepTimeoutSeconds / 60)} 分钟
+                </strong>
+              </span>
+            )}
           </div>
         </div>
       )}
@@ -651,14 +704,19 @@ function MediaTools({
         {lastSweep && (
           <div className="panel-body">
             <div
-              className={`reload-status ${lastSweep.ok ? "ok" : "err"}`}
-              style={{ marginBottom: 0 }}
+              className={`final-summary-card ${lastSweep.ok ? "ok" : "err"}`}
             >
-              <div className="reload-status-head">
-                <strong>
-                  最近一次手动
-                  {lastSweep.kind === "local" ? "本地媒体" : "远程缓存"}清理
-                </strong>
+              <div className="final-summary-top">
+                <div className="final-summary-hero">
+                  <strong>
+                    {(lastSweep.deleted ?? 0).toLocaleString()} 个
+                  </strong>
+                  <span>
+                    最近一次手动
+                    {lastSweep.kind === "local" ? "本地媒体" : "远程缓存"}
+                    最终清理文件数
+                  </span>
+                </div>
                 <div className="inline">
                   <Badge
                     tone={
@@ -670,28 +728,106 @@ function MediaTools({
                     }
                   >
                     {lastSweep.ok
-                      ? `已删除 ${(lastSweep.deleted ?? 0).toLocaleString()} 个文件`
+                      ? "已完成"
                       : lastSweep.canceled
                         ? "已取消"
                         : "失败"}
                   </Badge>
-                  <small className="num">
+                  <small className="num muted">
                     {fmtDate(lastSweep.at)} · {fmtDuration(lastSweep.durationMs)}
                   </small>
                 </div>
               </div>
+
+              <div className="progress-stats">
+                {lastSweep.beforeTs && (
+                  <span className="progress-stat-chip">
+                    <span>截止时间</span>
+                    <strong>{fmtDate(lastSweep.beforeTs)}</strong>
+                  </span>
+                )}
+                {lastSweep.kind === "local" && (
+                  <>
+                    <span className="progress-stat-chip">
+                      <span>大小阈值</span>
+                      <strong>
+                        {fmtTierSize(Number(lastSweep.sizeGt || 0))}
+                      </strong>
+                    </span>
+                    <span className="progress-stat-chip">
+                      <span>头像保护</span>
+                      <strong>
+                        {lastSweep.keepProfiles !== false
+                          ? "保留头像"
+                          : "含头像"}
+                      </strong>
+                    </span>
+                  </>
+                )}
+              </div>
+
               {lastSweep.ok && (lastSweep.deleted ?? 0) === 0 && (
-                <p>
+                <p className="final-summary-note">
                   本次匹配到 0 个符合条件的文件。提示：Tuwunel 按存储对象修改时间（LastModified）过滤；若媒体托管在 R2/S3 且在截止时间之后上传或迁移，对象的修改时间会晚于截止时间，且默认跳过用户/房间头像。
                 </p>
               )}
               {!lastSweep.ok && lastSweep.error && (
-                <p>{lastSweep.error}</p>
+                <ErrorBox error={lastSweep.error} />
               )}
+              {Array.isArray(lastSweep.deletedMedia) &&
+                lastSweep.deletedMedia.length > 0 && (
+                  <details className="media-id-box">
+                    <summary>
+                      查看已删除媒体条目（展示前 {lastSweep.deletedMedia.length}{" "}
+                      个，共 {(lastSweep.deleted ?? lastSweep.deletedMedia.length).toLocaleString()} 个）
+                    </summary>
+                    <div className="media-id-pills">
+                      {lastSweep.deletedMedia.map((id: string) => (
+                        <code key={id}>{id}</code>
+                      ))}
+                    </div>
+                  </details>
+                )}
             </div>
           </div>
         )}
       </Panel>
+      {sweepHistory.length > 1 && (
+        <Panel title="最近手动清理记录" subtitle="保留最近 10 次后台手动清理记录">
+          <div className="history-list">
+            {sweepHistory.map((h: Data, idx: number) => (
+              <div className="history-row" key={`${h.at || idx}-${idx}`}>
+                <div className="history-head">
+                  <Badge tone={h.ok ? "green" : h.canceled ? "amber" : "red"}>
+                    {h.ok ? "成功" : h.canceled ? "已取消" : "失败"}
+                  </Badge>
+                  <span>
+                    {h.kind === "local" ? "本地媒体" : "远程媒体缓存"}
+                  </span>
+                  <span className="num muted">{fmtDate(h.at)}</span>
+                  <small className="num muted">
+                    {fmtDuration(h.durationMs)}
+                  </small>
+                </div>
+                <div className="history-meta">
+                  {h.ok ? (
+                    <span className="num">
+                      共清理 {(h.deleted ?? 0).toLocaleString()} 个文件
+                      {h.kind === "local"
+                        ? ` · ${fmtTierSize(Number(h.sizeGt || 0))}`
+                        : ""}
+                    </span>
+                  ) : (
+                    <span className="history-err">
+                      {h.error || "执行未完成"}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Panel>
+      )}
     </div>
   );
 }
@@ -859,20 +995,25 @@ function Lifecycle({
           if (!fresh.running) {
             notifyTasks();
             notifyAudit();
+            const last = fresh.lastResult;
+            const totalDel =
+              last?.totalDeleted ??
+              (Number(last?.counts?.deleteOldMedia || 0) +
+                Number(last?.counts?.purgeRemote || 0));
             toast(
-              fresh.lastResult?.ok
-                ? "媒体生命周期后台清理已完成"
-                : fresh.lastResult?.canceled
+              last?.ok
+                ? `媒体生命周期清理完成：共清理 ${totalDel.toLocaleString()} 个文件`
+                : last?.canceled
                   ? "媒体生命周期清理已停止"
                   : "媒体生命周期后台清理失败，请查看详情",
-              fresh.lastResult?.ok ? "success" : "error",
+              last?.ok ? "success" : "error",
             );
           }
         }
       } catch {
         // Ignore transient poll errors while task continues in background
       }
-    }, 3000);
+    }, 1500);
     const clockTimer = setInterval(() => {
       if (active) setNowMs(Date.now());
     }, 1000);
@@ -886,6 +1027,24 @@ function Lifecycle({
     current?.running && current?.runningSince
       ? Math.max(0, Math.floor((nowMs - current.runningSince) / 1000))
       : 0;
+  const liveCounts = current?.liveCounts;
+  const liveSteps: Data[] = Array.isArray(liveCounts?.steps)
+    ? liveCounts.steps
+    : [];
+  const totalSteps = Number(liveCounts?.totalSteps ?? liveSteps.length);
+  const completedSteps = Number(liveCounts?.completedSteps ?? 0);
+  const livePercent =
+    typeof liveCounts?.percent === "number"
+      ? liveCounts.percent
+      : totalSteps > 0
+        ? Math.min(100, Math.round((completedSteps * 100) / totalSteps))
+        : 0;
+  const liveTotalDeleted = Number(
+    liveCounts?.totalDeleted ??
+      (Number(liveCounts?.deleteOldMedia || 0) +
+        Number(liveCounts?.purgeRemote || 0)),
+  );
+  const useIndeterminateBar = totalSteps <= 1 && completedSteps === 0;
   return (
     <>
       {policyAuth && POLICY_AUTH_MESSAGES[policyAuth] && (
@@ -898,45 +1057,140 @@ function Lifecycle({
         </div>
       )}
       {current?.running && (
-        <div className="live-banner" role="status">
-          <LoaderCircle size={16} className="spin" />
-          <div className="live-banner-copy">
-            <strong>
-              媒体生命周期清理正在后台运行 · 已运行 {elapsedSeconds} 秒
-            </strong>
-            <span>
-              {current.stage || "正在执行后台媒体清理…"}
-              {current.liveCounts?.deleteOldMedia !== undefined
-                ? `（本地到期媒体已清理 ${current.liveCounts.deleteOldMedia} 个）`
-                : ""}
+        <div className="progress-card" role="status">
+          <div className="progress-card-head">
+            <div className="progress-card-title">
+              <LoaderCircle size={18} className="spin" />
+              <div>
+                <strong>
+                  媒体生命周期清理正在后台运行
+                  <Badge tone="amber">已运行 {elapsedSeconds} 秒</Badge>
+                  {totalSteps > 1 && (
+                    <Badge tone="indigo">{livePercent}%</Badge>
+                  )}
+                </strong>
+                <span>{current.stage || "正在执行后台媒体清理…"}</span>
+              </div>
+            </div>
+            <div className="actions">
+              <Button
+                kind="danger-soft"
+                disabled={cancelBusy}
+                onClick={async () => {
+                  setCancelBusy(true);
+                  setCancelError("");
+                  try {
+                    await request("/policy/cancel", "POST", {});
+                    toast("已发出停止媒体清理信号", "info");
+                    notifyTasks();
+                    notifyAudit();
+                  } catch (e) {
+                    setCancelError((e as Error).message);
+                  } finally {
+                    setCancelBusy(false);
+                  }
+                }}
+              >
+                <StopCircle size={14} />
+                {cancelBusy ? "正在停止…" : "停止清理"}
+              </Button>
+              <Button kind="text" onClick={() => openActivityDrawer("tasks")}>
+                任务窗口
+              </Button>
+            </div>
+          </div>
+
+          <div className="progress-bar-row">
+            <div className="progress-track">
+              <div
+                className={`progress-fill ${useIndeterminateBar ? "indeterminate" : "running"}`}
+                style={{
+                  width: `${useIndeterminateBar ? 38 : Math.max(livePercent, completedSteps === 0 ? 8 : livePercent)}%`,
+                }}
+              />
+            </div>
+            <span className="progress-pct num">
+              {useIndeterminateBar ? "扫描中" : `${livePercent}%`}
             </span>
           </div>
-          <div className="actions">
-            <Button
-              kind="danger-soft"
-              disabled={cancelBusy}
-              onClick={async () => {
-                setCancelBusy(true);
-                setCancelError("");
-                try {
-                  await request("/policy/cancel", "POST", {});
-                  toast("已发出停止媒体清理信号", "info");
-                  notifyTasks();
-                  notifyAudit();
-                } catch (e) {
-                  setCancelError((e as Error).message);
-                } finally {
-                  setCancelBusy(false);
-                }
-              }}
-            >
-              <StopCircle size={14} />
-              {cancelBusy ? "正在停止…" : "停止清理"}
-            </Button>
-            <Button kind="text" onClick={() => openActivityDrawer("tasks")}>
-              任务窗口
-            </Button>
+
+          <div className="progress-stats">
+            <span className="progress-stat-chip">
+              <span>步骤进度</span>
+              <strong>
+                {completedSteps} / {totalSteps || "…"}
+              </strong>
+            </span>
+            <span className="progress-stat-chip accent">
+              <span>累计已清理</span>
+              <strong>{liveTotalDeleted.toLocaleString()} 个文件</strong>
+            </span>
+            {typeof liveCounts?.deleteOldMedia === "number" && (
+              <span className="progress-stat-chip ok">
+                <span>本地媒体</span>
+                <strong>{liveCounts.deleteOldMedia.toLocaleString()} 个</strong>
+              </span>
+            )}
+            {typeof liveCounts?.purgeRemote === "number" && (
+              <span className="progress-stat-chip ok">
+                <span>远程缓存</span>
+                <strong>{liveCounts.purgeRemote.toLocaleString()} 个</strong>
+              </span>
+            )}
           </div>
+
+          {liveSteps.length > 0 && (
+            <div className="live-items-wrap">
+              <div className="live-items-head">
+                <strong>实时清理条目（分档与缓存步骤）</strong>
+                <span className="num">
+                  已完成 {completedSteps}/{liveSteps.length} 步
+                </span>
+              </div>
+              <div className="live-items-list">
+                {liveSteps.map((step: Data, idx: number) => (
+                  <div
+                    className={`live-item-row ${step.status || ""}`}
+                    key={step.id || idx}
+                  >
+                    <span className="live-item-icon">
+                      {step.status === "running" ? (
+                        <LoaderCircle size={14} className="spin" />
+                      ) : step.status === "done" ? (
+                        <CheckCircle2 size={14} />
+                      ) : step.status === "failed" ? (
+                        <AlertCircle size={14} />
+                      ) : (
+                        <CircleDashed size={14} />
+                      )}
+                    </span>
+                    <div className="live-item-main">
+                      <strong title={step.title}>{step.title}</strong>
+                      {step.error && (
+                        <span className="live-item-err">{step.error}</span>
+                      )}
+                    </div>
+                    <div className="live-item-meta">
+                      {step.status === "running" ? (
+                        <Badge tone="amber">清理中…</Badge>
+                      ) : step.status === "done" ? (
+                        <Badge tone="green">
+                          清理 {(step.deleted ?? 0).toLocaleString()} 个
+                        </Badge>
+                      ) : step.status === "failed" ? (
+                        <Badge tone="red">失败</Badge>
+                      ) : (
+                        <Badge>等待中</Badge>
+                      )}
+                      {typeof step.durationMs === "number" && (
+                        <span>{fmtDuration(step.durationMs)}</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
       <ErrorBox error={result.error || cancelError} />
@@ -1632,73 +1886,159 @@ function PolicyForm({
             <strong>
               {value.enabled ? fmtDate(value.nextRun) : "策略未启用"}
             </strong>
-            {value.lastResult && (
-              <>
-                <span>最近结果</span>
-                <div className="inline">
-                  <Badge
-                    tone={
-                      value.lastResult.ok
-                        ? "green"
-                        : value.lastResult.canceled
-                          ? "amber"
-                          : "red"
-                    }
+            {value.lastResult && (() => {
+              const lr = value.lastResult;
+              const localCount = lr.counts?.deleteOldMedia;
+              const remoteCount = lr.counts?.purgeRemote;
+              const totalDeleted =
+                typeof lr.totalDeleted === "number"
+                  ? lr.totalDeleted
+                  : Number(localCount || 0) + Number(remoteCount || 0);
+              const resultSteps: Data[] = Array.isArray(lr.steps)
+                ? lr.steps
+                : [];
+              const deletedSamples: string[] = Array.isArray(lr.deletedMedia)
+                ? lr.deletedMedia
+                : [];
+              return (
+                <>
+                  <div
+                    className={`final-summary-card ${lr.ok ? "ok" : "err"}`}
                   >
-                    {value.lastResult.ok
-                      ? "成功"
-                      : value.lastResult.canceled
-                        ? "已取消"
-                        : "失败 / 部分完成"}
-                  </Badge>
-                  {typeof value.lastResult.durationMs === "number" && (
-                    <small className="muted num">
-                      耗时 {fmtDuration(value.lastResult.durationMs)}
-                    </small>
-                  )}
-                </div>
-                {value.lastResult.counts &&
-                  (value.lastResult.counts.deleteOldMedia !== undefined ||
-                    value.lastResult.counts.purgeRemote !== undefined) && (
-                    <>
-                      <span>清理数量</span>
-                      <div>
-                        <strong>
-                          本地 {value.lastResult.counts.deleteOldMedia ?? 0} 个 ·
-                          远程缓存 {value.lastResult.counts.purgeRemote ?? 0} 个
-                        </strong>
-                        {value.lastResult.ok &&
-                          value.lastResult.counts.deleteOldMedia === 0 && (
-                            <small className="muted" style={{ display: "block", marginTop: 4 }}>
-                              本地匹配 0 个：按对象修改时间（LastModified）过滤，若对象近期迁移/上传至 R2/S3 或均小于最小阈值则会跳过。
-                            </small>
-                          )}
-                        {Array.isArray(value.lastResult.counts.localTiers) &&
-                          value.lastResult.counts.localTiers.length > 1 && (
-                            <div className="tier-breakdown">
-                              {value.lastResult.counts.localTiers.map(
-                                (t: Data, i: number) => (
-                                  <small className="num" key={i}>
-                                    {t.label ? `${t.label} · ` : ""}
-                                    {fmtTierSize(t.sizeGt)}（{t.days}天）：
-                                    {t.deleted ?? 0} 个
-                                  </small>
-                                ),
-                              )}
-                            </div>
-                          )}
+                    <div className="final-summary-top">
+                      <div className="final-summary-hero">
+                        <strong>{totalDeleted.toLocaleString()} 个</strong>
+                        <span>最终清理媒体文件总数</span>
                       </div>
-                    </>
-                  )}
-                {value.lastResult.error && (
-                  <ErrorBox error={value.lastResult.error} />
-                )}
-                <details className="raw">
-                  <summary>查看原始执行结果</summary>
-                  <JsonView value={value.lastResult} />
-                </details>
-              </>
-            )}
+                      <div className="inline">
+                        <Badge
+                          tone={
+                            lr.ok ? "green" : lr.canceled ? "amber" : "red"
+                          }
+                        >
+                          {lr.ok
+                            ? "执行成功"
+                            : lr.canceled
+                              ? "已取消"
+                              : "失败 / 部分完成"}
+                        </Badge>
+                        {typeof lr.durationMs === "number" && (
+                          <small className="muted num">
+                            耗时 {fmtDuration(lr.durationMs)}
+                          </small>
+                        )}
+                      </div>
+                    </div>
+
+                    {(localCount !== undefined || remoteCount !== undefined) && (
+                      <div className="progress-stats">
+                        {localCount !== undefined && (
+                          <span className="progress-stat-chip ok">
+                            <span>本地媒体</span>
+                            <strong>{Number(localCount).toLocaleString()} 个</strong>
+                          </span>
+                        )}
+                        {remoteCount !== undefined && (
+                          <span className="progress-stat-chip ok">
+                            <span>远程缓存</span>
+                            <strong>{Number(remoteCount).toLocaleString()} 个</strong>
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {lr.ok && localCount === 0 && (
+                      <p className="final-summary-note">
+                        本地匹配 0 个：按对象修改时间（LastModified）过滤，若对象近期迁移/上传至 R2/S3 或均小于最小阈值则会跳过。
+                      </p>
+                    )}
+
+                    {lr.error && <ErrorBox error={lr.error} />}
+
+                    {resultSteps.length > 0 ? (
+                      <div className="live-items-wrap">
+                        <div className="live-items-head">
+                          <strong>本次清理条目明细</strong>
+                          <span className="num">共 {resultSteps.length} 步</span>
+                        </div>
+                        <div className="live-items-list">
+                          {resultSteps.map((step: Data, i: number) => (
+                            <div
+                              className={`live-item-row ${step.status || ""}`}
+                              key={step.id || i}
+                            >
+                              <span className="live-item-icon">
+                                {step.status === "done" ? (
+                                  <CheckCircle2 size={14} />
+                                ) : step.status === "failed" ? (
+                                  <AlertCircle size={14} />
+                                ) : (
+                                  <CircleDashed size={14} />
+                                )}
+                              </span>
+                              <div className="live-item-main">
+                                <strong title={step.title}>{step.title}</strong>
+                                {step.error && (
+                                  <span className="live-item-err">
+                                    {step.error}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="live-item-meta">
+                                {step.status === "done" ? (
+                                  <Badge tone="green">
+                                    清理 {(step.deleted ?? 0).toLocaleString()} 个
+                                  </Badge>
+                                ) : step.status === "failed" ? (
+                                  <Badge tone="red">失败</Badge>
+                                ) : (
+                                  <Badge>未执行</Badge>
+                                )}
+                                {typeof step.durationMs === "number" && (
+                                  <span>{fmtDuration(step.durationMs)}</span>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      Array.isArray(lr.counts?.localTiers) &&
+                      lr.counts.localTiers.length > 1 && (
+                        <div className="tier-breakdown">
+                          {lr.counts.localTiers.map((t: Data, i: number) => (
+                            <small className="num" key={i}>
+                              {t.label ? `${t.label} · ` : ""}
+                              {fmtTierSize(t.sizeGt)}（{t.days}天）：
+                              {t.deleted ?? 0} 个
+                            </small>
+                          ))}
+                        </div>
+                      )
+                    )}
+
+                    {deletedSamples.length > 0 && (
+                      <details className="media-id-box">
+                        <summary>
+                          查看已删除媒体条目样本（展示前 {deletedSamples.length}{" "}
+                          个）
+                        </summary>
+                        <div className="media-id-pills">
+                          {deletedSamples.map((id) => (
+                            <code key={id}>{id}</code>
+                          ))}
+                        </div>
+                      </details>
+                    )}
+                  </div>
+
+                  <details className="raw">
+                    <summary>查看原始执行结果</summary>
+                    <JsonView value={lr} />
+                  </details>
+                </>
+              );
+            })()}
           </div>
         </Panel>
         {Array.isArray(value.history) && value.history.length > 0 && (
@@ -1720,8 +2060,14 @@ function PolicyForm({
                   <div className="history-meta">
                     {h.ok ? (
                       <span className="num">
-                        本地 {h.counts?.deleteOldMedia ?? 0} · 远程缓存{" "}
-                        {h.counts?.purgeRemote ?? 0}
+                        共清理{" "}
+                        {(
+                          h.totalDeleted ??
+                          Number(h.counts?.deleteOldMedia || 0) +
+                            Number(h.counts?.purgeRemote || 0)
+                        ).toLocaleString()}{" "}
+                        个（本地 {h.counts?.deleteOldMedia ?? 0} · 远程缓存{" "}
+                        {h.counts?.purgeRemote ?? 0}）
                       </span>
                     ) : (
                       <span className="history-err">
