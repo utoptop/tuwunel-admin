@@ -103,15 +103,17 @@
 
 采集器格式与 Docker 部署参见 [服务器监测](observability.md)。注册 IP 来自可信成功注册日志，而非 whois；读取配置再次使用字段白名单过滤，不向浏览器返回秘密配置。
 
-## 1.7.5 悬空房间
+## 1.7.8 悬空房间
 
 所有接口均需管理员会话，POST 还需同源和 CSRF 校验。
 
 | 方法 | 路径 | 作用 |
 |---|---|---|
-| POST | `/api/orphan-rooms/preview` | 提交 `{}`。完整扫描房间目录，只返回 `joined_local_members` 明确为零且总人数已知的房间。返回 `planId`、`expiresAt`、`total` 和 `rooms` |
+| POST | `/api/orphan-rooms/preview` | 提交 `{}`。完整扫描房间目录，只返回 `joined_local_members` 明确为零且总人数已知的房间。返回 `planId`、`expiresAt`、`total` 和 `rooms`，空索引单列在 indexes，预检异常见 unavailable 和 issues |
 | POST | `/api/orphan-rooms/run` | 传入 `planId`、已选 `rooms` 的 ID 数组及 `confirm`。选择整个已预检集合时以 `all: true` 替代数组。确认文字须为 `删除 N 个房间`，N 对应实际数量 |
 | GET | `/api/orphan-rooms` | 返回本服务器最近任务。可查询 `running`、`stage`、`processed`、`deleted`、`failed`、`issues`、`media` |
+
+默认只选择普通房间。处理空索引时传 indexOnly=true，确认文字为「删除 N 个空索引」。两种模式不混选，all 只覆盖当前分类。空索引要求目录中的本服及全部加入人数和状态事件数为零，详情与成员接口均明确返回 404 M_NOT_FOUND，本地及远端媒体引用为空。清理前重新核对，清理后要求条目已从完整目录消失。空索引任务不删除媒体。无法确认的条目不进入可选集合。
 
 预检绑定会话和服务器，返回 `serverTime` 与 `expiresAt`，有效期为 10 分钟。每个 `planId` 只能提交一次。如果仍有未选房间，启动响应额外返回仅供该会话使用的 `nextPlanId`，不会出现在共享进度中。该标识只覆盖原预检中未提交的房间，有效期不延长。仅在同一任务结束且所有选中房间删除成功时使用该标识继续。发生冲突、部分失败或过期时重新预检，禁止自动重复删除请求。同一会话的新预检替换旧预检。任务与历史保留和单房间清理互斥。预检和进度仅驻留内存，逐房结果记录在审计日志。后台任务不会因关闭页面而取消。
 

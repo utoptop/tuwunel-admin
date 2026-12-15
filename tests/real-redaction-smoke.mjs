@@ -604,8 +604,12 @@ try {
   const unique = await upload(token),
     shared = await upload(token),
     other = await upload(observer),
+    roomAvatar = await upload(token),
     avatar = await upload(token);
-  for (const url of [unique, shared, other, avatar]) {
+  await client(pathFor(orphan) + "state/m.room.avatar", "PUT", {
+    url: roomAvatar,
+  });
+  for (const url of [unique, shared, other, avatar, roomAvatar]) {
     await client(
       pathFor(orphan) + "send/m.room.message/" + crypto.randomUUID(),
       "PUT",
@@ -671,7 +675,7 @@ try {
   assert.equal(report.issues[0].roomId, rejoined);
   assert.equal(report.deleted, 1);
   assert.equal(report.media.deleted, 1, JSON.stringify(report));
-  assert.equal(report.media.kept, 3);
+  assert.equal(report.media.kept, 4);
   await api("/orphan-rooms/run", "POST", run, 409);
   const inspect = (path) =>
     matrix("/_synapse/admin/v1/" + path, "GET", undefined, token);
@@ -683,14 +687,39 @@ try {
     (await inspect("rooms/" + encodeURIComponent(rejoined))).status,
     200,
   );
-  for (const url of [unique, shared, other, avatar]) {
+  for (const url of [unique, shared, other, avatar, roomAvatar]) {
     assert.equal(
       (await inspect("media/" + url.slice(6))).status,
       url === unique ? 404 : 200,
     );
   }
   console.log(
-    "Orphan cleanup verified. Rejoined room, avatar, shared and third-party media protected. Unique file removed.",
+    "Orphan cleanup verified. Rejoined room, user and room avatars, shared and third-party media protected. Unique file removed.",
+  );
+  // Exercise the same upstream age/size + keep_profiles operation as the
+  // scheduler against genuine user/room avatars and an eligible ordinary file.
+  await client(room + "state/m.room.avatar", "PUT", { url: roomAvatar });
+  const toExpire = await upload(token);
+  await api("/media/sweep", "POST", {
+    kind: "local",
+    beforeTs: Date.now() + 5000,
+    sizeGt: 0,
+    keepProfiles: true,
+    confirm: true,
+  });
+  let result;
+  for (let i = 0; i < 200; i++) {
+    result = await api("/media/sweep");
+    if (!result.running) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.equal(result.lastResult?.ok, true, JSON.stringify(result.lastResult));
+  assert.equal((await inspect("media/" + toExpire.slice(6))).status, 404);
+  for (const url of [roomAvatar, avatar]) {
+    assert.equal((await inspect("media/" + url.slice(6))).status, 200);
+  }
+  console.log(
+    "Local media retention verified. Eligible attachment expired, current room and profile avatars remained available.",
   );
 } finally {
   await app.stop();

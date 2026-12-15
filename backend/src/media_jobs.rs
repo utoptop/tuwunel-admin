@@ -186,7 +186,10 @@ pub(crate) async fn avatars(s: &Session) -> Result<HashSet<String>> {
     use crate::history::orphans::directory;
     let mut protected = HashSet::new();
     let incomplete = || AppError::new(502, "未能完整核对头像，已停止清理");
-    for room in directory(s, false).await?.keys() {
+    for (room, row) in &directory(s, false).await? {
+        if crate::history::orphans::empty_index(s, room, row).await? {
+            continue;
+        }
         let path = format!("/_synapse/admin/v1/rooms/{}/state", encode(room));
         let state = s.matrix.request(&s.token, Method::GET, &path, None).await?;
         let events = state["state"].as_array().ok_or_else(incomplete)?;

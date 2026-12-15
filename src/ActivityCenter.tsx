@@ -445,8 +445,8 @@ export function ActivityDrawer({
                   <div className={`drawer-task-card ${orphan.running ? "running" : orphan.ok ? "" : "failed"}`}>
                     <div className="drawer-task-top">
                       <div className="drawer-task-info">
-                        <strong>悬空房间 · {orphan.stage}</strong>
-                        <small>已处理 {orphan.processed} / {orphan.total} · 已删除 {orphan.deleted} 个房间</small>
+                        <strong>{orphan.indexOnly?"空索引":"悬空房间"} · {orphan.stage}</strong>
+                        <small>已处理 {orphan.processed} / {orphan.total} · 已删除 {orphan.deleted} 个{orphan.indexOnly?"空索引":"房间"}</small>
                       </div>
                       <Button kind="text" onClick={() => { onClose(); navigate("rooms", "orphans"); }}>查看结果</Button>
                     </div>

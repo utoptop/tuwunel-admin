@@ -7,6 +7,7 @@ use super::*;
 pub(super) struct Inventory {
     local: HashMap<String, HashSet<String>>,
     remote: HashSet<String>,
+    avatars: HashSet<String>,
     encrypted: usize,
 }
 fn local_id<'a>(uri: &'a str, server: &str) -> Option<&'a str> {
@@ -19,7 +20,7 @@ fn local_id<'a>(uri: &'a str, server: &str) -> Option<&'a str> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
     .then_some(id)
 }
-async fn references(s: &Session, id: &str) -> Result<Value> {
+pub(super) async fn references(s: &Session, id: &str) -> Result<Value> {
     let data = get(s, &format!("/_synapse/admin/v1/room/{}/media", encode(id))).await?;
     for name in ["local", "remote"] {
         if !data[name]
@@ -66,21 +67,25 @@ pub(super) async fn inventory(s: &Session, server: &str, id: &str) -> Result<Inv
             if e.get("room_id").is_some_and(|room| room != id) {
                 return Err(incomplete());
             }
+            let content = &e["content"];
+            match e["type"].as_str() {
+                Some("m.room.avatar") => {
+                    out.protect_avatar(&content["url"]);
+                    out.protect_avatar(&content["info"]["thumbnail_url"]);
+                    continue;
+                }
+                Some("m.room.member") => {
+                    out.protect_avatar(&content["avatar_url"]);
+                    continue;
+                }
+                _ => {}
+            }
             let Some(sender) = e["sender"].as_str().filter(|u| sender_is_local(u, server)) else {
                 continue;
             };
-            let content = &e["content"];
             if !matches!(
                 e["type"].as_str(),
-                Some(
-                    "m.room.message"
-                        | "m.sticker"
-                        | "m.room.avatar"
-                        | "m.image"
-                        | "m.video"
-                        | "m.audio"
-                        | "m.file"
-                )
+                Some("m.room.message" | "m.sticker" | "m.image" | "m.video" | "m.audio" | "m.file")
             ) {
                 continue;
             }
@@ -128,8 +133,15 @@ fn protect(value: &Value, files: &mut HashMap<String, HashSet<String>>) {
 }
 
 impl Inventory {
+    pub(super) fn protect_avatar(&mut self, url: &Value) {
+        if let Some(mxc) = url.as_str().filter(|s| s.starts_with("mxc://")) {
+            self.avatars.insert(mxc.to_owned());
+        }
+    }
+
     pub(super) fn merge(&mut self, other: Self) {
         self.remote.extend(other.remote);
+        self.avatars.extend(other.avatars);
         for (uri, owners) in other.local {
             self.local.entry(uri).or_default().extend(owners)
         }
@@ -140,12 +152,16 @@ impl Inventory {
     }
 
     async fn exclude_references(&mut self, s: &Session) -> Result<()> {
-        self.local.retain(|_, owners| !owners.is_empty());
+        self.local
+            .retain(|uri, owners| !owners.is_empty() && !self.avatars.contains(uri));
         if self.local.is_empty() {
             return Ok(());
         }
         let rooms = directory(s, false).await?;
-        for id in rooms.keys() {
+        for (id, row) in &rooms {
+            if empty_index(s, id, row).await? {
+                continue;
+            }
             let refs = references(s, id).await?;
             protect(&refs["local"], &mut self.local);
             if self.local.is_empty() {
@@ -234,6 +250,18 @@ async fn delete_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn protects_avatars_referenced_across_removed_rooms() {
+        let mut original = Inventory::default();
+        original.protect_avatar(&json!("mxc://test/shared"));
+        let mut second = Inventory::default();
+        second.local.insert(
+            "mxc://test/shared".into(),
+            HashSet::from(["@a:test".into()]),
+        );
+        original.merge(second);
+        assert!(original.avatars.contains("mxc://test/shared"));
+    }
     #[test]
     fn only_opaque_local_ids_can_be_deleted() {
         for uri in [

@@ -19,11 +19,15 @@ type Candidate = {
   alias?: string;
   remote: number;
   encrypted: boolean;
+  indexOnly?: boolean;
 };
 type Plan = {
   planId: string;
   total: number;
   rooms: Candidate[];
+  indexes?: Candidate[];
+  unavailable?: number;
+  issues?: { roomId: string; message: string }[];
   expiresAt: number;
 };
 
@@ -60,6 +64,7 @@ function Icon({ room, homeserver }: { room: Candidate; homeserver: string }) {
 
 export function OrphanRooms({ session }: { session: Session }) {
   const [plan, setPlan] = useState<Plan | null>(null),
+    [indexOnly, setIndexOnly] = useState(false),
     [job, setJob] = useState<Data>({}),
     [busy, setBusy] = useState("initial"),
     [error, setError] = useState(""),
@@ -73,12 +78,14 @@ export function OrphanRooms({ session }: { session: Session }) {
   const pending = useRef<{ jobId: string; remaining: Plan } | null>(null);
   const generation = useRef(0);
   const recovery = useRef("");
+  const kind = indexOnly ? "空索引" : "房间";
+  const entries = (indexOnly ? plan?.indexes : plan?.rooms) ?? [];
   const filtered = useMemo(() => {
     const term = query.trim().toLowerCase();
-    return (plan?.rooms || []).filter((r) =>
+    return entries.filter((r) =>
       [r.name, r.alias, r.roomId].some((v) => v?.toLowerCase().includes(term)),
     );
-  }, [plan, query]);
+  }, [entries, query]);
   const rows = filtered.slice(0, limit);
   useEffect(() => {
     const end = more.current;
@@ -94,9 +101,9 @@ export function OrphanRooms({ session }: { session: Session }) {
   }, [limit, filtered]);
   const all =
     filtered.length > 0 && filtered.every((r) => picked.has(r.roomId));
-  const phrase = "删除 " + picked.size + " 个房间";
+  const phrase = "删除 " + picked.size + " 个" + kind;
   const locked = !!busy || !!job.running;
-  const selected = plan?.rooms.filter((r) => picked.has(r.roomId)) || [];
+  const selected = entries.filter((r) => picked.has(r.roomId));
   async function scan(reason = "") {
     const epoch = ++generation.current;
     pending.current = null;
@@ -202,7 +209,8 @@ export function OrphanRooms({ session }: { session: Session }) {
     try {
       const next = await request("/orphan-rooms/run", "POST", {
         planId: plan.planId,
-        ...(selected.length === plan.rooms.length
+        indexOnly,
+        ...(selected.length === entries.length
           ? { all: true }
           : { rooms: selected.map((r) => r.roomId) }),
         confirm,
@@ -214,7 +222,9 @@ export function OrphanRooms({ session }: { session: Session }) {
             ...plan,
             planId: next.nextPlanId,
             total: plan.total - selected.length,
-            rooms: plan.rooms.filter((r) => !picked.has(r.roomId)),
+            [indexOnly ? "indexes" : "rooms"]: entries.filter(
+              (r) => !picked.has(r.roomId),
+            ),
           },
         };
       }
@@ -285,7 +295,9 @@ export function OrphanRooms({ session }: { session: Session }) {
               ? "已处理 " + job.processed + " / " + job.total
               : "已删除 " +
                 job.deleted +
-                " 个房间，跳过或未核实 " +
+                (job.indexOnly
+                  ? " 个空索引，跳过或未核实 "
+                  : " 个房间，跳过或未核实 ") +
                 job.failed +
                 " 个"}
           </div>
@@ -295,20 +307,64 @@ export function OrphanRooms({ session }: { session: Session }) {
       {plan && (
         <section className="ret-card">
           <div className="ret-head">
-            <h3>悬空房间 · {plan.rooms.length}</h3>
+            <h3>扫描结果</h3>
             <small>
               共 {plan.total} 个房间 · 预检有效至 {fmtDate(plan.expiresAt)}
             </small>
           </div>
-          {plan.rooms.length === 0 && (
-            <div className="orphan-empty">当前没有悬空房间</div>
+          <div className="tabs orphan-tabs" role="group" aria-label="清理对象">
+            {[false, true].map((index) => (
+              <button
+                type="button"
+                key={String(index)}
+                disabled={locked}
+                className={index === indexOnly ? "active" : ""}
+                aria-pressed={index === indexOnly}
+                onClick={() => {
+                  if (index === indexOnly) return;
+                  setIndexOnly(index);
+                  setPicked(new Set());
+                  setConfirm(null);
+                  setLimit(40);
+                  setQuery("");
+                  list.current?.scrollTo(0, 0);
+                }}
+              >
+                {index ? "空索引" : "悬空房间"} ·{" "}
+                {index ? (plan.indexes?.length ?? 0) : plan.rooms.length}
+              </button>
+            ))}
+          </div>
+          {indexOnly && (
+            <small>
+              这些目录记录没有房间事件、成员或媒体引用。仅清理已核实的空索引，不执行附件删除。
+            </small>
           )}
-          {plan.rooms.length > 0 && (
+          {!!plan.unavailable && (
+            <details className="ret-disclosure">
+              <summary>
+                有 {plan.unavailable} 个条目无法核实，已从可选列表排除
+              </summary>
+              {plan.issues?.map((i) => (
+                <p key={i.roomId}>
+                  {i.roomId} · {i.message}
+                </p>
+              ))}
+            </details>
+          )}
+          {entries.length === 0 && (
+            <div className="orphan-empty">
+              {indexOnly ? "没有可清理的空索引" : "没有可清理的悬空房间"}
+            </div>
+          )}
+          {entries.length > 0 && (
             <>
               <input
                 type="search"
-                aria-label="筛选悬空房间"
-                placeholder="搜索房间名、别名或 ID"
+                aria-label={indexOnly ? "筛选空索引" : "筛选悬空房间"}
+                placeholder={
+                  indexOnly ? "搜索房间 ID" : "搜索房间名、别名或 ID"
+                }
                 value={query}
                 onChange={(e) => {
                   setQuery(e.target.value);
@@ -351,13 +407,27 @@ export function OrphanRooms({ session }: { session: Session }) {
                         checked={picked.has(r.roomId)}
                         onChange={(e) => toggle([r], e.target.checked)}
                       />
-                      <Icon room={r} homeserver={session.homeserver} />
+                      {indexOnly ? (
+                        <span>
+                          <Globe2 size={18} />
+                        </span>
+                      ) : (
+                        <Icon room={r} homeserver={session.homeserver} />
+                      )}
                       <span>
-                        <b>{r.name || r.alias || "未命名房间"}</b>
+                        <b>
+                          {indexOnly
+                            ? "空索引"
+                            : r.name || r.alias || "未命名房间"}
+                        </b>
                         <small>{r.roomId}</small>
                       </span>
                       <Badge>
-                        {r.remote ? "远端 " + r.remote + " 人" : "无成员"}
+                        {indexOnly
+                          ? "无事件"
+                          : r.remote
+                            ? "远端 " + r.remote + " 人"
+                            : "无成员"}
                         {r.encrypted ? " · 加密" : ""}
                       </Badge>
                     </label>
@@ -406,10 +476,14 @@ export function OrphanRooms({ session }: { session: Session }) {
           <div className="ret-metrics">
             {[
               ["已处理", job.processed + "/" + job.total],
-              ["已删除房间", job.deleted],
+              [job.indexOnly ? "已清理索引" : "已删除房间", job.deleted],
               ["跳过或未核实", job.failed],
-              ["删除附件", job.media?.deleted ?? "—"],
-              ["附件原大小", job.media ? bytes(job.media.bytes) : "—"],
+              ...(job.indexOnly
+                ? []
+                : [
+                    ["删除附件", job.media?.deleted ?? "—"],
+                    ["附件原大小", job.media ? bytes(job.media.bytes) : "—"],
+                  ]),
             ].map(([k, v]) => (
               <div key={k}>
                 <small>{k}</small>
@@ -417,7 +491,7 @@ export function OrphanRooms({ session }: { session: Session }) {
               </div>
             ))}
           </div>
-          {job.media && (
+          {job.media && !job.indexOnly && (
             <small>
               保留 {job.media.kept} 个本地附件，删除未核实 {job.media.failed}{" "}
               个，远端引用 {job.media.remote} 个，加密房间{" "}
@@ -427,7 +501,7 @@ export function OrphanRooms({ session }: { session: Session }) {
           <ErrorBox error={job.media?.error} />
           {job.issues?.length > 0 && (
             <details className="ret-disclosure">
-              <summary>查看异常房间（最多 40 条）</summary>
+              <summary>查看异常条目（最多 40 条）</summary>
               {job.issues.map((i: Data) => (
                 <p key={i.roomId}>
                   {i.roomId} · {i.message}
@@ -438,21 +512,30 @@ export function OrphanRooms({ session }: { session: Session }) {
         </section>
       )}
       {confirm !== null && (
-        <Modal title="永久删除悬空房间" onClose={closeConfirmation}>
+        <Modal
+          title={indexOnly ? "清理空索引" : "永久删除悬空房间"}
+          onClose={closeConfirmation}
+        >
           <div className="modal-body retention">
             <p>
-              将删除以下房间在本机的历史与状态，并清理可核实的独占本地附件。操作不可撤销。
+              {indexOnly
+                ? "将从本机目录清理以下空索引。执行前会复查，发现房间重新出现或存在媒体引用时自动跳过。"
+                : "将删除以下房间在本机的历史与状态，并清理可核实的独占上传附件。操作不可撤销。"}
             </p>
             <div className="orphan-confirm">
               {selected.map((r) => (
                 <div key={r.roomId}>
-                  <b>{r.name || r.alias || "未命名房间"}</b>
+                  <b>
+                    {indexOnly ? "空索引" : r.name || r.alias || "未命名房间"}
+                  </b>
                   <small>{r.roomId}</small>
                 </div>
               ))}
             </div>
             <small>
-              保留其他房间引用的文件、头像和无法确认归属的附件。加密内容、远端缓存及其他服务器或设备的副本无法保证清除。
+              {indexOnly
+                ? "操作不可撤销。清理后将重新核对目录。"
+                : "保留其他房间引用的文件、头像和无法确认归属的附件。加密内容、远端缓存及其他服务器或设备的副本无法保证清除。"}
             </small>
             <label className="field">
               <span>输入「{phrase}」确认</span>

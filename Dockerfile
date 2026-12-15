@@ -25,7 +25,7 @@ RUN --mount=type=cache,id=tuwunel-admin-crates-${TARGETARCH},target=/usr/local/c
 FROM debian:bookworm-slim AS runtime
 LABEL org.opencontainers.image.title="Tuwunel Admin" \
       org.opencontainers.image.description="Rust-powered Matrix Tuwunel administration console" \
-      org.opencontainers.image.version="1.7.7" \
+      org.opencontainers.image.version="1.7.8" \
       org.opencontainers.image.source="https://github.com/utoptop/tuwunel-admin" \
       org.opencontainers.image.licenses="MIT"
 WORKDIR /app

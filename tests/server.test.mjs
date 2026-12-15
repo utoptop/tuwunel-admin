@@ -2141,3 +2141,168 @@ test("orphan cleanup rotates the private token for untouched rooms without anoth
   assert.deepEqual([...removed], ["!first:test", "!second:remote"]);
   assert.equal(scans, 1);
 });
+
+async function waitForOrphanJob(f) {
+  for (let i = 0; i < 120; i++) {
+    const job = (await f.call("/orphan-rooms")).data;
+    if (!job.running) return job;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.fail("orphan task timeout");
+}
+test("orphan checks accept slash MXIDs as member data but never accept local or incomplete lists", async (t) => {
+  const f = await setupRoom(t, []);
+  const rows = [
+    "!remote:else",
+    "!local:else",
+    "!partial:else",
+    "!duplicate:else",
+  ].map((room_id) => ({
+    room_id,
+    joined_members: 2644,
+    joined_local_members: 0,
+    state_events: 6092,
+  }));
+  const removed = [];
+  f.upstream.orphan.handle = ({ path, method }, send) => {
+    if (path === "/_synapse/admin/v1/rooms") {
+      send({ total_rooms: rows.length, rooms: rows });
+      return true;
+    }
+    const row = rows.find((x) => path.split("/").includes(x.room_id));
+    if (!row) return false;
+    if (method === "DELETE") {
+      removed.push(row.room_id);
+      send({ kicked_users: [], failed_to_kick_users: [] });
+    } else if (path.endsWith("/media")) send({ local: [], remote: [] });
+    else if (path.endsWith("/members")) {
+      const members = Array.from(
+        { length: 2644 },
+        (_, i) => "@u" + i + ":remote",
+      );
+      members[0] = "@a/b=1:remote";
+      members[1] = "@with/+slash:remote:8448";
+      members[7] = "@legacy~account:else.example";
+      members[8] = "@:historical.example";
+      if (row === rows[1]) members[2] = "@local/member:TEST";
+      if (row === rows[2]) members.pop();
+      if (row === rows[3]) members[5] = members[4];
+      send({ members, total: 2644 });
+    } else if (removed.includes(row.room_id))
+      send({ errcode: "M_NOT_FOUND" }, 404);
+    else send(row);
+    return true;
+  };
+  const { data } = await f.call("/orphan-rooms/preview", "POST", {});
+  assert.equal(
+    (
+      await f.call("/orphan-rooms/run", "POST", {
+        planId: data.planId,
+        all: true,
+        confirm: "删除 4 个房间",
+      })
+    ).status,
+    200,
+  );
+  const job = await waitForOrphanJob(f);
+  assert.deepEqual(removed, ["!remote:else"]);
+  assert.equal(job.failed, 3);
+  assert.match(job.issues.map((i) => i.message).join(" "), /本服成员/);
+  assert.ok(!f.upstream.calls.some((c) => c.path.includes("a/b")));
+});
+test("orphan index cleanup requires separate confirmation, stable empty proofs and removal from directory", async (t) => {
+  const f = await setupRoom(t, []);
+  const base = "/_synapse/admin/v1/rooms",
+    route = "/orphan-rooms";
+  const rows = [
+    "!index:test",
+    "!changed:test",
+    "!still:test",
+    "!refs:test",
+    "!unrecognized:test",
+    "!live:test",
+    "!notempty:test",
+  ].map((room_id) => ({
+    room_id,
+    joined_local_members: 0,
+    joined_members: 0,
+    state_events: 0,
+  }));
+  const removed = [],
+    attempted = [];
+  f.upstream.orphan.handle = ({ path, method }, send) => {
+    if (path === base) {
+      const current = rows.filter((row) => !removed.includes(row.room_id));
+      send({ total_rooms: current.length, rooms: current });
+      return true;
+    }
+    const row = rows.find((x) => path.split("/").includes(x.room_id));
+    if (!row) return false;
+    if (method === "DELETE") {
+      attempted.push(row.room_id);
+      if (row !== rows[2]) removed.push(row.room_id);
+      send({ kicked_users: [], failed_to_kick_users: [] });
+    } else if (path.endsWith("/media")) {
+      send({
+        local: row === rows[3] ? ["mxc://test/still-used"] : [],
+        remote: [],
+      });
+    } else if (row === rows[4]) send({ errcode: "M_UNRECOGNIZED" }, 404);
+    else if (row === rows[5]) send(row);
+    else if (row === rows[6] && path.endsWith("/members"))
+      send({ members: ["@a:test"], total: 1 });
+    else send({ errcode: "M_NOT_FOUND", error: "Room not found" }, 404);
+    return true;
+  };
+  const { data } = await f.call(route + "/preview", "POST", {});
+  assert.deepEqual(
+    data.rooms.map((x) => x.roomId),
+    ["!live:test"],
+  );
+  assert.deepEqual(
+    data.indexes.map((x) => x.roomId),
+    ["!changed:test", "!index:test", "!still:test"],
+  );
+  assert.equal(data.unavailable, 3);
+  const run = (args) =>
+    f.call(route + "/run", "POST", { planId: data.planId, ...args });
+  assert.equal(
+    (await run({ rooms: [rows[0].room_id], confirm: "删除 1 个房间" })).status,
+    409,
+  );
+  assert.equal(
+    (
+      await run({
+        rooms: [rows[5].room_id],
+        indexOnly: true,
+        confirm: "删除 1 个空索引",
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (await run({ all: true, indexOnly: true, confirm: "删除 3 个房间" }))
+      .status,
+    400,
+  );
+  rows[1].joined_local_members = 1;
+  const start = await run({
+    all: true,
+    indexOnly: true,
+    confirm: "删除 3 个空索引",
+  });
+  assert.equal(start.status, 200);
+  assert.ok(start.data.nextPlanId);
+  const result = await waitForOrphanJob(f);
+  assert.equal(result.indexOnly, true);
+  assert.equal(result.deleted, 1);
+  assert.equal(result.failed, 2);
+  assert.ok(result.issues.some((i) => i.message.includes("仍列出")));
+  assert.deepEqual(attempted, ["!index:test", "!still:test"]);
+  assert.ok(
+    f.upstream.calls
+      .filter((c) => c.method === "DELETE")
+      .every((c) => c.path.startsWith(base + "/")),
+  );
+  assert.ok(!f.upstream.calls.some((c) => c.path.endsWith("/state")));
+});
