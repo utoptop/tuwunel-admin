@@ -96,9 +96,14 @@
 
 媒体任务默认开启 `keepAvatar: true`：清理前先读取 `GET /_synapse/admin/v2/users/{user_id}` 提取用户当前 `avatar_url`，再分页枚举并并发调用 `DELETE /_synapse/admin/v1/media/{server_name}/{media_id}` 精准跳过头像文件（读取资料失败则直接中止以防误删）；显式关闭 `keepAvatar` 或用户无本地头像时，使用批量 `DELETE /_synapse/admin/v1/users/{user_id}/media?from=0&limit=100` 循环清空。文件总量不设 100 个上限，最多并行 3 位用户。当前服务器只允许一个批量媒体或桥接清理任务运行。失败保留已删除计数，重试只处理仍存在的文件；退出/权限失效或服务重启会中断任务，重启不自动恢复不可逆操作。任务完成、部分失败、取消与中断均有不同状态。
 
+`GET /api/observability` 不带参数仍返回完整快照。可用 `view=metrics`、`view=configuration` 或 `view=registration` 分别读取运行指标、服务器配置或注册审计。各视图均核对管理员登录身份、服务器地址和 Matrix 域名。配置沿用字段白名单。
+
+- 指标首屏读取 `snapshot.history`。后续请求可加 `since=<最后一个样本的 at 毫秒时间戳>`。当 `snapshot.historyDelta` 为真时追加样本，并仅保留最后 `snapshot.historyCount` 条。游标移出窗口、采集器重启或时间戳乱序时用返回的完整窗口替换本地历史。
+- `POST /api/observability/account` 接受 `user_id`，校验同源和 CSRF，仅返回注册审计可用性和该账号的 `creation`。没有该记录时不提供 IP。
+
 采集器格式与 Docker 部署参见 [服务器监测](observability.md)。注册 IP 来自可信成功注册日志，而非 whois；读取配置再次使用字段白名单过滤，不向浏览器返回秘密配置。
 
-## 1.7.4 悬空房间
+## 1.7.5 悬空房间
 
 所有接口均需管理员会话，POST 还需同源和 CSRF 校验。
 
@@ -108,7 +113,7 @@
 | POST | `/api/orphan-rooms/run` | 传入 `planId`、已选 `rooms` 的 ID 数组及 `confirm`。选择整个已预检集合时以 `all: true` 替代数组。确认文字须为 `删除 N 个房间`，N 对应实际数量 |
 | GET | `/api/orphan-rooms` | 返回本服务器最近任务。可查询 `running`、`stage`、`processed`、`deleted`、`failed`、`issues`、`media` |
 
-预检绑定会话和服务器，10 分钟有效，仅可使用一次。同一会话的新预检替换旧预检。任务与历史保留和单房间清理互斥。预检和进度仅驻留内存，逐房结果记录在审计日志。后台任务不会因关闭页面而取消。
+预检绑定会话和服务器，返回 `serverTime` 与 `expiresAt`，有效期为 10 分钟。每个 `planId` 只能提交一次。如果仍有未选房间，启动响应额外返回仅供该会话使用的 `nextPlanId`，不会出现在共享进度中。该标识只覆盖原预检中未提交的房间，有效期不延长。仅在同一任务结束且所有选中房间删除成功时使用该标识继续。发生冲突、部分失败或过期时重新预检，禁止自动重复删除请求。同一会话的新预检替换旧预检。任务与历史保留和单房间清理互斥。预检和进度仅驻留内存，逐房结果记录在审计日志。后台任务不会因关闭页面而取消。
 
 删除前复查房间详情、完整成员名单和本服人数。原生 `DELETE /_synapse/admin/v1/rooms/{room_id}` 使用 `purge: true` 与 `block: false`。无原子条件删除，服务器可能在最后检查后接受新的加入。遇到踢人回执或删除后未返回 `404 M_NOT_FOUND` 时报告异常，不把该房间的文件纳入清理。
 

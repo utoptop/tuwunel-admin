@@ -48,9 +48,11 @@ export async function request(
   path: string,
   method = "GET",
   body?: unknown,
+  signal?: AbortSignal,
 ): Promise<any> {
   const response = await fetch("/api" + path, {
     method,
+    signal,
     credentials: "same-origin",
     headers: {
       ...(body === undefined ? {} : { "Content-Type": "application/json" }),

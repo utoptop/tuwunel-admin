@@ -505,7 +505,7 @@ export default function Login({ onLogin }: { onLogin: (s: Session) => void }) {
 
       <footer className="access-footer">
         <span>
-          Tuwunel Admin <b>v{config.data?.version || "1.7.4"}</b>
+          Tuwunel Admin <b>v{config.data?.version || "1.7.5"}</b>
         </span>
         <span>开放连接 · 自主管理</span>
       </footer>

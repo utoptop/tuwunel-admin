@@ -12,7 +12,6 @@ import {
 } from "./api";
 import { Badge, Button, ErrorBox, Modal } from "./ui";
 import Avatar from "./Avatar";
-import { InfiniteEnd, useInfinite } from "./infinite";
 
 type Candidate = {
   roomId: string;
@@ -59,88 +58,145 @@ function Icon({ room, homeserver }: { room: Candidate; homeserver: string }) {
   );
 }
 
-export function OrphanRooms({
-  session,
-  onChange,
-}: {
-  session: Session;
-  onChange: () => void;
-}) {
+export function OrphanRooms({ session }: { session: Session }) {
   const [plan, setPlan] = useState<Plan | null>(null),
     [job, setJob] = useState<Data>({}),
-    [busy, setBusy] = useState(""),
-    [error, setError] = useState("");
-  const [picked, setPicked] = useState(new Set<string>()),
+    [busy, setBusy] = useState("initial"),
+    [error, setError] = useState(""),
+    [picked, setPicked] = useState(new Set<string>()),
     [query, setQuery] = useState(""),
+    [limit, setLimit] = useState(40),
     [confirm, setConfirm] = useState<string | null>(null);
-  const changed = useRef(onChange);
-  changed.current = onChange;
+  const list = useRef<HTMLDivElement>(null);
+  const more = useRef<HTMLDivElement>(null);
+  const single = useRef(false);
+  const pending = useRef<{ jobId: string; remaining: Plan } | null>(null);
+  const generation = useRef(0);
+  const recovery = useRef("");
   const filtered = useMemo(() => {
     const term = query.trim().toLowerCase();
     return (plan?.rooms || []).filter((r) =>
       [r.name, r.alias, r.roomId].some((v) => v?.toLowerCase().includes(term)),
     );
   }, [plan, query]);
-  const rows = useInfinite(
-    async (from) => ({
-      rooms: filtered.slice(from, from + 40),
-      next: from + 40 < filtered.length ? from + 40 : null,
-    }),
-    "rooms",
-    "next",
-    "roomId",
-    [filtered],
-  );
+  const rows = filtered.slice(0, limit);
+  useEffect(() => {
+    const end = more.current;
+    if (!end || limit >= filtered.length) return;
+    const watcher = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) setLimit((n) => n + 40);
+      },
+      { root: list.current, rootMargin: "200px" },
+    );
+    watcher.observe(end);
+    return () => watcher.disconnect();
+  }, [limit, filtered]);
   const all =
     filtered.length > 0 && filtered.every((r) => picked.has(r.roomId));
   const phrase = "删除 " + picked.size + " 个房间";
   const locked = !!busy || !!job.running;
   const selected = plan?.rooms.filter((r) => picked.has(r.roomId)) || [];
+  async function scan(reason = "") {
+    const epoch = ++generation.current;
+    pending.current = null;
+    setBusy("scan");
+    setError(reason);
+    setPicked(new Set());
+    setConfirm(null);
+    try {
+      const next = await request("/orphan-rooms/preview", "POST", {});
+      // Keep the TTL relative to server time even on a misconfigured client clock.
+      if (epoch === generation.current)
+        setPlan({
+          ...next,
+          expiresAt:
+            Date.now() + (next.expiresAt - (next.serverTime ?? Date.now())),
+        });
+    } catch (e) {
+      if (epoch === generation.current) {
+        setPlan(null);
+        setError((e as Error).message);
+      }
+    } finally {
+      if (epoch === generation.current) setBusy("");
+    }
+  }
+
+  // Each run consumes its plan. Poll until the job has actually finished
+  // before using the server's single-use continuation for untouched rooms.
+  const [pollVersion, setPollVersion] = useState(0);
   useEffect(() => {
     let live = true,
       timer: number | undefined;
-    async function poll() {
+    const poll = async () => {
       try {
         const result = await request("/orphan-rooms");
         if (!live) return;
+        setError("");
         setJob(result);
-        if (!result.running) {
-          if (job.running) {
-            changed.current();
-            notifyAudit();
-            notifyTasks();
-          }
+        if (result.running) {
+          setBusy("");
+          timer = window.setTimeout(poll, 1500);
           return;
+        }
+        const next = pending.current;
+        pending.current = null;
+        if (result.id) {
+          notifyAudit();
+          notifyTasks();
+        }
+        if (
+          next &&
+          next.jobId === result.id &&
+          result.ok &&
+          result.deleted === result.total &&
+          next.remaining.expiresAt > Date.now()
+        ) {
+          setPlan(next.remaining);
+          setBusy("");
+        } else {
+          const reason = recovery.current;
+          recovery.current = "";
+          await scan(reason);
         }
       } catch (e) {
         if (!live) return;
         setError((e as Error).message);
-        if (!job.running) return;
+        timer = window.setTimeout(poll, 4000);
       }
-      timer = window.setTimeout(poll, 1500);
-    }
-    void poll();
+    };
+    timer = window.setTimeout(poll, 0);
     return () => {
       live = false;
       clearTimeout(timer);
+      generation.current++;
     };
-  }, [job.id, job.running]);
-  async function scan() {
-    setBusy("scan");
-    setPlan(null);
-    setError("");
-    setPicked(new Set());
-    setQuery("");
-    try {
-      setPlan(await request("/orphan-rooms/preview", "POST", {}));
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy("");
-    }
-  }
+  }, [pollVersion]);
+
+  useEffect(() => {
+    if (!plan || locked) return;
+    const refresh = () => {
+      if (!document.hidden && Date.now() >= plan.expiresAt)
+        void scan(picked.size ? "预检已过期，列表已更新，请重新勾选。" : "");
+    };
+    const timer = window.setTimeout(
+      refresh,
+      Math.max(0, plan.expiresAt - Date.now() + 10),
+    );
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [plan, locked, picked.size]);
+
   async function run() {
     if (!plan || confirm !== phrase || locked || !selected.length) return;
+    if (Date.now() >= plan.expiresAt) {
+      await scan("预检已过期，请核对更新后的列表。");
+      return;
+    }
     setBusy("run");
     setError("");
     try {
@@ -151,16 +207,39 @@ export function OrphanRooms({
           : { rooms: selected.map((r) => r.roomId) }),
         confirm,
       });
+      if (next.nextPlanId) {
+        pending.current = {
+          jobId: next.id,
+          remaining: {
+            ...plan,
+            planId: next.nextPlanId,
+            total: plan.total - selected.length,
+            rooms: plan.rooms.filter((r) => !picked.has(r.roomId)),
+          },
+        };
+      }
       setJob(next);
-      setPlan(null);
       setPicked(new Set());
+      setBusy("");
+      setPollVersion((v) => v + 1);
       notifyTasks();
     } catch (e) {
-      setError((e as Error).message);
+      // A conflict or transport error may mean the plan was consumed.
+      // Check the status and recover a fresh list, never repeat the DELETE.
+      recovery.current = (e as Error).message;
+      setError(recovery.current);
+      setPicked(new Set());
+      setBusy("initial");
+      setPollVersion((v) => v + 1);
     } finally {
       setConfirm(null);
-      setBusy("");
     }
+  }
+  function closeConfirmation() {
+    if (busy) return;
+    if (single.current) setPicked(new Set());
+    single.current = false;
+    setConfirm(null);
   }
   function toggle(rooms: Candidate[], checked: boolean) {
     setPicked((old) => {
@@ -179,20 +258,135 @@ export function OrphanRooms({
             <Globe2 size={17} />
             悬空房间
           </h3>
-          <Button kind={plan ? "" : "primary"} onClick={scan} disabled={locked}>
-            {busy === "scan" ? (
+          <Button
+            kind={plan ? "" : "primary"}
+            onClick={() => scan()}
+            disabled={locked}
+          >
+            {busy === "scan" || busy === "initial" ? (
               <LoaderCircle className="spin" size={16} />
             ) : (
               <ScanSearch size={16} />
             )}
-            {busy === "scan" ? "扫描中…" : plan ? "重新扫描" : "扫描房间"}
+            {busy === "scan" || busy === "initial"
+              ? "扫描中…"
+              : plan
+                ? "刷新列表"
+                : "重试扫描"}
           </Button>
         </div>
         <small>
           查找没有本服成员加入的房间，包括仍有远端成员的联邦房间。删除仅影响本机。执行前会重新核对成员，发现变化自动跳过。
         </small>
+        {job.id && (
+          <div className="orphan-status" role="status">
+            {job.stage} ·{" "}
+            {job.running
+              ? "已处理 " + job.processed + " / " + job.total
+              : "已删除 " +
+                job.deleted +
+                " 个房间，跳过或未核实 " +
+                job.failed +
+                " 个"}
+          </div>
+        )}
         <ErrorBox error={error} />
       </section>
+      {plan && (
+        <section className="ret-card">
+          <div className="ret-head">
+            <h3>悬空房间 · {plan.rooms.length}</h3>
+            <small>
+              共 {plan.total} 个房间 · 预检有效至 {fmtDate(plan.expiresAt)}
+            </small>
+          </div>
+          {plan.rooms.length === 0 && (
+            <div className="orphan-empty">当前没有悬空房间</div>
+          )}
+          {plan.rooms.length > 0 && (
+            <>
+              <input
+                type="search"
+                aria-label="筛选悬空房间"
+                placeholder="搜索房间名、别名或 ID"
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  setLimit(40);
+                  list.current?.scrollTo(0, 0);
+                }}
+              />
+              <div className="ret-head">
+                <label className="orphan-choice">
+                  <input
+                    type="checkbox"
+                    checked={all}
+                    disabled={!filtered.length || locked}
+                    onChange={(e) => toggle(filtered, e.target.checked)}
+                  />
+                  全选搜索结果（{filtered.length}）
+                </label>
+                <Button
+                  kind="danger-soft"
+                  disabled={locked || !picked.size}
+                  onClick={() => {
+                    single.current = false;
+                    setConfirm("");
+                  }}
+                >
+                  <Trash2 size={15} />
+                  删除已选（{picked.size}）
+                </Button>
+              </div>
+              <div className="orphan-list" ref={list}>
+                {!rows.length && (
+                  <div className="orphan-empty">没有与搜索条件匹配的房间</div>
+                )}
+                {rows.map((r) => (
+                  <div className="orphan-row" key={r.roomId}>
+                    <label className="orphan-choice orphan-item">
+                      <input
+                        type="checkbox"
+                        disabled={locked}
+                        checked={picked.has(r.roomId)}
+                        onChange={(e) => toggle([r], e.target.checked)}
+                      />
+                      <Icon room={r} homeserver={session.homeserver} />
+                      <span>
+                        <b>{r.name || r.alias || "未命名房间"}</b>
+                        <small>{r.roomId}</small>
+                      </span>
+                      <Badge>
+                        {r.remote ? "远端 " + r.remote + " 人" : "无成员"}
+                        {r.encrypted ? " · 加密" : ""}
+                      </Badge>
+                    </label>
+                    <Button
+                      kind="icon"
+                      title={"删除 " + (r.name || r.roomId)}
+                      disabled={locked || picked.size > 0}
+                      onClick={() => {
+                        single.current = true;
+                        setPicked(new Set([r.roomId]));
+                        setConfirm("");
+                      }}
+                    >
+                      <Trash2 size={16} />
+                    </Button>
+                  </div>
+                ))}
+                {limit < filtered.length && (
+                  <div className="infinite-end" ref={more}>
+                    <Button kind="text" onClick={() => setLimit((n) => n + 40)}>
+                      继续加载
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </section>
+      )}
       {job.id && (
         <section className="ret-card" aria-live="polite">
           <div className="ret-head">
@@ -243,79 +437,8 @@ export function OrphanRooms({
           )}
         </section>
       )}
-      {plan && (
-        <section className="ret-card">
-          <div className="ret-head">
-            <h3>发现 {plan.rooms.length} 个悬空房间</h3>
-            <small>
-              已扫描 {plan.total} 个房间 · 到 {fmtDate(plan.expiresAt)} 有效
-            </small>
-          </div>
-          {plan.rooms.length > 0 && (
-            <>
-              <input
-                type="search"
-                aria-label="筛选悬空房间"
-                placeholder="搜索房间名、别名或 ID"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-              <div className="ret-head">
-                <label className="orphan-choice">
-                  <input
-                    type="checkbox"
-                    checked={all}
-                    disabled={!filtered.length || locked}
-                    onChange={(e) => toggle(filtered, e.target.checked)}
-                  />
-                  全选搜索结果（{filtered.length}）
-                </label>
-                <Button
-                  kind="danger-soft"
-                  disabled={locked || !picked.size}
-                  onClick={() => setConfirm("")}
-                >
-                  <Trash2 size={15} />
-                  删除已选（{picked.size}）
-                </Button>
-              </div>
-              <div>
-                {(rows.data?.rooms || []).map((r: Candidate) => (
-                  <label className="orphan-choice orphan-item" key={r.roomId}>
-                    <input
-                      type="checkbox"
-                      disabled={locked}
-                      checked={picked.has(r.roomId)}
-                      onChange={(e) => toggle([r], e.target.checked)}
-                    />
-                    <Icon room={r} homeserver={session.homeserver} />
-                    <span>
-                      <b>{r.name || r.alias || "未命名房间"}</b>
-                      <small>{r.roomId}</small>
-                    </span>
-                    <Badge>
-                      {r.remote ? "远端 " + r.remote + " 人" : "无成员"}
-                      {r.encrypted ? " · 加密" : ""}
-                    </Badge>
-                  </label>
-                ))}
-              </div>
-              <InfiniteEnd
-                list={rows}
-                count={rows.data?.rooms.length || 0}
-                total={filtered.length}
-              />
-            </>
-          )}
-        </section>
-      )}
       {confirm !== null && (
-        <Modal
-          title="永久删除悬空房间"
-          onClose={() => {
-            if (!busy) setConfirm(null);
-          }}
-        >
+        <Modal title="永久删除悬空房间" onClose={closeConfirmation}>
           <div className="modal-body retention">
             <p>
               将删除以下房间在本机的历史与状态，并清理可核实的独占本地附件。操作不可撤销。
@@ -341,7 +464,7 @@ export function OrphanRooms({
               />
             </label>
             <div className="inline">
-              <Button disabled={locked} onClick={() => setConfirm(null)}>
+              <Button disabled={locked} onClick={closeConfirmation}>
                 取消
               </Button>
               <Button

@@ -451,6 +451,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/media/sweep/cancel", post(crate::media_sweep::cancel))
         .route("/api/observability", get(crate::observability::read))
         .route(
+            "/api/observability/account",
+            post(crate::observability::account),
+        )
+        .route(
             "/api/observability/reload",
             post(crate::observability::reload),
         )

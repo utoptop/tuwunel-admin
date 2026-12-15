@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
+import { useObservation } from "./useObservation";
 import {
   Activity,
   ArrowDownLeft,
@@ -13,7 +14,6 @@ import {
   Network,
   RotateCw,
   Search,
-  Settings2,
   ShieldCheck,
   X,
   XCircle,
@@ -31,48 +31,144 @@ import {
   Refresh,
   type Operation,
 } from "./ui";
-function Trend({ history, field }: { history: Data[]; field: string }) {
-  const values = history
-    .map((v) => v[field])
-    .filter((v) => typeof v === "number");
-  if (values.length < 2)
-    return <div className="chart-wait">等待下一次采样…</div>;
-  const max = Math.max(...values, 1);
-  const coords = values.map((v, i) => [
-    (i / (values.length - 1)) * 300,
-    56 - (v / max) * 46,
-  ]);
-  const line = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-  const area = `0,62 ${line} 300,62`;
-  const [lastX, lastY] = coords[coords.length - 1];
-  const gradId = `grad-${field}`;
+function Trend({
+  history,
+  field,
+  format,
+  source,
+}: {
+  history: Data[];
+  field: string;
+  format: (v: number) => string;
+  source?: string;
+}) {
+  const [hover, setHover] = useState<number>();
+  const first = history[0]?.at,
+    last = history.at(-1)?.at;
+  const points = history
+    .map((sample, i) => ({
+      value: sample[field],
+      at: sample.at,
+      i,
+      valid:
+        Number.isFinite(sample[field]) &&
+        (!source || sample.http_source === source),
+    }))
+    .filter((p) => p.valid);
+  if (points.length < 2 || !(last > first))
+    return <div className="chart-wait">等待连续采样…</div>;
+  const max = Math.max(...points.map((p) => p.value)),
+    min = Math.min(...points.map((p) => p.value));
+  const low = max > min ? Math.max(0, min - (max - min) * 0.1) : 0;
+  const range = max - low || 1;
+  const cadence = (last - first) / (history.length - 1);
+  const x = (at: number) => ((at - first) * 300) / (last - first);
+  const y = (v: number) => 54 - ((v - low) / range) * 46;
+  const segments: string[][] = [];
+  points.forEach((point, index) => {
+    const prev = points[index - 1];
+    if (!prev || point.i > prev.i + 1 || point.at - prev.at > cadence * 2.5)
+      segments.push([]);
+    segments
+      .at(-1)!
+      .push(x(point.at).toFixed(1) + "," + y(point.value).toFixed(1));
+  });
+  const focus =
+    hover === undefined
+      ? points.at(-1)!
+      : points.reduce((a, b) =>
+          Math.abs(x(a.at) - hover) < Math.abs(x(b.at) - hover) ? a : b,
+        );
+  const label = "最低 " + format(min) + " · 最高 " + format(max);
   return (
-    <svg
-      className="trend"
-      viewBox="0 0 300 64"
-      preserveAspectRatio="none"
-      aria-label="最近采样趋势"
-      role="img"
-    >
-      <defs>
-        <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="currentColor" stopOpacity="0.22" />
-          <stop offset="100%" stopColor="currentColor" stopOpacity="0.01" />
-        </linearGradient>
-      </defs>
-      <path d="M0 58H300 M0 32H300" stroke="currentColor" opacity=".08" />
-      <polygon points={area} fill={`url(#${gradId})`} />
-      <polyline
-        points={line}
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        vectorEffect="non-scaling-stroke"
+    <>
+      <svg
+        className="trend"
+        viewBox="0 0 300 64"
+        preserveAspectRatio="none"
+        onPointerMove={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          setHover((300 * (e.clientX - rect.left)) / rect.width);
+        }}
+        onPointerLeave={() => setHover(undefined)}
+        aria-label={label}
+        role="img"
+      >
+        <path
+          d="M0 54H300 M0 31H300 M0 8H300"
+          stroke="currentColor"
+          opacity=".12"
+        />
+        {segments.map((seg, i) => (
+          <polyline
+            key={i}
+            points={seg.join(" ")}
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            vectorEffect="non-scaling-stroke"
+          />
+        ))}
+        {hover !== undefined && (
+          <line
+            x1={x(focus.at)}
+            x2={x(focus.at)}
+            y1="3"
+            y2="59"
+            stroke="currentColor"
+            strokeDasharray="3 3"
+          />
+        )}
+        <circle
+          cx={x(focus.at)}
+          cy={y(focus.value)}
+          r="3"
+          fill="currentColor"
+        />
+      </svg>
+      <small className="metric-range">
+        {hover === undefined
+          ? label
+          : new Date(focus.at).toLocaleTimeString("zh-CN", { hour12: false }) +
+            " · " +
+            format(focus.value)}
+      </small>
+    </>
+  );
+}
+
+function Capacity({
+  title,
+  used,
+  total,
+  format,
+}: {
+  title: string;
+  used?: number;
+  total?: number;
+  format: (v: number) => string;
+}) {
+  const valid = typeof used === "number" && Number.isFinite(used) && used >= 0;
+  const ratio =
+    valid && total && total > 0 ? Math.min(100, (100 * used) / total) : null;
+  return (
+    <div className="obs-capacity">
+      <div>
+        <span>{title}</span>
+        <b>{ratio === null ? "—" : ratio.toFixed(1) + "%"}</b>
+      </div>
+      <progress
+        aria-label={title}
+        max={100}
+        value={ratio ?? 0}
+        className={ratio == null ? "unknown" : ratio >= 90 ? "high" : ""}
       />
-      <circle cx={lastX} cy={lastY} r="3" fill="currentColor" />
-    </svg>
+      <small>
+        {valid ? format(used) : "—"} / {total ? format(total) : "—"}
+      </small>
+    </div>
   );
 }
 export default function Observability({
@@ -80,58 +176,35 @@ export default function Observability({
 }: {
   operate: (operation: Operation) => void;
 }) {
-  const [data, setData] = useState<Data>(),
-    [error, setError] = useState(""),
-    [tab, setTab] = useState("metrics"),
+  const [tab, setTab] = useState("metrics"),
     [filter, setFilter] = useState(""),
     [configFilter, setConfigFilter] = useState(""),
     [repeated, setRepeated] = useState(false);
-  const load = async () => {
-    try {
-      setData(await request("/observability"));
-      setError("");
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  };
-  useEffect(() => {
-    let active = true,
-      timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      try {
-        const r = await request("/observability");
-        if (active) {
-          setData(r);
-          setError("");
-        }
-      } catch (e) {
-        if (active) setError((e as Error).message);
-      } finally {
-        if (active) timer = setTimeout(poll, 5000);
-      }
-    };
-    poll();
-    return () => {
-      active = false;
-      clearTimeout(timer);
-    };
-  }, []);
+  const { data, busy, error, refresh: load } = useObservation(tab);
   const s = data?.snapshot,
     m = s?.metrics,
     history = s?.history || [],
     r = s?.registrations;
   const rate = (v: number) => bytes(Math.round(v)) + "/s";
   const fmtReqRate = (v: number) =>
-    v >= 10 ? `${v.toFixed(1)} req/s` : `${v.toFixed(2)} req/s`;
+    v >= 10 ? `${v.toFixed(1)} 次/s` : `${v.toFixed(2)} 次/s`;
   const fmtUptime = (sec?: number | null) => {
     if (sec === undefined || sec === null) return "—";
     const d = Math.floor(sec / 86400);
     const h = Math.floor((sec % 86400) / 3600);
     const min = Math.floor((sec % 3600) / 60);
-    return d > 0 ? `${d} 天 ${h} 小时` : h > 0 ? `${h} 小时 ${min} 分` : `${min} 分钟`;
+    return d > 0
+      ? `${d} 天 ${h} 小时`
+      : h > 0
+        ? `${h} 小时 ${min} 分`
+        : `${min} 分钟`;
   };
   const isHaproxy = m?.http_source === "haproxy";
   const isProcSocket = m?.http_source === "proc_socket";
+  const span =
+    history.length > 1 ? (history.at(-1).at - history[0].at) / 1000 : 0;
+  const available = m?.disk_available_bytes;
+  const total = m?.disk_total_bytes;
   const reloadDisabledHint = !data?.available
     ? "请先接入采集器"
     : data.stale
@@ -155,25 +228,26 @@ export default function Observability({
     });
   const metricCards = [
     [
-      "HTTP 活跃请求并发",
+      isHaproxy ? "HAProxy 当前会话" : "入站连接",
       "active_http_requests",
       Zap,
       (v: number) => v.toLocaleString(),
       isHaproxy
-        ? `排队 ${m?.queued_http_requests ?? 0} · 历史峰值 ${m?.max_http_requests ?? "—"} · HAProxy 精确`
+        ? `排队 ${m?.queued_http_requests ?? "—"} · 后端峰值合计 ${m?.max_http_requests ?? "—"}`
         : isProcSocket
           ? "Tuwunel 监听套接字入站连接"
           : "等待并发指标采样",
     ],
     isHaproxy
       ? [
-          "HTTP 请求速率",
+          "HTTP 响应速率",
           "http_requests_per_second",
           Gauge,
           fmtReqRate,
-          m?.http_avg_response_ms !== undefined && m?.http_avg_response_ms !== null
+          m?.http_avg_response_ms !== undefined &&
+          m?.http_avg_response_ms !== null
             ? `HAProxy 后端 · 平均响应 ${m.http_avg_response_ms} ms`
-            : "HAProxy 后端平均每秒请求数",
+            : "HAProxy 后端响应计数差值",
         ]
       : [
           "已建立 TCP 连接",
@@ -230,9 +304,9 @@ export default function Observability({
       <PageTitle
         eyebrow="OPERATIONS"
         title="服务器监测"
-        description="查看 Tuwunel 的运行状态、HTTP 实时并发、部署配置与热重载控制。"
+        description="查看 Tuwunel 进程、HAProxy 会话与资源使用趋势。"
       >
-        {data?.available && (
+        {data?.available && tab === "metrics" && (
           <Button
             kind={data.reloadAvailable ? "primary" : ""}
             disabled={!data.reloadAvailable}
@@ -247,7 +321,7 @@ export default function Observability({
             热重载配置
           </Button>
         )}
-        <Refresh onClick={load} />
+        <Refresh onClick={load} busy={busy} />
       </PageTitle>
       <div className="tabs page-tabs">
         {[
@@ -265,8 +339,10 @@ export default function Observability({
         ))}
       </div>
       <ErrorBox error={error} />
-      {!data && !error ? (
-        <Loading />
+      {!data ? (
+        error ? null : (
+          <Loading />
+        )
       ) : !data?.available ? (
         <Panel>
           <div className="observer-empty">
@@ -307,21 +383,38 @@ export default function Observability({
         <>
           <div className="monitor-status">
             <span>
-              <span className={`dot ${data.stale ? "offline" : ""}`} />
-              {data.stale ? "快照已过期" : "采集器已连接"}
+              <span
+                className={`dot ${data.stale || (tab === "metrics" && !m) ? "offline" : ""}`}
+              />
+              {error
+                ? "刷新失败"
+                : data.stale
+                  ? "快照已过期"
+                  : tab === "metrics" && !m
+                    ? "进程指标不可用"
+                    : "采集器已连接"}
               <Badge>{s.server_name}</Badge>
               {isHaproxy ? (
-                <Badge tone="indigo">HAProxy 并发源</Badge>
+                <Badge tone="indigo">HAProxy</Badge>
               ) : isProcSocket ? (
-                <Badge>进程套接字并发</Badge>
+                <Badge>进程套接字</Badge>
               ) : null}
               {data.reloadAvailable && <Badge tone="green">支持热重载</Badge>}
             </span>
             <small>
-              采集于 {fmtDate(s.generated_at)} · {data.ageSeconds} 秒前
+              {span > 0 && (
+                <>
+                  最近{" "}
+                  {span >= 60
+                    ? Math.round(span / 60) + " 分钟"
+                    : Math.round(span) + " 秒"}{" "}
+                  · {history.length} 次采样 ·{" "}
+                </>
+              )}
+              采集于 {fmtDate(s.generated_at)}
             </small>
           </div>
-          {data.stale && (
+          {data.stale && !error && (
             <p className="notice warning">
               当前显示的是历史快照，不能代表服务器此刻的状态。请检查采集器是否运行。
             </p>
@@ -345,56 +438,26 @@ export default function Observability({
                         ? "—"
                         : format(m[field])}
                     </strong>
-                    <Trend history={history} field={field} />
+                    <Trend
+                      history={history}
+                      field={field}
+                      format={format}
+                      source={
+                        field === "active_http_requests" ||
+                        field === "http_requests_per_second"
+                          ? m?.http_source
+                          : undefined
+                      }
+                    />
                     <small>{note}</small>
                   </div>
                 ))}
               </div>
               <div className="concurrency-grid">
-                <Panel title="并发、线程与连接" subtitle="实时请求并发、进程与网络观测">
-                  <div className="runtime-row">
-                    <Zap size={19} />
-                    <span>
-                      HTTP 活跃请求并发
-                      {isHaproxy && (
-                        <small className="runtime-sub">
-                          排队 {m?.queued_http_requests ?? 0} · 峰值{" "}
-                          {m?.max_http_requests ?? "—"}
-                        </small>
-                      )}
-                    </span>
-                    <div className="runtime-val">
-                      <Badge tone={isHaproxy ? "green" : ""}>
-                        {isHaproxy
-                          ? "HAProxy 精确"
-                          : isProcSocket
-                            ? "进程套接字"
-                            : "等待采集"}
-                      </Badge>
-                      <strong>
-                        {m?.active_http_requests !== undefined &&
-                        m?.active_http_requests !== null
-                          ? m.active_http_requests.toLocaleString()
-                          : "—"}
-                      </strong>
-                    </div>
-                  </div>
-                  {m?.inbound_connections !== undefined &&
-                    m?.inbound_connections !== null && (
-                      <div className="runtime-row">
-                        <Activity size={19} />
-                        <span>Tuwunel 入站套接字连接</span>
-                        <strong>{m.inbound_connections.toLocaleString()}</strong>
-                      </div>
-                    )}
-                  {m?.http_avg_response_ms !== undefined &&
-                    m?.http_avg_response_ms !== null && (
-                      <div className="runtime-row">
-                        <Gauge size={19} />
-                        <span>HTTP 平均响应耗时</span>
-                        <strong>{m.http_avg_response_ms} ms</strong>
-                      </div>
-                    )}
+                <Panel
+                  title="进程与连接"
+                  subtitle="来自当前 Tuwunel 进程及其网络命名空间"
+                >
                   <div className="runtime-row">
                     <Clock3 size={19} />
                     <span>进程运行时长</span>
@@ -411,76 +474,90 @@ export default function Observability({
                     <strong>{m?.tcp_connections ?? "—"}</strong>
                   </div>
                   <div className="runtime-row">
-                    <Settings2 size={19} />
-                    <span>打开文件句柄 (FD)</span>
-                    <strong>
-                      {m?.open_fds !== undefined && m?.open_fds !== null
-                        ? m?.max_fds
-                          ? `${m.open_fds} / ${m.max_fds}`
-                          : m.open_fds
-                        : "—"}
-                    </strong>
+                    <Activity size={19} />
+                    <span>入站套接字</span>
+                    <strong>{m?.inbound_connections ?? "—"}</strong>
                   </div>
-                  <div className="runtime-row">
-                    <HardDrive size={19} />
-                    <span>共享存储可用空间</span>
-                    <strong>
-                      {m?.disk_available_bytes !== undefined &&
-                      m?.disk_available_bytes !== null
-                        ? m?.disk_total_bytes
-                          ? `${bytes(m.disk_available_bytes)} / ${bytes(m.disk_total_bytes)}`
-                          : bytes(m.disk_available_bytes)
-                        : "—"}
-                    </strong>
-                  </div>
+                  {isHaproxy && (
+                    <div className="runtime-row">
+                      <Gauge size={19} />
+                      <span>后端响应耗时</span>
+                      <strong>
+                        {m.http_avg_response_ms == null
+                          ? "—"
+                          : m.http_avg_response_ms + " ms"}
+                      </strong>
+                    </div>
+                  )}
                 </Panel>
-                <Panel title="采样与热重载说明">
+                <Panel
+                  title="资源余量"
+                  subtitle="存储数据来自采集快照所在文件系统"
+                >
                   <div className="panel-body">
-                    {s.last_reload && (
-                      <div
-                        className={`reload-status ${s.last_reload.ok ? "ok" : "err"}`}
-                      >
-                        <div className="reload-status-head">
-                          <span className="inline">
-                            {s.last_reload.ok ? (
-                              <CheckCircle2 size={16} />
-                            ) : (
-                              <XCircle size={16} />
-                            )}
-                            <strong>最近一次热重载</strong>
-                          </span>
-                          <Badge tone={s.last_reload.ok ? "green" : "red"}>
-                            {s.last_reload.ok ? "成功" : "失败"}
-                          </Badge>
-                        </div>
-                        <p>{s.last_reload.message}</p>
-                        <small>
-                          {fmtDate(s.last_reload.at)} · 操作人{" "}
-                          {s.last_reload.actor} · PID {s.last_reload.pid}
-                        </small>
-                      </div>
-                    )}
-                    <p>
-                      每 5 秒自动更新页面，保留采集器最近 120
-                      个样本。首次采样、进程重启或计数器重置时，速率暂时显示为「—」。
-                    </p>
-                    <p>
-                      {isHaproxy
-                        ? "当前已接入 HAProxy 实时统计，精确展示在途 HTTP 请求并发、队列深度、峰值并发、吞吐速率与后端平均响应耗时，同时保留 Tuwunel 进程入站监听套接字计数。"
-                        : "当前通过 Tuwunel 进程的 /proc 监听套接字（Unix / TCP）统计入站活跃连接；在 observer.toml 配置 haproxy_stats_url 后可升级为 HAProxy 精确在途请求并发、排队数与响应延迟。"}
-                    </p>
-                    <p>
-                      热重载通过向目标 Tuwunel 进程发送{" "}
-                      <code>SIGUSR1</code> 实现，执行前会自动校验{" "}
-                      <code>tuwunel.toml</code> TOML 语法并核验进程名，完成后立即刷新配置快照并记入操作审计。
-                    </p>
-                    <p className="muted">
-                      网络收发属于目标网络命名空间；使用 host
-                      网络时包含同命名空间的其他进程流量。
-                    </p>
+                    <Capacity
+                      title="存储占用（含预留）"
+                      used={
+                        total != null && available != null
+                          ? total - available
+                          : undefined
+                      }
+                      total={total}
+                      format={bytes}
+                    />
+                    <Capacity
+                      title="打开文件句柄"
+                      used={m?.open_fds}
+                      total={m?.max_fds}
+                      format={(n) => n.toLocaleString()}
+                    />
+                    <small>
+                      存储可用 {available == null ? "—" : bytes(available)}
+                      ，数据库可能使用其他挂载卷。
+                    </small>
                   </div>
                 </Panel>
               </div>
+              <details className="obs-notes">
+                <summary>采样口径和最近一次配置热重载</summary>
+                <div className="panel-body">
+                  {s.last_reload && (
+                    <div
+                      className={`reload-status ${s.last_reload.ok ? "ok" : "err"}`}
+                    >
+                      <div className="reload-status-head">
+                        <span className="inline">
+                          {s.last_reload.ok ? (
+                            <CheckCircle2 size={16} />
+                          ) : (
+                            <XCircle size={16} />
+                          )}
+                          <strong>最近一次热重载</strong>
+                        </span>
+                        <Badge tone={s.last_reload.ok ? "green" : "red"}>
+                          {s.last_reload.ok ? "成功" : "失败"}
+                        </Badge>
+                      </div>
+                      <p>{s.last_reload.message}</p>
+                      <small>
+                        {fmtDate(s.last_reload.at)} · 操作人{" "}
+                        {s.last_reload.actor} · PID {s.last_reload.pid}
+                      </small>
+                    </div>
+                  )}
+                  <p>
+                    运行指标每 5
+                    秒检查一次。图表按采样时间绘制，悬停可查看具体值，长时间断采会留空。
+                  </p>
+                  <p>
+                    HAProxy 会话统计来自后端
+                    scur。多个后端的峰值可能发生在不同时间。响应速率按计数差计算，首次采样或计数器重置时可能使用会话速率估计。套接字计数表示进程入站连接。
+                  </p>
+                  <p>
+                    网络收发不包含回环接口。共享宿主机网络时，统计中可能含其他进程的流量。
+                  </p>
+                </div>
+              </details>
             </>
           ) : tab === "configuration" ? (
             <Panel
@@ -523,12 +600,11 @@ export default function Observability({
                   )}
                 </div>
                 <div className="toolbar-spacer" />
-                <Badge>
-                  共 {Object.keys(s.configuration || {}).length} 项
-                </Badge>
+                <Badge>共 {Object.keys(s.configuration || {}).length} 项</Badge>
               </div>
               <div className="panel-subnote">
-                来自挂载的 Tuwunel TOML 文件，仅包含显式填写的非敏感安全字段；令牌、密码与密钥不会输出。
+                来自挂载的 Tuwunel TOML
+                文件，仅包含显式填写的非敏感安全字段；令牌、密码与密钥不会输出。
               </div>
               {(() => {
                 const entries = Object.entries(s.configuration || {}).filter(
@@ -560,9 +636,7 @@ export default function Observability({
                               </code>
                             </td>
                             <td>
-                              <code className="break">
-                                {JSON.stringify(v)}
-                              </code>
+                              <code className="break">{JSON.stringify(v)}</code>
                             </td>
                           </tr>
                         ))}

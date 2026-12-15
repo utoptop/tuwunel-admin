@@ -109,7 +109,7 @@ pub async fn preview(State(state): State<AppState>, headers: HeaderMap) -> Resul
         origin: s.matrix.origin,
         rooms,
     };
-    let response = json!({"planId":plan.id,"expiresAt":plan.at+TTL,"total":total,"rooms":plan.rooms.values().collect::<Vec<_>>()});
+    let response = json!({"planId":plan.id,"serverTime":plan.at,"expiresAt":plan.at+TTL,"total":total,"rooms":plan.rooms.values().collect::<Vec<_>>()});
     let mut plans = state.orphan_plans.lock().await;
     plans.retain(|_, p| now().saturating_sub(p.at) < TTL);
     if plans.len() >= 16 && !plans.contains_key(&sid) {
@@ -238,9 +238,9 @@ pub async fn run(
         .try_lock_owned()
         .map_err(|_| AppError::new(409, "已有房间清理或保留任务在运行"))?;
     let mut ids = input.rooms;
-    let plan = {
+    let (rooms, next_plan_id) = {
         let mut plans = state.orphan_plans.lock().await;
-        let plan = plans.get(&sid).ok_or_else(changed)?;
+        let plan = plans.get_mut(&sid).ok_or_else(changed)?;
         if plan.origin != origin
             || plan.id != input.plan_id
             || now().saturating_sub(plan.at) >= TTL
@@ -263,7 +263,21 @@ pub async fn run(
         {
             return Err(AppError::new(400, "请勾选需要删除的房间并输入确认文字"));
         }
-        plans.remove(&sid).ok_or_else(changed)?
+        // Consume the selected IDs only. A fresh, private token can address
+        // the untouched subset until the original scan expires. The old
+        // token cannot be replayed, even with a different selection.
+        let mut selected = BTreeMap::new();
+        for id in &ids {
+            selected.insert(id.clone(), plan.rooms.remove(id).ok_or_else(changed)?);
+        }
+        let next = if plan.rooms.is_empty() {
+            plans.remove(&sid);
+            None
+        } else {
+            plan.id = store::random_hex(24);
+            Some(plan.id.clone())
+        };
+        (selected, next)
     };
     let total = ids.len();
     let server = local_server_name(&s.user_id, &origin);
@@ -281,7 +295,11 @@ pub async fn run(
     )
     .await?;
     publish(&state, &origin, &job).await;
-    let start = job.clone();
+    let mut start = job.clone();
+    // Never publish a session's continuation to the shared job status.
+    if let Some(next) = next_plan_id {
+        start["nextPlanId"] = json!(next);
+    }
     tokio::spawn(async move {
         let _guard = lock;
         let mut inventory = media::Inventory::default();
@@ -289,7 +307,7 @@ pub async fn run(
         let mut failed = 0;
         let mut issues = Vec::new();
         for id in ids {
-            let result = delete_room(&state, &s, &server, &id, &plan.rooms[&id]).await;
+            let result = delete_room(&state, &s, &server, &id, &rooms[&id]).await;
             let (status, detail) = match result {
                 Ok(files) => {
                     deleted += 1;

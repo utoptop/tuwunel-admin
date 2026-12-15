@@ -1,8 +1,14 @@
 # 服务器监测与注册 IP 审计
 
-「服务器监测」显示 Tuwunel 进程 RSS、CPU 使用率、HTTP 活跃请求并发（支持 HAProxy 实时精确统计与进程入站套接字自动回退）、磁盘读写速率、网络收发速率、线程数与已建立 TCP 连接，以及部署配置、可选 SIGUSR1 配置热重载和注册审计。采集器 `tuwunel-observer` 用 Rust 编写，和面板一起包含在 `utoptop/tuwunel-admin:1.0`、`:1.7` 镜像内。面板无需 Docker socket，也不会执行任意系统命令。
+「服务器监测」显示 Tuwunel 进程 RSS、CPU 使用率、HAProxy 后端会话数和进程入站连接、磁盘读写速率、网络收发速率、线程数与已建立 TCP 连接，以及部署配置、可选 SIGUSR1 配置热重载和注册审计。采集器 `tuwunel-observer` 用 Rust 编写，和面板一起包含在 `utoptop/tuwunel-admin:1.0`、`:1.7` 镜像内。面板无需 Docker socket，也不会执行任意系统命令。
 
-这些数据不在 Tuwunel 现有 HTTP 管理 API 中。只连接远程 Matrix API 时显示「未接入」，不会用面板容器的 CPU、内存冒充 Tuwunel。HTTP 活跃请求并发可通过本地 HAProxy 统计 CSV 精确采集在途请求、排队深度、历史峰值、吞吐速率与响应耗时，未配置时自动从 Tuwunel 进程的 `/proc/<pid>/fd` + `/proc/<pid>/net/{unix,tcp,tcp6}` 统计监听套接字入站活跃连接。
+这些数据不在 Tuwunel 现有 HTTP 管理 API 中。只连接远程 Matrix API 时显示「未接入」，不会用面板容器的 CPU、内存冒充 Tuwunel。通过本地 HAProxy 统计 CSV 采集当前会话、排队深度、峰值、响应速率与响应耗时，未配置时自动从 Tuwunel 进程的 `/proc/<pid>/fd` + `/proc/<pid>/net/{unix,tcp,tcp6}` 统计监听套接字入站活跃连接。
+
+## 面板刷新与图表
+
+运行指标页面每 5 秒检查一次，配置和注册审计按各自页面每 15 秒读取一次。页面隐藏时取消请求，恢复可见时立即刷新。读取超时会退避重试，最长间隔 60 秒。网络异常时保留上次数据并标记为过期，暂停面板上的热重载操作。
+
+首次加载完整趋势窗口，后续按上次采样时间获取新增点。界面展示实际采样数、时间范围、最低和最高值。鼠标悬停可查看采样时间和读数。长间隔断采不绘制连续线。文件句柄按进程上限计算，存储占用按快照文件所在文件系统总空间减去可用空间计算，包含预留空间。该文件系统可能与 Matrix 数据库所在挂载卷不同。
 
 ## Docker 部署
 
@@ -44,9 +50,9 @@ allow_reload = false
 2. 在面板 `config.toml` 对应的 `[[observability.sources]]` 中设置 `allow_reload = true`，并将 `tuwunel-admin` 的 `./observability:/app/observability` 挂载移除 `:ro`（其余容器根目录仍保持 `read_only: true`）。
 3. 点击页面「热重载配置」并确认后，采集器会先核验目标 PID 进程名与 `tuwunel.toml` 语法合法性，再发送 `SIGUSR1`，随后立即刷新配置快照并记入操作审计。修改 `server_name`、监听地址/端口、媒体存储后端或 `http.request_timeout` 等非热更新字段仍需重启容器。
 
-## HTTP 活跃请求并发
+## HAProxy 后端会话与进程入站连接
 
-- **HAProxy 精确模式**：在 `observer.toml` 中配置内网只读 `haproxy_stats_url = "http://127.0.0.1:8888/;csv;norefresh"`、可选 `haproxy_stats_auth`（建议 `chmod 600 observer.toml`，凭据绝不写入快照或日志）以及 `haproxy_backends = ["..."]`，可实时采集在途并发（`scur`）、排队数（`qcur`）、历史峰值（`smax`）、请求速率（req/s）与平均响应耗时（`rtime`）。
+- **HAProxy 统计**：在 `observer.toml` 中配置内网只读 `haproxy_stats_url = "http://127.0.0.1:8888/;csv;norefresh"`、可选 `haproxy_stats_auth`（建议 `chmod 600 observer.toml`，凭据绝不写入快照或日志）以及 `haproxy_backends = ["..."]`，可采集当前会话（`scur`）、排队数（`qcur`）、各后端会话峰值之和（`smax`）与响应耗时（`rtime`）。会话数不能直接代表精确的 HTTP 在途请求数。多个后端的峰值可能发生于不同时间。响应速率由 HTTP 响应累计计数差计算，首次采样或计数器重置时可能取会话速率作为估计。详见 [HAProxy 统计字段](https://docs.haproxy.org/3.2/management.html#9.1)。
 - **零配置自动回退**：未配置 HAProxy 或统计接口暂不可达时，自动统计目标 Tuwunel 进程自身监听的 Unix / TCP 套接字的已建立入站连接，并在界面明确标注数据来源。
 
 ## 注册来源与重复失败 IP

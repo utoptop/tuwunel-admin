@@ -2078,3 +2078,66 @@ test("orphan preview and execution require complete pages, a single session and 
     ],
   );
 });
+
+test("orphan cleanup rotates the private token for untouched rooms without another directory scan", async (t) => {
+  const f = await setupRoom(t, []);
+  const base = "/_synapse/admin/v1/rooms";
+  const route = "/orphan-rooms";
+  const rooms = ["!first:test", "!second:remote", "!rejoined:test"].map(
+    (room_id) => ({ room_id, joined_local_members: 0, joined_members: 0 }),
+  );
+  let scans = 0;
+  const removed = new Set();
+  f.upstream.orphan.handle = ({ path, method }, send) => {
+    if (path === base) {
+      scans++;
+      send({ total_rooms: rooms.length, rooms });
+      return true;
+    }
+    const row = rooms.find((r) => path.split("/").includes(r.room_id));
+    if (!row) return false;
+    if (method === "DELETE") {
+      removed.add(row.room_id);
+      send({ kicked_users: [], failed_to_kick_users: [] });
+    } else if (path.endsWith("/members")) send({ members: [], total: 0 });
+    else if (path.endsWith("/media")) send({ local: [], remote: [] });
+    else if (removed.has(row.room_id)) send({ errcode: "M_NOT_FOUND" }, 404);
+    else send(row);
+    return true;
+  };
+  async function done() {
+    for (let i = 0; i < 100; i++) {
+      const result = (await f.call(route)).data;
+      assert.equal(result.nextPlanId, undefined);
+      if (!result.running) return result;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.fail("orphan task did not complete");
+  }
+  const scan = await f.call(route + "/preview", "POST", {});
+  const run = (planId, room) =>
+    f.call(route + "/run", "POST", {
+      planId,
+      rooms: [room.room_id],
+      confirm: "删除 1 个房间",
+    });
+  const old = scan.data.planId;
+  const first = await run(old, rooms[0]);
+  assert.equal(first.status, 200);
+  const next = first.data.nextPlanId;
+  assert.ok(next && next !== old);
+  assert.equal((await done()).deleted, 1);
+  assert.equal((await run(old, rooms[1])).status, 409);
+  assert.equal((await run(next, rooms[0])).status, 409);
+  const second = await run(next, rooms[1]);
+  assert.equal(second.status, 200);
+  assert.equal((await done()).deleted, 1);
+  rooms[2].joined_local_members = 1;
+  rooms[2].joined_members = 1;
+  const third = await run(second.data.nextPlanId, rooms[2]);
+  assert.equal(third.status, 200);
+  assert.equal(third.data.nextPlanId, undefined);
+  assert.equal((await done()).failed, 1);
+  assert.deepEqual([...removed], ["!first:test", "!second:remote"]);
+  assert.equal(scans, 1);
+});

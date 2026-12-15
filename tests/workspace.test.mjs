@@ -156,7 +156,11 @@ async function fixture(t, extraConfig = () => "") {
         rooms: [
           { room_id: "!named:test", name: "测试房间", version: "11" },
           { room_id: "!gone:test", name: null, version: "11" },
-          { room_id: "!yB1w4A_UpperCaseV12", name: "V12 新版房间", version: "12" },
+          {
+            room_id: "!yB1w4A_UpperCaseV12",
+            name: "V12 新版房间",
+            version: "12",
+          },
         ],
         total_rooms: 42,
         next_batch: 20,
@@ -553,7 +557,8 @@ test("media cleanup processes every batch for multiple users without deactivatin
   assert.ok(
     !f.calls.some(
       (c) =>
-        c.method === "DELETE" && c.path === "/_synapse/admin/v1/media/test/signal",
+        c.method === "DELETE" &&
+        c.path === "/_synapse/admin/v1/media/test/signal",
     ),
   );
   // Explicitly disabling keepAvatar removes the avatar too.
@@ -811,7 +816,8 @@ test("observability exposes HTTP concurrency telemetry and opt-in SIGUSR1 hot re
             at: Date.now(),
             pid: 1,
             actor: seenReq.actor,
-            message: "已向 tuwunel (PID 1) 发送 SIGUSR1 热重载信号并刷新配置快照",
+            message:
+              "已向 tuwunel (PID 1) 发送 SIGUSR1 热重载信号并刷新配置快照",
           }),
         );
         return;
@@ -885,9 +891,7 @@ test("room directory preserves pagination and retains rooms whose metadata is un
   assert.equal(v12Exact.data.total_rooms, 1);
   assert.equal(v12Exact.data.rooms[0].room_id, "!yB1w4A_UpperCaseV12");
   assert.equal(v12Exact.data.rooms[0].version, "12");
-  assert.ok(
-    !f.calls.some((c) => c.path === "/_synapse/admin/v1/rooms"),
-  );
+  assert.ok(!f.calls.some((c) => c.path === "/_synapse/admin/v1/rooms"));
 
   // Partial lowercase Matrix v12 Room ID prefix falls back to case-insensitive scan.
   const v12Prefix = await f.call("/rooms", "POST", {
@@ -897,4 +901,111 @@ test("room directory preserves pagination and retains rooms whose metadata is un
   assert.equal(v12Prefix.status, 200);
   assert.equal(v12Prefix.data.total_rooms, 1);
   assert.equal(v12Prefix.data.rooms[0].room_id, "!yB1w4A_UpperCaseV12");
+});
+
+test("monitor incremental history survives rollover and restart, and each view restricts payloads", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ta-observation-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "snapshot.json");
+  const f = await fixture(
+    t,
+    (origin) =>
+      '[[observability.sources]]\nhomeserver="' +
+      origin +
+      '"\nsnapshot_file=' +
+      JSON.stringify(file),
+  );
+  const row = (at) => ({
+    at,
+    pid: 1,
+    rss_bytes: 1024,
+    threads: 15,
+    cpu_percent: 4,
+    received_bytes_per_second: 2795,
+    http_source: "haproxy",
+    active_http_requests: 7,
+    tcp_connections: 150,
+  });
+  const at = Date.now();
+  const snapshot = {
+    schema: 1,
+    homeserver: f.origin,
+    server_name: "test",
+    generated_at: at,
+    history: Array.from({ length: 120 }, (_, i) => row(at - (119 - i) * 5000)),
+    metrics: row(at),
+    configuration: { server_name: "test", password: "hidden" },
+    registrations: {
+      available: true,
+      truncated: false,
+      invalid_lines: 0,
+      ips: [],
+      accounts: [
+        { user_id: "@a:test", ip: "192.0.2.4", at },
+        { user_id: "@b:test", ip: "192.0.2.5", at },
+      ],
+    },
+    diagnostics: [],
+  };
+  const save = () => writeFile(file, JSON.stringify(snapshot));
+  await save();
+  const url = "/observability?view=";
+  const obs = async (view) => (await f.call(url + view)).data.snapshot;
+  const full = await obs("metrics");
+  assert.equal(full.history.length, 120);
+  assert.equal(full.historyDelta, false);
+  assert.equal(full.registrations, undefined);
+  assert.equal(full.configuration, undefined);
+  assert.equal((await obs("metrics&since=" + at)).history.length, 0);
+  snapshot.history.shift();
+  snapshot.history.push(row(at + 5000));
+  snapshot.metrics = row(at + 5000);
+  await save();
+  const delta = await obs("metrics&since=" + at);
+  assert.equal(delta.historyCount, 120);
+  assert.equal(delta.historyDelta, true);
+  assert.deepEqual(
+    delta.history.map((p) => p.at),
+    [at + 5000],
+  );
+  const size = (d) => Buffer.byteLength(JSON.stringify(d));
+  assert.ok(size(delta) < size(full) / 20);
+  console.log(
+    "120 sample baseline and one-update snapshot bytes",
+    size(full),
+    size(delta),
+  );
+  const config = await obs("configuration");
+  assert.equal(config.metrics, undefined);
+  assert.equal(config.registrations, undefined);
+  assert.deepEqual(config.configuration, { server_name: "test" });
+  const reg = await obs("registration");
+  assert.equal(reg.history, undefined);
+  assert.equal(reg.registrations.accounts.length, 2);
+  const one = await f.call("/observability/account", "POST", {
+    user_id: "@a:test",
+  });
+  assert.deepEqual(one.data, {
+    available: true,
+    creation: snapshot.registrations.accounts[0],
+  });
+  assert.equal(
+    (await f.client()("/observability/account", "POST", { user_id: "@a:test" }))
+      .status,
+    401,
+  );
+  assert.equal((await f.call(url + "registration&since=123")).status, 400);
+  snapshot.history = [row(at + 10000)];
+  await save();
+  const reset = await obs("metrics&since=" + at);
+  assert.equal(reset.historyDelta, false);
+  assert.equal(reset.history.length, 1);
+  snapshot.server_name = "other";
+  await save();
+  assert.equal((await f.call(url + "metrics&since=" + at)).status, 502);
+  assert.equal(
+    (await f.call("/observability/account", "POST", { user_id: "@a:test" }))
+      .status,
+    502,
+  );
 });

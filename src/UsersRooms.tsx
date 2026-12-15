@@ -466,10 +466,11 @@ function UserDetail({
           : admin(tab, { user_id: id }, { from, limit: 20 }),
     [id, tab, from],
   );
-  const observation = useLoad(() => request("/observability"), [id]);
-  const creation = observation.data?.snapshot?.registrations?.accounts?.find(
-    (v: Data) => v.user_id === id,
+  const observation = useLoad(
+    () => request("/observability/account", "POST", { user_id: id }),
+    [id],
   );
+  const creation = observation.data?.creation;
   const u = detail.data || {};
   const avatarMediaId = localAvatarId(u.avatar_url, id);
   const action = (
@@ -1142,7 +1143,7 @@ export function RoomsPage({
     return () => window.removeEventListener("rooms-tab", onTab);
   }, []);
   const result = useInfinite(
-    (from) =>
+    (from) => tab !== "list" ? Promise.resolve({rooms: []}) :
       request("/rooms", "POST", {
         from,
         search: query,
@@ -1158,7 +1159,7 @@ export function RoomsPage({
     "rooms",
     "next_batch",
     "room_id",
-    [query, orderBy, publicFilter, emptyFilter],
+    [query, orderBy, publicFilter, emptyFilter, tab === "list"],
   );
   return (
     <>
@@ -1189,7 +1190,7 @@ export function RoomsPage({
         ))}
       </div>
       {tab === "orphans" ? (
-        <OrphanRooms session={session} onChange={result.reload} />
+        <OrphanRooms session={session} />
       ) : tab === "retention" ? (
         <HistoryPolicyPanel
           operate={operate}

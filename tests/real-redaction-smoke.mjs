@@ -597,6 +597,7 @@ try {
     });
     return id;
   };
+  const firstEmpty = await makeOrphan("first empty room");
   const orphan = await makeOrphan("disposable");
   const rejoined = await makeOrphan("rejoined");
   const pathFor = (id) => "rooms/" + encodeURIComponent(id) + "/";
@@ -618,14 +619,34 @@ try {
     { avatar_url: avatar },
     observer,
   );
-  for (const id of [orphan, rejoined])
+  for (const id of [firstEmpty, orphan, rejoined])
     await client(pathFor(id) + "leave", "POST", {});
   const plan = await api("/orphan-rooms/preview", "POST", {});
   assert.ok(plan.rooms.some((r) => r.roomId === orphan));
   assert.ok(plan.rooms.some((r) => r.roomId === rejoined));
   assert.ok(!plan.rooms.some((r) => r.roomId === roomId));
-  const run = {
+  const firstInput = {
     planId: plan.planId,
+    rooms: [firstEmpty],
+    confirm: "删除 1 个房间",
+  };
+  const firstJob = await api("/orphan-rooms/run", "POST", firstInput);
+  assert.ok(firstJob.nextPlanId && firstJob.nextPlanId !== plan.planId);
+  let firstResult;
+  for (let i = 0; i < 100; i++) {
+    firstResult = await api("/orphan-rooms");
+    if (!firstResult.running) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal(firstResult.ok, true);
+  assert.equal(firstResult.deleted, 1);
+  assert.equal(firstResult.nextPlanId, undefined);
+  await api("/orphan-rooms/run", "POST", firstInput, 409);
+  console.log(
+    "First room deleted. Continuing with the untouched subset, without a second preview.",
+  );
+  const run = {
+    planId: firstJob.nextPlanId,
     rooms: [orphan, rejoined],
     confirm: "删除 2 个房间",
   };

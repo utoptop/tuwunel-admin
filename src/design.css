@@ -5497,3 +5497,21 @@ td .bar {
   .cleanup-stats { grid-template-columns: repeat(2, 1fr); }
   .cleanup-mode button { flex-direction: column; font-size: 12px; }
 }
+
+.metric-card .metric-range {
+  margin: 0 0 5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+.metric-card .trend { cursor: crosshair; overflow: visible; }
+.metric-card:nth-child(4n + 2) .trend { color: #15987f; }
+.metric-card:nth-child(4n + 3) .trend { color: #9672dc; }
+.metric-card:nth-child(4n + 4) .trend { color: #d78226; }
+.obs-capacity { display: grid; gap: 8px; margin-bottom: 20px; }
+.obs-capacity > div { display: flex; justify-content: space-between; }
+.obs-capacity progress { width: 100%; height: 9px; accent-color: var(--accent); }
+.obs-capacity progress.high { accent-color: var(--red); }
+.obs-capacity progress.unknown { opacity: .3; }
+.obs-notes { margin-top: 16px; color: var(--text-secondary); }
+.obs-notes summary { cursor: pointer; font-size: 13px; }

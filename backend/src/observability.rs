@@ -4,7 +4,11 @@ use crate::{
     error::{AppError, Result},
     store::{now, random_hex},
 };
-use axum::{Json, extract::State, http::HeaderMap};
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::HeaderMap,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -243,8 +247,56 @@ fn read_bounded(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     }
     Ok(data)
 }
-pub async fn read(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>> {
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum View {
+    #[default]
+    Full,
+    Metrics,
+    Configuration,
+    Registration,
+}
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SnapshotQuery {
+    view: View,
+    since: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountQuery {
+    user_id: String,
+}
+
+pub async fn read(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<SnapshotQuery>,
+) -> Result<Json<Value>> {
     let (_, s) = auth(&state, &headers, false).await?;
+    if query.since.is_some() && query.view != View::Metrics {
+        return Err(AppError::new(400, "采样游标仅适用于运行指标"));
+    }
+    snapshot_for(&state, &s, query, None).await
+}
+
+pub async fn account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Payload(input): Payload<AccountQuery>,
+) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, true).await?;
+    crate::workspace::validate_id(&input.user_id)?;
+    snapshot_for(&state, &s, SnapshotQuery::default(), Some(&input.user_id)).await
+}
+
+async fn snapshot_for(
+    state: &AppState,
+    s: &crate::app::Session,
+    query: SnapshotQuery,
+    account: Option<&str>,
+) -> Result<Json<Value>> {
     let Some(source) = state
         .config
         .observability
@@ -257,16 +309,17 @@ pub async fn read(State(state): State<AppState>, headers: HeaderMap) -> Result<J
         ));
     };
     let path = source.snapshot_file.clone();
-    let result = tokio::task::spawn_blocking(move || read_bounded(&path, 8 * 1024 * 1024))
-        .await
-        .map_err(AppError::internal)?;
-    let Ok(data) = result else {
+    let result = tokio::task::spawn_blocking(move || {
+        read_bounded(&path, 8 * 1024 * 1024).map(|data| serde_json::from_slice::<Snapshot>(&data))
+    })
+    .await
+    .map_err(AppError::internal)?;
+    let Ok(parsed) = result else {
         return Ok(Json(
             json!({"available":false,"message":"无法读取采集快照，请检查采集器、共享目录及读取权限。"}),
         ));
     };
-    let mut snapshot: Snapshot =
-        serde_json::from_slice(&data).map_err(|_| AppError::new(502, "采集快照格式无效"))?;
+    let mut snapshot = parsed.map_err(|_| AppError::new(502, "采集快照格式无效"))?;
     if snapshot.schema != 1
         || snapshot.homeserver != s.matrix.origin
         || Some(snapshot.server_name.as_str()) != s.user_id.split_once(':').map(|v| v.1)
@@ -274,20 +327,57 @@ pub async fn read(State(state): State<AppState>, headers: HeaderMap) -> Result<J
         return Err(AppError::new(502, "采集快照的服务器身份与当前登录不一致"));
     }
     snapshot.configuration.retain(|k, v| allowed(k, v));
-    snapshot.history.truncate(240);
+    if snapshot.history.len() > 240 {
+        snapshot.history.drain(..snapshot.history.len() - 240);
+    }
     snapshot.registrations.ips.truncate(2000);
     snapshot.registrations.accounts.truncate(10000);
-    let age = now().saturating_sub(snapshot.generated_at);
-    let stale = age > 30000 || snapshot.generated_at > now() + 10000;
+    if let Some(user) = account {
+        let record = snapshot
+            .registrations
+            .accounts
+            .iter()
+            .find(|row| row.user_id == user);
+        return Ok(Json(
+            json!({"available":snapshot.registrations.available,"creation":record}),
+        ));
+    }
+    let time = now();
+    let age = time.saturating_sub(snapshot.generated_at);
+    let stale = age > 30000 || snapshot.generated_at > time + 10000;
     let reload_available = source.allow_reload && snapshot.reload_enabled && !stale;
-    Ok(Json(json!({
+    let mut result = json!({
         "available": true,
         "stale": stale,
         "ageSeconds": age / 1000,
         "reloadAvailable": reload_available,
         "reloadConfigured": source.allow_reload,
-        "snapshot": snapshot
-    })))
+        "snapshot": {
+            "generated_at":snapshot.generated_at, "server_name":snapshot.server_name,
+            "reload_enabled":snapshot.reload_enabled, "diagnostics":snapshot.diagnostics,
+        }
+    });
+    let out = &mut result["snapshot"];
+    match query.view {
+        View::Full => *out = json!(snapshot),
+        View::Configuration => out["configuration"] = json!(snapshot.configuration),
+        View::Registration => out["registrations"] = json!(snapshot.registrations),
+        View::Metrics => {
+            // A cursor is usable only inside this exact, ordered observation
+            // window. Restarted or older collectors must send a fresh baseline.
+            let history = &snapshot.history;
+            let pos = query
+                .since
+                .filter(|_| history.windows(2).all(|w| w[0].at < w[1].at))
+                .and_then(|since| history.iter().position(|m| m.at == since));
+            out["history"] = json!(&history[pos.map_or(0, |n| n + 1)..]);
+            out["historyDelta"] = json!(pos.is_some());
+            out["historyCount"] = json!(history.len());
+            out["metrics"] = json!(snapshot.metrics);
+            out["last_reload"] = json!(snapshot.last_reload);
+        }
+    }
+    Ok(Json(result))
 }
 pub fn control_paths(snapshot_file: &Path) -> (PathBuf, PathBuf) {
     let dir = snapshot_file.parent().unwrap_or(Path::new("."));

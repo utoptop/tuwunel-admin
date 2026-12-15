@@ -637,3 +637,36 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.orphan-list {
+  overflow-anchor: none;
+  max-height: clamp(320px, 53vh, 760px);
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+.orphan-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-top: 1px solid var(--border);
+}
+.orphan-row .orphan-item {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+}
+.orphan-row > .btn:enabled:hover {
+  color: var(--red);
+}
+.orphan-status,
+.orphan-empty {
+  padding: 11px 16px;
+  border-radius: 12px;
+  background: var(--bg-inset);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.orphan-empty {
+  padding: 32px;
+  text-align: center;
+  color: var(--text-secondary);
+}

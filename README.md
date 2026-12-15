@@ -2,9 +2,16 @@
 
 中文 Tuwunel / Matrix 管理中心。**Rust + Tokio + Axum 后端，React / TypeScript 前端**。生产镜像不再需要 Node.js，所有运行设置通过 `config.toml` 管理，不读取 `.env`。
 
-当前版本 **1.7.4**。双架构镜像 `utoptop/tuwunel-admin:1.7.4`，同步更新 `:1.7` 和 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
+当前版本 **1.7.5**。双架构镜像 `utoptop/tuwunel-admin:1.7.5`，同步更新 `:1.7` 和 `:1.0` 标签。支持 `linux/amd64` / `linux/arm64`。MIT License。
 
-## 1.7.4 消息保留
+## 1.7.5 连续清理与服务器监测
+
+- 打开「房间管理 → 悬空房间」后自动扫描。可以用行尾的删除按钮处理单个房间，也可以勾选多个房间，核对后一次确认。删除成功后保留搜索条件、滚动位置和剩余房间，继续清理无需手动扫描。
+- 预检有效期为 10 分钟，连续操作不会延长。需要重新核对、预检过期或出现部分失败时，面板自动刷新并清空勾选。每次删除仍需单独确认，执行前会复查成员。
+- 「服务器监测」把指标、配置和注册审计分开请求。图表使用增量采样，显示区间最低和最高值。页面切到后台时暂停网络请求，回到前台立即同步。HAProxy 后端会话数和进程入站连接分别标注。
+- 监测快照仍兼容原有采集容器。详见[指标来源与部署说明](docs/observability.md)。
+
+## 消息保留
 
 进入「房间管理 → 消息保留」，设置保留天数和房间范围，按需开启定时执行。点击「预检清理范围」，检查截止时间、事件数和房间权限，确认后执行。旧定时策略在重新保存前保留原有行为。
 
@@ -15,7 +22,7 @@
 
 ## 悬空房间
 
-进入「房间管理 → 悬空房间 → 扫描房间」。结果包含没有已加入的本服成员、仍有远端成员的联邦房间。勾选要删除的房间，核对确认窗口内的完整清单并输入提示文字。删除不可撤销，建议先在测试房间验证，并确保有可恢复的主服务器备份。
+进入「房间管理 → 悬空房间」即可查看自动扫描结果。结果包含没有已加入的本服成员、仍有远端成员的联邦房间。勾选要删除的房间，核对确认窗口内的完整清单并输入提示文字。删除不可撤销，建议先在测试房间验证，并确保有可恢复的主服务器备份。
 
 - 面板按每个房间复查成员列表、总人数和本服人数。发现刚加入的本服账号（包括桥接用户）、信息变化或无法核对时跳过。上游没有“仅在仍为空时删除”的原子操作，最后一次检查到删除之间仍有并发加入风险。活跃服务器建议在低峰期操作。
 - 调用 [Tuwunel 原生房间删除接口](https://github.com/matrix-construct/tuwunel/blob/main/src/api/admin/rooms/delete_room.rs) 并启用 `purge`，不封禁房间。只有回读确认房间不存在后才回收附件。联邦房间今后仍可能再次加入。
@@ -317,13 +324,13 @@ user_prefix = "@telegrambot"
 ```bash
 # 完成检查后发布 AMD64 / ARM64；需预先 docker login
 npm run check
-python3 scripts/release.py --version 1.7.4
+python3 scripts/release.py --version 1.7.5
 
 # 仅预览将清理的旧镜像
-python3 scripts/release.py --version 1.7.4 --cleanup-only --dry-run
+python3 scripts/release.py --version 1.7.5 --cleanup-only --dry-run
 ```
 
-发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.7.4`、`:1.7` 和 `:1.0`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
+发布脚本使用本次构建专属的临时 BuildKit 构建器。推送并核验镜像后拉取 `:1.7.5`、`:1.7` 和 `:1.0`，删除带有本项目来源标签的旧本地镜像；保留当前版本、任何容器引用的镜像以及带有其他项目标签的镜像。无论构建成功或失败，退出时均移除本次专用构建器及其缓存卷。不会执行全局 `docker system prune`，不会删除数据卷或远端历史镜像。
 
 以前在共享构建器留下的缓存，可追加 `--legacy-builder desktop-linux`；只清理描述明确包含 `tuwunel-admin` 且未被使用的记录，不推测其他缓存的归属。GitHub 发布工作流使用同一脚本。
 
@@ -367,7 +374,7 @@ cargo fmt --all -- --check
 
 真实联调使用独立临时 Tuwunel，操作流程见 [docs/TESTING.md](docs/TESTING.md)。生产运行目录只需 Rust 二进制、`dist/`、配置文件和可写数据目录。
 
-CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.7.4`、`:1.7` 和 `:1.0` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
+CI 验证 Rust、前端与 Docker 构建。发布工作流需要 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` Actions Secrets；发布 `:1.7.5`、`:1.7` 和 `:1.0` 双架构镜像。GitHub 密钥不能替代 Docker Hub 凭据。
 
 ## 排错
 
