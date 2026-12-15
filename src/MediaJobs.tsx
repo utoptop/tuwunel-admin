@@ -13,10 +13,12 @@ import { Badge, Button, ErrorBox, Modal, Panel } from "./ui";
 
 export function MediaCleanup({
   users,
+  protectedStorage,
   onClose,
   onStarted,
 }: {
   users: Data[];
+  protectedStorage: boolean;
   onClose: () => void;
   onStarted: () => void;
 }) {
@@ -27,7 +29,7 @@ export function MediaCleanup({
   const phrase = `删除 ${users.length} 位用户的全部媒体`;
   return (
     <Modal
-      title="清理用户媒体"
+      title="清理用户上传 · 各存储副本"
       wide
       onClose={() => {
         if (!busy) onClose();
@@ -58,7 +60,7 @@ export function MediaCleanup({
               保留用户当前头像（推荐）
             </strong>
             <small>
-              自动读取每位用户的 avatar_url，逐项跳过头像 MXC，避免清理后头像丢失。
+              清理范围包括磁盘和已配置的 S3 副本。接入 S3 时强制保护用户和房间头像。
             </small>
           </span>
           <input
@@ -66,7 +68,7 @@ export function MediaCleanup({
             role="switch"
             aria-label="保留用户当前头像"
             checked={keepAvatar}
-            disabled={busy}
+            disabled={busy || protectedStorage}
             onChange={(e) => setKeepAvatar(e.target.checked)}
           />
         </label>
@@ -195,7 +197,7 @@ export function MediaJobs({
   return (
     <Panel
       title="媒体清理任务"
-      subtitle="全量处理 · 逐人进度 · 最多 3 位用户并行"
+      subtitle="本服上传 · 磁盘和已配置的 S3 副本 · 最多 3 位用户并行"
     >
       <ErrorBox error={error} />
       <div className="job-list">

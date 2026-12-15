@@ -132,7 +132,7 @@ pub async fn start(
     let started = now();
     let stage = match input.kind {
         SweepKind::Local => format!(
-            "正在后台清理本地媒体（{} · {}）…",
+            "正在后台清理本服上传的各存储副本（{} · {}）…",
             format_size_bytes(input.size_gt),
             if input.keep_profiles {
                 "保留头像"
@@ -140,7 +140,7 @@ pub async fn start(
                 "含头像"
             }
         ),
-        SweepKind::Remote => "正在后台清理远程媒体缓存（对象存储扫描可能耗时数分钟）…".into(),
+        SweepKind::Remote => "正在后台清理联邦缓存（对象存储扫描可能耗时数分钟）…".into(),
     };
     let runtime = SweepRuntime {
         started_at: started,
@@ -230,10 +230,10 @@ async fn execute(
 
     let duration_ms = now().saturating_sub(runtime.started_at);
     let action_label = match runtime.kind {
-        SweepKind::Local => "手动清理本地媒体（后台）",
-        SweepKind::Remote => "手动清理远程媒体缓存（后台）",
+        SweepKind::Local => "手动清理本服上传（后台）",
+        SweepKind::Remote => "手动清理联邦缓存（后台）",
     };
-    let (ok, entry, audit_detail) = match res {
+    let (ok, mut entry, audit_detail) = match res {
         Ok(data) => {
             let deleted = match runtime.kind {
                 SweepKind::Local => data.get("total").and_then(Value::as_u64).unwrap_or(0),
@@ -252,12 +252,12 @@ async fn execute(
                 .unwrap_or_default();
             let detail = match runtime.kind {
                 SweepKind::Local => format!(
-                    "删除 {deleted} 个本地文件（{} · 耗时 {:.1}s）",
+                    "删除 {deleted} 个本服上传（{} · 耗时 {:.1}s）",
                     format_size_bytes(runtime.size_gt),
                     duration_ms as f64 / 1000.0
                 ),
                 SweepKind::Remote => format!(
-                    "删除 {deleted} 个远程缓存文件（耗时 {:.1}s）",
+                    "删除 {deleted} 个联邦缓存文件（耗时 {:.1}s）",
                     duration_ms as f64 / 1000.0
                 ),
             };
@@ -311,6 +311,12 @@ async fn execute(
             )
         }
     };
+    let scope = match runtime.kind {
+        SweepKind::Local => state.config.s3.upload_scope(&origin),
+        SweepKind::Remote => "联邦缓存",
+    };
+    entry["storageScope"] = json!(scope);
+    let audit_detail = format!("{scope} · {audit_detail}");
     {
         let mut hist_map = state.media_sweep_history.lock().await;
         let list = hist_map.entry(origin.clone()).or_default();

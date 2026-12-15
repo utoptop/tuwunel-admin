@@ -178,12 +178,12 @@ export default function Dashboard({
             tone: "teal",
             page: "media",
             subtab: "stats",
-            label: "有本地媒体占用的用户",
+            label: "有媒体上传的本服用户",
             error: d?.media?.error,
           },
           {
             name: "媒体生命周期",
-            value: policy?.running
+            value: policy?.blocked ? "已暂停" : policy?.running
               ? "后台清理中"
               : policy?.enabled
                 ? policy?.lastResult?.ok === false
@@ -193,7 +193,7 @@ export default function Dashboard({
                   ? "未启用"
                   : undefined,
             icon: Clock3,
-            tone: policy?.running
+            tone: policy?.blocked ? "amber" : policy?.running
               ? "blue"
               : policy?.enabled
                 ? policy?.lastResult?.ok === false
@@ -202,7 +202,7 @@ export default function Dashboard({
                 : "amber",
             page: "media",
             subtab: "lifecycle",
-            label: policy?.running
+            label: policy?.blocked ? "头像保护 · 请核对并重新保存策略" : policy?.running
               ? policy.stage || "清理任务正在后台运行"
               : policy?.enabled
                 ? policy?.lastResult?.ok === false

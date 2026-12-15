@@ -216,6 +216,8 @@ node scripts/benchmark.mjs "$baseline_dir"
 
 上述历史性能数据不代表 1.2 的认证、头像或生产负载性能。未进行生产负载测试、外部商业 SSO/MAS 实例端到端测试、跨服务器联邦故障恢复、远程媒体实际重新下载或所有高级 API 的逐个破坏性测试。高级操作基于官方路由/类型定义映射，最终行为由目标服务器决定。
 
-## 1.7.6 对象存储
+## 1.7.7 对象存储
 
-运行 `npm run check`。可在 `cargo build` 后执行 `node --test --test-name-pattern='S3 ' tests/workspace.test.mjs` 单独验证。六组测试使用本地隔离 HTTP 服务，独立校验 SigV4、Content-MD5、特殊前缀和分页，覆盖 1001 个对象、容量阈值、会话隔离、拒绝删除、写前变更、只读权限及同桶规则保留。测试不需要真实存储凭据。
+运行 npm run check。也可在 cargo build 后单独执行 node --test --test-name-pattern='S3 ' tests/workspace.test.mjs。隔离测试校验 SigV4、特殊前缀、1001 个对象的分页、自动刷新去重、容量告警、权限拒绝和凭据脱敏、双副本、同大小不同键、符号链接、无磁盘挂载以及不完整清单。模拟服务拒绝所有桶生命周期和写入请求。
+
+本机独立 Tuwunel 2.1.0 实例另验证了普通文件名、带空格、中文名和无文件名四个 PNG 原件。每个文件 68 字节，核对结果共 272 字节。

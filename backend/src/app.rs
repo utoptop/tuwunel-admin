@@ -460,7 +460,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/s3", get(crate::s3::list))
         .route("/api/s3/refresh", post(crate::s3::refresh))
         .route("/api/s3/budget", post(crate::s3::budget))
-        .route("/api/s3/lifecycle", post(crate::s3::change))
+        .route("/api/s3/users", post(crate::s3::users))
         .route(
             "/api/observability/account",
             post(crate::observability::account),
@@ -786,6 +786,27 @@ async fn admin(
             input.id == "purgeRemote",
         )?;
     }
+    if state.config.s3.protected(&s.matrix.origin) {
+        match input.id.as_str() {
+            "deleteUserMedia" => {
+                return Err(AppError::new(
+                    409,
+                    "此接口无法排除头像，请使用用户媒体清理任务",
+                ));
+            }
+            "deleteMedia" => {
+                let server = input.params["server_name"].as_str().unwrap_or_default();
+                let id = input.params["media_id"].as_str().unwrap_or_default();
+                if crate::media_jobs::avatars(&s)
+                    .await?
+                    .contains(&format!("mxc://{server}/{id}"))
+                {
+                    return Err(AppError::new(409, "该媒体用于用户或房间头像，已阻止删除"));
+                }
+            }
+            _ => {}
+        }
+    }
     let mutating = method != Method::GET;
     let mut target = input
         .params
@@ -876,9 +897,7 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
             v["level"] == "over"
                 || v["level"] == "warning"
                 || !v["usageError"].is_null()
-                || !v["lifecycleError"].is_null()
-                || v["lifecycle"]["risks"].as_u64().unwrap_or(0) > 0
-                || v["lifecycle"]["conflict"] == true
+                || !v["diskError"].is_null()
         })
         .map(|v| v["id"].clone())
         .collect();
@@ -898,13 +917,19 @@ async fn tasks_overview(State(state): State<AppState>, headers: HeaderMap) -> Re
     let (media_sweep_running, media_sweep) =
         crate::media_sweep::overview_snapshot(&state, &origin).await;
     let sweep_timeout = state.config.limits.sweep_timeout_seconds;
+    let protected = state.config.s3.protected(&origin);
     let payload = store::access(&state.store, false, move |store| {
         let media_policy = store.data.policies.get(&origin);
-        let policy = policy::public(
+        let mut policy = policy::public(
             media_policy,
             policy_running,
             runtime.as_ref(),
             sweep_timeout,
+        );
+        policy["blocked"] = json!(
+            protected
+                && policy["enabled"] == true
+                && (policy["keepProfiles"] != true || policy["cleanRemote"] == true)
         );
         let history_policy = history::public(
             store.data.history_policies.get(&origin),

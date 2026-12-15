@@ -45,12 +45,12 @@ export function copyText(text: string, label = "内容") {
     .then(() => toast(`已复制${label}`, "success"))
     .catch(() => toast("复制失败，请手动选择复制", "error"));
 }
-export async function request(
+export async function request<T = any>(
   path: string,
   method = "GET",
   body?: unknown,
   signal?: AbortSignal,
-): Promise<any> {
+): Promise<T> {
   const response = await fetch("/api" + path, {
     method,
     signal,

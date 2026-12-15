@@ -1,7 +1,6 @@
 .s3-page,
 .s3-card,
-.s3-form,
-.s3-lines {
+.s3-form {
   display: grid;
   gap: 16px;
   min-width: 0;
@@ -33,8 +32,7 @@
 .s3-name,
 .s3-note,
 .s3-warn,
-.s3-alert,
-.s3-switch {
+.s3-alert {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -142,14 +140,15 @@
 .s3-card.over .s3-track span {
   background: var(--red);
 }
-.s3-rules {
+.s3-disk {
   display: grid;
   gap: 12px;
   padding-top: 16px;
   border-top: 1px solid var(--border);
 }
-.s3-lines {
-  gap: 4px;
+.copy-pending {
+  color: var(--text-tertiary);
+  font-size: 12px;
 }
 .s3-card footer {
   font-size: 12px;
@@ -158,7 +157,7 @@
 .s3-form {
   padding: 20px;
 }
-.s3-form label:not(.s3-switch) {
+.s3-form label {
   display: grid;
   gap: 6px;
 }
@@ -200,5 +199,71 @@
   }
   .s3-form {
     padding: 15px;
+  }
+}
+
+@media (max-width: 700px) {
+  .page-tabs.media-tabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
+  }
+  .page-tabs.media-tabs button {
+    justify-content: center;
+    padding: 8px 4px;
+  }
+  .data-table.media-replicas,
+  .media-replicas tbody,
+  .media-replicas thead {
+    display: block;
+    min-width: 0;
+    width: 100%;
+  }
+  .media-replicas colgroup,
+  .media-replicas thead th:not(:first-child) {
+    display: none;
+  }
+  .media-replicas thead tr {
+    display: block;
+  }
+  .media-replicas thead th:first-child {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    width: auto;
+  }
+  .media-replicas thead th:first-child::after {
+    content: "选择已加载用户";
+  }
+  table.data-table.media-replicas tbody tr {
+    height: auto;
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr) minmax(0, 1fr) 84px;
+    border-bottom: 1px solid var(--border);
+    padding: 12px;
+    row-gap: 12px;
+    align-items: center;
+  }
+  .data-table.media-replicas tbody td {
+    min-width: 0;
+    padding: 2px 4px;
+    border: none;
+    height: auto;
+  }
+  .media-replicas tbody td:nth-child(2) {
+    grid-column: 2/4;
+  }
+  .media-replicas tbody td:last-child {
+    grid-area: 1/4;
+  }
+  .media-replicas tbody td[data-label] {
+    grid-column: span 2;
+  }
+  .media-replicas td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin-bottom: 3px;
   }
 }

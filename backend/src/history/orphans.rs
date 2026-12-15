@@ -36,7 +36,7 @@ async fn get(s: &Session, path: &str) -> Result<Value> {
 
 // The listing is also the basis for the media reference check, so truncation,
 // cursor loops and changes to the reported total must fail closed.
-async fn directory(s: &Session, users: bool) -> Result<BTreeMap<String, Value>> {
+pub(crate) async fn directory(s: &Session, users: bool) -> Result<BTreeMap<String, Value>> {
     let mut out = BTreeMap::new();
     let mut total = None;
     let mut from = 0;

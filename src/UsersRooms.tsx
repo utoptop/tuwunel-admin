@@ -1092,6 +1092,7 @@ function UserDetail({
       </Modal>
       {mediaCleanup && (
         <MediaCleanup
+          protectedStorage={!!session.s3Protected}
           users={[
             {
               user_id: id,

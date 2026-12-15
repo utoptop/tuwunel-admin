@@ -46,7 +46,7 @@ import {
 } from "./ui";
 import type { Operate } from "./UsersRooms";
 import { MediaCleanup, MediaJobs } from "./MediaJobs";
-import S3Storage from "./S3Storage";
+import S3Storage, { CopySize, useCopies } from "./S3Storage";
 import { useInfinite, InfiniteEnd } from "./infinite";
 
 export function MediaPage({
@@ -60,10 +60,9 @@ export function MediaPage({
 }) {
   const initialPolicyAuth =
     new URLSearchParams(location.search).get("policy_auth") || "";
-  const initialTab =
-    initialPolicyAuth
-      ? "lifecycle"
-      : sessionStorage.getItem("media_tab") || "stats";
+  const initialTab = initialPolicyAuth
+    ? "lifecycle"
+    : sessionStorage.getItem("media_tab") || "stats";
   const [tab, setTab] = useState(initialTab),
     [policyAuth, setPolicyAuth] = useState(initialPolicyAuth),
     [selected, setSelected] = useState<Data[]>([]),
@@ -81,7 +80,7 @@ export function MediaPage({
   useEffect(() => {
     const onTab = (e: Event) => {
       const target = (e as CustomEvent<string>).detail;
-      if (target && ["stats", "lifecycle", "tools","s3"].includes(target)) {
+      if (target && ["stats", "lifecycle", "tools", "s3"].includes(target)) {
         setTab(target);
         sessionStorage.removeItem("media_tab");
       }
@@ -100,6 +99,8 @@ export function MediaPage({
     "next_token",
     "user_id",
   );
+  const split = !!session?.s3Protected;
+  const copies = useCopies(split && tab === "stats", stats.data?.users);
   const params = () => {
     const match = /^mxc:\/\/([^/]+)\/([^/?#]+)$/.exec(mxc.trim());
     if (!match) throw new Error("请输入完整 mxc://server/media_id 地址");
@@ -109,7 +110,7 @@ export function MediaPage({
     <>
       <PageTitle
         title="媒体与存储"
-        description="按用户查看媒体占用、配置自动保留生命周期，以及按需清理本地与远程缓存。"
+        description="查看上传原件与存储副本，按来源管理 Tuwunel 的媒体保留时间。"
       >
         {tab === "stats" && (
           <>
@@ -131,11 +132,11 @@ export function MediaPage({
           </>
         )}
       </PageTitle>
-      <div className="tabs page-tabs">
+      <div className="tabs page-tabs media-tabs">
         {[
           ["stats", "存储用量"],
           ["s3", "S3 存储桶"],
-          ["lifecycle", "生命周期"],
+          ["lifecycle", "Tuwunel 生命周期"],
           ["tools", "媒体工具"],
         ].map(([key, title]) => (
           <button
@@ -149,6 +150,7 @@ export function MediaPage({
       </div>
       {cleanup && (
         <MediaCleanup
+          protectedStorage={split}
           users={cleanup}
           onClose={() => setCleanup(null)}
           onStarted={() => {
@@ -166,7 +168,7 @@ export function MediaPage({
                 <HardDrive size={22} />
               </span>
               <div>
-                <span>已加载用户的媒体占用</span>
+                <span>已加载用户的上传合计</span>
                 <strong className="num">
                   {bytes(
                     (stats.data?.users || []).reduce(
@@ -178,7 +180,9 @@ export function MediaPage({
               </div>
             </div>
             <p>
-              勾选多位用户可发起后台批量清理，默认自动保留每位用户的当前头像。
+              {split
+                ? "磁盘和 S3 分别统计已核实的原件。双份副本各计一次，上传合计只计一次。缩略图和联邦缓存不计入用户用量。"
+                : "可选择多位用户，在后台批量清理上传的媒体。"}
             </p>
           </div>
           <MediaJobs
@@ -190,22 +194,35 @@ export function MediaPage({
           />
           <Panel
             title="用户媒体用量"
-            subtitle="按存储大小降序排列 · 统计来自服务器实际存储"
+            subtitle={
+              split
+                ? "≥ 表示仅核实部分用量，破折号表示清单不可用。悬停查看核对时间和未定位数量。"
+                : "按上传原件大小降序排列"
+            }
           >
-            <ErrorBox error={stats.error} />
+            <ErrorBox error={stats.error || copies.error} />
             {stats.loading && !stats.data ? (
               <Loading />
             ) : !stats.data?.users?.length ? (
               <Empty text="暂无媒体上传记录" />
             ) : (
               <div className="table-scroll">
-                <table className="data-table media-table">
+                <table
+                  className={
+                    "data-table media-table" + (split ? " media-replicas" : "")
+                  }
+                >
                   <colgroup>
                     <col className="col-check" />
                     <col className="col-primary" />
                     <col className="col-files" />
                     <col className="col-size" />
-                    <col className="col-bar" />
+                    {split && (
+                      <>
+                        <col className="col-size" />
+                        <col className="col-size" />
+                      </>
+                    )}
                     <col className="col-action" />
                   </colgroup>
                   <thead>
@@ -229,8 +246,13 @@ export function MediaPage({
                       </th>
                       <th>用户</th>
                       <th>文件数</th>
-                      <th>存储用量</th>
-                      <th>相对占比</th>
+                      <th>上传合计</th>
+                      {split && (
+                        <>
+                          <th>本地磁盘</th>
+                          <th>S3 存储桶</th>
+                        </>
+                      )}
                       <th className="col-right">操作</th>
                     </tr>
                   </thead>
@@ -264,21 +286,29 @@ export function MediaPage({
                               </span>
                             </div>
                           </td>
-                          <td className="num nowrap">
+                          <td className="num nowrap" data-label="文件数">
                             {u.media_count.toLocaleString()}
                           </td>
-                          <td className="num nowrap">
+                          <td className="num nowrap" data-label="上传合计">
                             <strong>{bytes(u.media_length)}</strong>
                           </td>
-                          <td>
-                            <div className="bar">
-                              <span
-                                style={{
-                                  width: `${(u.media_length / Math.max(1, stats.data?.users[0]?.media_length)) * 100}%`,
-                                }}
-                              />
-                            </div>
-                          </td>
+                          {split &&
+                            (["disk", "s3"] as const).map((kind) => (
+                              <td
+                                className="num nowrap"
+                                key={kind}
+                                data-label={
+                                  kind === "disk" ? "本地磁盘" : "S3 存储桶"
+                                }
+                              >
+                                <CopySize
+                                  row={copies.results[u.user_id]}
+                                  error={copies.error}
+                                  count={u.media_count}
+                                  kind={kind}
+                                />
+                              </td>
+                            ))}
                           <td className="col-right">
                             <Button
                               kind="danger-soft"
@@ -302,7 +332,9 @@ export function MediaPage({
             />
           </Panel>
         </>
-      ) : tab === "s3" ? <S3Storage /> : tab === "lifecycle" ? (
+      ) : tab === "s3" ? (
+        <S3Storage />
+      ) : tab === "lifecycle" ? (
         <Lifecycle
           operate={operate}
           session={session}
@@ -424,7 +456,7 @@ function MediaTools({
               <LoaderCircle size={18} className="spin" />
               <div>
                 <strong>
-                  手动{currentSweep.kind === "local" ? "本地媒体" : "远程缓存"}
+                  手动{currentSweep.kind === "local" ? "本服上传" : "联邦缓存"}
                   清理正在后台运行
                   <Badge tone="amber">已运行 {elapsedSec} 秒</Badge>
                 </strong>
@@ -472,7 +504,9 @@ function MediaTools({
             <span className="progress-stat-chip accent">
               <span>任务类型</span>
               <strong>
-                {currentSweep.kind === "local" ? "本地媒体清理" : "远程缓存清理"}
+                {currentSweep.kind === "local"
+                  ? "本服上传清理"
+                  : "联邦缓存清理"}
               </strong>
             </span>
             {currentSweep.beforeTs && (
@@ -485,12 +519,16 @@ function MediaTools({
               <>
                 <span className="progress-stat-chip">
                   <span>大小阈值</span>
-                  <strong>{fmtTierSize(Number(currentSweep.sizeGt || 0))}</strong>
+                  <strong>
+                    {fmtTierSize(Number(currentSweep.sizeGt || 0))}
+                  </strong>
                 </span>
                 <span className="progress-stat-chip">
                   <span>头像保护</span>
                   <strong>
-                    {currentSweep.keepProfiles !== false ? "保留头像" : "含头像"}
+                    {currentSweep.keepProfiles !== false
+                      ? "保留头像"
+                      : "含头像"}
                   </strong>
                 </span>
               </>
@@ -507,10 +545,7 @@ function MediaTools({
         </div>
       )}
       <ErrorBox error={cancelError} />
-      <Panel
-        title="查找媒体"
-        subtitle="通过 MXC 地址查询元数据或删除本地媒体"
-      >
+      <Panel title="查找媒体" subtitle="通过 MXC 地址查询元数据或删除本服上传">
         <div className="panel-body">
           <form
             className="inline-form"
@@ -547,8 +582,10 @@ function MediaTools({
               disabled={!metadata}
               onClick={() =>
                 operate({
-                  title: "删除本地媒体",
-                  description: mxc,
+                  title: "删除本服上传",
+                  description:
+                    mxc +
+                    " · 由 Tuwunel 删除各存储上的匹配副本，包括已配置的 S3。",
                   danger: true,
                   run: () => admin("deleteMedia", params(), {}, {}, true),
                   onDone: () => setMetadata(undefined),
@@ -588,25 +625,26 @@ function MediaTools({
         </div>
       </Panel>
       <Panel
-        title="手动清理（后台挂起执行）"
-        subtitle="任务自动转入后台异步执行不阻塞页面，可在任务窗口随时查看进度或停止"
+        title="Tuwunel 手动清理"
+        subtitle="按来源清理。联邦缓存来自其他服务器，与存储位置无关。"
       >
         <div className="tool-cards">
           <div>
             <HardDrive size={24} />
-            <h3>本地媒体</h3>
+            <h3>本服上传 · 各存储副本</h3>
             <p>
-              按对象修改时间与最小大小后台清理本地上传文件（默认保留用户和房间头像）。
+              按修改时间和大小清理本服上传。Tuwunel 会尝试删除磁盘及 S3
+              上的匹配副本，默认保留用户和房间头像。
             </p>
             <Button
               disabled={Boolean(currentSweep?.running)}
               onClick={() =>
                 operate({
-                  title: "后台清理本地媒体",
+                  title: "后台清理本服上传",
                   description:
-                    "任务将立即挂起至后台执行，不阻塞前台操作。截止时间按存储对象修改时间（LastModified）计算，没有 dry-run，执行后无法撤销。",
+                    "范围包括本服上传在磁盘及已配置 S3 上的匹配副本。按文件修改时间清理，执行后无法撤销。",
                   danger: true,
-                  submitLabel: "挂起至后台执行",
+                  submitLabel: "在后台执行",
                   fields: [
                     {
                       key: "before",
@@ -620,12 +658,16 @@ function MediaTools({
                       type: "number",
                       value: 0,
                     },
-                    ...(session?.s3Protected ? [] : [{
-                      key: "keep_profiles",
-                      label: "保留用户与房间头像等资料媒体",
-                      type: "checkbox" as const,
-                      value: true,
-                    }]),
+                    ...(session?.s3Protected
+                      ? []
+                      : [
+                          {
+                            key: "keep_profiles",
+                            label: "保留用户与房间头像等资料媒体",
+                            type: "checkbox" as const,
+                            value: true,
+                          },
+                        ]),
                   ],
                   run: async (v) => {
                     const ts = new Date(v.before).getTime();
@@ -637,13 +679,14 @@ function MediaTools({
                       kind: "local",
                       beforeTs: ts,
                       sizeGt: Math.round(Number(v.size || 0) * 1048576),
-                      keepProfiles: session?.s3Protected || Boolean(v.keep_profiles),
+                      keepProfiles:
+                        session?.s3Protected || Boolean(v.keep_profiles),
                       confirm: true,
                     });
                     setSweep(started);
                     notifyTasks();
                     notifyAudit();
-                    toast("本地媒体清理已挂起至后台执行", "success");
+                    toast("已开始清理本服上传", "success");
                     return started;
                   },
                 })
@@ -657,23 +700,25 @@ function MediaTools({
           </div>
           <div>
             <Clock3 size={24} />
-            <h3>远程媒体缓存</h3>
+            <h3>联邦缓存</h3>
             <p>
-              {session?.s3Protected ? "远程清理无法排除头像，已为接入 S3 的服务器停用。" : "后台扫描并清理指定时间之前的联邦远程缓存。"}
+              {session?.s3Protected
+                ? "联邦缓存清理无法排除头像，已为接入 S3 的服务器停用。"
+                : "后台扫描并清理指定时间之前的联邦缓存。"}
             </p>
             <Button
               disabled={Boolean(currentSweep?.running || session?.s3Protected)}
               onClick={() =>
                 operate({
-                  title: "后台清理远程媒体缓存",
+                  title: "后台清理联邦缓存",
                   description:
-                    "任务将立即挂起至后台执行（支持最长 60 分钟对象存储扫描），不阻塞前台操作。删除后再次访问时可能从远端重新下载。",
+                    "任务将立即在后台执行（支持最长 60 分钟对象存储扫描），不阻塞前台操作。删除后再次访问时可能从远端重新下载。",
                   danger: true,
-                  submitLabel: "挂起至后台执行",
+                  submitLabel: "在后台执行",
                   fields: [
                     {
                       key: "before",
-                      label: "截止时间（清理此时间之前的远程缓存）",
+                      label: "截止时间（清理此时间之前的联邦缓存）",
                       type: "datetime-local",
                       required: true,
                     },
@@ -690,7 +735,7 @@ function MediaTools({
                     setSweep(started);
                     notifyTasks();
                     notifyAudit();
-                    toast("远程媒体缓存清理已挂起至后台执行", "success");
+                    toast("联邦缓存清理已在后台执行", "success");
                     return started;
                   },
                 })
@@ -699,7 +744,7 @@ function MediaTools({
               {currentSweep?.running && currentSweep?.kind === "remote" ? (
                 <LoaderCircle size={15} className="spin" />
               ) : null}
-              {currentSweep?.running ? "后台清理中…" : "清理远程缓存（后台）"}
+              {currentSweep?.running ? "后台清理中…" : "清理联邦缓存（后台）"}
             </Button>
           </div>
         </div>
@@ -715,7 +760,8 @@ function MediaTools({
                   </strong>
                   <span>
                     最近一次手动
-                    {lastSweep.kind === "local" ? "本地媒体" : "远程缓存"}
+                    {lastSweep.storageScope ||
+                      (lastSweep.kind === "local" ? "本服上传" : "联邦缓存")}
                     最终清理文件数
                   </span>
                 </div>
@@ -736,7 +782,8 @@ function MediaTools({
                         : "失败"}
                   </Badge>
                   <small className="num muted">
-                    {fmtDate(lastSweep.at)} · {fmtDuration(lastSweep.durationMs)}
+                    {fmtDate(lastSweep.at)} ·{" "}
+                    {fmtDuration(lastSweep.durationMs)}
                   </small>
                 </div>
               </div>
@@ -770,7 +817,9 @@ function MediaTools({
 
               {lastSweep.ok && (lastSweep.deleted ?? 0) === 0 && (
                 <p className="final-summary-note">
-                  本次匹配到 0 个符合条件的文件。提示：Tuwunel 按存储对象修改时间（LastModified）过滤；若媒体托管在 R2/S3 且在截止时间之后上传或迁移，对象的修改时间会晚于截止时间，且默认跳过用户/房间头像。
+                  本次匹配到 0 个符合条件的文件。提示：Tuwunel
+                  按存储对象修改时间（LastModified）过滤；若媒体托管在 R2/S3
+                  且在截止时间之后上传或迁移，对象的修改时间会晚于截止时间，且默认跳过用户/房间头像。
                 </p>
               )}
               {!lastSweep.ok && lastSweep.error && (
@@ -781,7 +830,11 @@ function MediaTools({
                   <details className="media-id-box">
                     <summary>
                       查看已删除媒体条目（展示前 {lastSweep.deletedMedia.length}{" "}
-                      个，共 {(lastSweep.deleted ?? lastSweep.deletedMedia.length).toLocaleString()} 个）
+                      个，共{" "}
+                      {(
+                        lastSweep.deleted ?? lastSweep.deletedMedia.length
+                      ).toLocaleString()}{" "}
+                      个）
                     </summary>
                     <div className="media-id-pills">
                       {lastSweep.deletedMedia.map((id: string) => (
@@ -795,7 +848,10 @@ function MediaTools({
         )}
       </Panel>
       {sweepHistory.length > 1 && (
-        <Panel title="最近手动清理记录" subtitle="保留最近 10 次后台手动清理记录">
+        <Panel
+          title="最近手动清理记录"
+          subtitle="保留最近 10 次后台手动清理记录"
+        >
           <div className="history-list">
             {sweepHistory.map((h: Data, idx: number) => (
               <div className="history-row" key={`${h.at || idx}-${idx}`}>
@@ -804,7 +860,8 @@ function MediaTools({
                     {h.ok ? "成功" : h.canceled ? "已取消" : "失败"}
                   </Badge>
                   <span>
-                    {h.kind === "local" ? "本地媒体" : "远程媒体缓存"}
+                    {h.storageScope ||
+                      (h.kind === "local" ? "本服上传" : "联邦缓存")}
                   </span>
                   <span className="num muted">{fmtDate(h.at)}</span>
                   <small className="num muted">
@@ -920,7 +977,7 @@ function validateRuleDrafts(drafts: RuleDraft[]): {
   error: string;
 } {
   if (!drafts.length) {
-    return { normalized: [], error: "请至少保留一条本地媒体大小档位规则。" };
+    return { normalized: [], error: "请至少保留一条本服上传大小档位规则。" };
   }
   const parsed: { sizeGt: number; days: number; label: string }[] = [];
   const seen = new Set<number>();
@@ -928,7 +985,10 @@ function validateRuleDrafts(drafts: RuleDraft[]): {
     const days = Number(d.days);
     const sizeNum = d.sizeNum === "" ? 0 : Number(d.sizeNum);
     if (!Number.isFinite(sizeNum) || sizeNum < 0) {
-      return { normalized: [], error: "文件大小阈值必须为大于等于 0 的有效数字。" };
+      return {
+        normalized: [],
+        error: "文件大小阈值必须为大于等于 0 的有效数字。",
+      };
     }
     if (!Number.isInteger(days) || days < 1) {
       return { normalized: [], error: "每档保留天数必须为大于等于 1 的整数。" };
@@ -1000,8 +1060,8 @@ function Lifecycle({
             const last = fresh.lastResult;
             const totalDel =
               last?.totalDeleted ??
-              (Number(last?.counts?.deleteOldMedia || 0) +
-                Number(last?.counts?.purgeRemote || 0));
+              Number(last?.counts?.deleteOldMedia || 0) +
+                Number(last?.counts?.purgeRemote || 0);
             toast(
               last?.ok
                 ? `媒体生命周期清理完成：共清理 ${totalDel.toLocaleString()} 个文件`
@@ -1043,17 +1103,15 @@ function Lifecycle({
         : 0;
   const liveTotalDeleted = Number(
     liveCounts?.totalDeleted ??
-      (Number(liveCounts?.deleteOldMedia || 0) +
-        Number(liveCounts?.purgeRemote || 0)),
+      Number(liveCounts?.deleteOldMedia || 0) +
+        Number(liveCounts?.purgeRemote || 0),
   );
   const useIndeterminateBar = totalSteps <= 1 && completedSteps === 0;
   return (
     <>
       {policyAuth && POLICY_AUTH_MESSAGES[policyAuth] && (
         <div
-          className={
-            policyAuth === "ok" ? "notice success" : "notice warning"
-          }
+          className={policyAuth === "ok" ? "notice success" : "notice warning"}
         >
           {POLICY_AUTH_MESSAGES[policyAuth]}
         </div>
@@ -1129,13 +1187,13 @@ function Lifecycle({
             </span>
             {typeof liveCounts?.deleteOldMedia === "number" && (
               <span className="progress-stat-chip ok">
-                <span>本地媒体</span>
+                <span>本服上传</span>
                 <strong>{liveCounts.deleteOldMedia.toLocaleString()} 个</strong>
               </span>
             )}
             {typeof liveCounts?.purgeRemote === "number" && (
               <span className="progress-stat-chip ok">
-                <span>远程缓存</span>
+                <span>联邦缓存</span>
                 <strong>{liveCounts.purgeRemote.toLocaleString()} 个</strong>
               </span>
             )}
@@ -1214,7 +1272,7 @@ function Lifecycle({
               current.credentialType,
               current.owner,
             ])}
-            value={{...current,s3Protected:session?.s3Protected}}
+            value={{ ...current, s3Protected: session?.s3Protected }}
             oauthSupported={Boolean(discovery.data?.oauth)}
             onUpdate={(next) => {
               clearPolicyAuth();
@@ -1264,7 +1322,9 @@ function PolicyForm({
       prev.map((r) => (r.key === key ? { ...r, ...patch } : r)),
     );
   const removeRule = (key: string) =>
-    setRules((prev) => (prev.length > 1 ? prev.filter((r) => r.key !== key) : prev));
+    setRules((prev) =>
+      prev.length > 1 ? prev.filter((r) => r.key !== key) : prev,
+    );
   const addRule = () => {
     if (rules.length >= 8) return;
     const currentBytes = rules.map(draftToBytes);
@@ -1276,7 +1336,10 @@ function PolicyForm({
         : maxBytes < 300 * UNIT_FACTOR.MB
           ? { sizeNum: 300, unit: "MB" as SizeUnit }
           : {
-              sizeNum: Math.min(10, Math.max(1, Math.ceil((maxBytes / UNIT_FACTOR.GB) * 2))),
+              sizeNum: Math.min(
+                10,
+                Math.max(1, Math.ceil((maxBytes / UNIT_FACTOR.GB) * 2)),
+              ),
               unit: "GB" as SizeUnit,
             };
     const suggestedDays = Math.max(1, Math.min(7, minDays - 1));
@@ -1326,7 +1389,8 @@ function PolicyForm({
         })),
         error: "",
       };
-  const credentialType = value.credentialType || (value.hasCredential ? "token" : "none");
+  const credentialType =
+    value.credentialType || (value.hasCredential ? "token" : "none");
   const tokenExpired = Boolean(
     value.lastResult &&
       !value.lastResult.ok &&
@@ -1345,33 +1409,44 @@ function PolicyForm({
       setAuthBusy(false);
     }
   };
+  const blocked =
+    value.s3Protected &&
+    value.enabled &&
+    (!value.keepProfiles || value.cleanRemote);
+  const scope = value.s3Protected
+    ? "本服上传 · 磁盘和 S3 的匹配副本"
+    : "本服上传 · 所有已配置存储";
   const localSummary = tierCheck.normalized
     .map((r) => `${fmtTierSize(r.sizeGt)} 保留 ${r.days} 天`)
     .join("；");
   return (
     <div className="policy-grid">
       <Panel
-        title="媒体保留策略"
-        subtitle="支持按文件大小自由增删多档生命周期，自动从大到小依次清理"
+        title="Tuwunel 媒体保留策略"
+        subtitle={scope + " · 按文件修改时间到期"}
         action={
           <Badge
             tone={
-              value.running
+              blocked
                 ? "amber"
-                : value.enabled
-                  ? value.lastResult?.ok === false
-                    ? "red"
-                    : "green"
-                  : ""
+                : value.running
+                  ? "amber"
+                  : value.enabled
+                    ? value.lastResult?.ok === false
+                      ? "red"
+                      : "green"
+                    : ""
             }
           >
-            {value.running
-              ? "后台清理中"
-              : value.enabled
-                ? value.lastResult?.ok === false
-                  ? "最近执行失败"
-                  : "已启用"
-                : "未启用"}
+            {blocked
+              ? "已暂停，需重新保存"
+              : value.running
+                ? "后台清理中"
+                : value.enabled
+                  ? value.lastResult?.ok === false
+                    ? "最近执行失败"
+                    : "已启用"
+                  : "未启用"}
           </Badge>
         }
       >
@@ -1387,7 +1462,7 @@ function PolicyForm({
             operate({
               title: "保存媒体生命周期策略",
               description: form.enabled
-                ? `启用自动删除：${form.cleanLocal ? `本地分级（${localSummary}）` : "不清理本地媒体"}，${form.cleanRemote ? `远程缓存保留 ${form.remoteDays} 天` : "不清理远程缓存"}，每 ${form.intervalHours} 小时执行。首次执行在一个间隔后。`
+                ? `启用自动删除 · ${form.cleanLocal ? `${scope}（${localSummary}）` : "不清理本服上传"}，${form.cleanRemote ? `联邦缓存保留 ${form.remoteDays} 天` : "不清理联邦缓存"}，每 ${form.intervalHours} 小时执行。首次执行在一个间隔后。`
                 : "暂停自动媒体清理（已编辑的分级配置仍会保存）。",
               danger: form.enabled,
               run: async () => {
@@ -1444,23 +1519,25 @@ function PolicyForm({
             </label>
 
             <div className="form-grid">
-              <label className="field">
-                <span>远程缓存保留（天）</span>
-                <input
-                  type="number"
-                  min={1}
-                  step="1"
-                  required
-                  value={form.remoteDays}
-                  onChange={(e) =>
-                    set(
-                      "remoteDays",
-                      e.target.value === "" ? "" : Number(e.target.value),
-                    )
-                  }
-                />
-                <small>远程媒体缓存仅支持按天数统一清理</small>
-              </label>
+              {!value.s3Protected && (
+                <label className="field">
+                  <span>联邦缓存保留（天）</span>
+                  <input
+                    type="number"
+                    min={1}
+                    step="1"
+                    required
+                    value={form.remoteDays}
+                    onChange={(e) =>
+                      set(
+                        "remoteDays",
+                        e.target.value === "" ? "" : Number(e.target.value),
+                      )
+                    }
+                  />
+                  <small>联邦缓存仅支持按天数统一清理</small>
+                </label>
+              )}
               <label className="field">
                 <span>执行间隔（小时）</span>
                 <input
@@ -1484,7 +1561,7 @@ function PolicyForm({
             <div className="tier-section">
               <div className="tier-section-head">
                 <div>
-                  <strong>本地媒体大小分级规则（{rules.length}/8 档）</strong>
+                  <strong>本服上传分级规则（{rules.length}/8 档）</strong>
                   <small>
                     可按文件大小自由增删多档；较大文件设置更短保留天数，调度器自动按大小降序执行。
                   </small>
@@ -1517,14 +1594,16 @@ function PolicyForm({
                       <div className="tier-card-head">
                         <span className="tier-index num">档位 {idx + 1}</span>
                         <Badge tone={computedBytes > 0 ? "indigo" : ""}>
-                          {fmtTierSize(computedBytes)} · 保留{" "}
-                          {rule.days || "—"} 天
+                          {fmtTierSize(computedBytes)} · 保留 {rule.days || "—"}{" "}
+                          天
                         </Badge>
                         <div className="toolbar-spacer" />
                         <Button
                           kind="icon"
                           title={
-                            rules.length <= 1 ? "至少保留 1 个档位" : "删除此档位"
+                            rules.length <= 1
+                              ? "至少保留 1 个档位"
+                              : "删除此档位"
                           }
                           disabled={rules.length <= 1 || value.running}
                           onClick={() => removeRule(rule.key)}
@@ -1589,7 +1668,9 @@ function PolicyForm({
                             type="text"
                             maxLength={64}
                             placeholder={
-                              computedBytes === 0 ? "如：常规小文件" : "如：大视频"
+                              computedBytes === 0
+                                ? "如：常规小文件"
+                                : "如：大视频"
                             }
                             value={rule.label}
                             onChange={(e) =>
@@ -1602,7 +1683,7 @@ function PolicyForm({
                         <small className="num">
                           {computedBytes > 0
                             ? `精确阈值：${computedBytes.toLocaleString()} B`
-                            : "兜底档位：匹配全部本地到期文件"}
+                            : "兜底档位：匹配全部到期上传"}
                         </small>
                         <div className="preset-chips">
                           {SIZE_PRESETS.map(([num, unit, text]) => {
@@ -1653,7 +1734,7 @@ function PolicyForm({
             </div>
 
             {form.enabled && !form.cleanLocal && !form.cleanRemote && (
-              <ErrorBox error="启用自动清理时，请至少勾选「清理本地到期媒体」或「清理远程媒体缓存」之一。" />
+              <ErrorBox error="启用自动清理时，请至少勾选「清理到期的本服上传」或「清理联邦缓存」之一。" />
             )}
             <label className="field check-field">
               <input
@@ -1661,7 +1742,9 @@ function PolicyForm({
                 checked={form.cleanLocal}
                 onChange={(e) => set("cleanLocal", e.target.checked)}
               />
-              <span>清理本地到期媒体（按上方多档大小规则从大到小依次执行）</span>
+              <span>
+                清理到期的本服上传（按上方多档大小规则从大到小依次执行）
+              </span>
             </label>
             <label className="field check-field">
               <input
@@ -1670,7 +1753,11 @@ function PolicyForm({
                 disabled={value.s3Protected}
                 onChange={(e) => set("cleanRemote", e.target.checked)}
               />
-              <span>{value.s3Protected ? "远程缓存清理无法排除头像，已停用" : "清理远程媒体缓存（对象存储逐条扫描可能耗时数分钟）"}</span>
+              <span>
+                {value.s3Protected
+                  ? "联邦缓存清理无法排除头像，已停用"
+                  : "清理联邦缓存（对象存储逐条扫描可能耗时数分钟）"}
+              </span>
             </label>
             <label className="field check-field">
               <input
@@ -1681,14 +1768,17 @@ function PolicyForm({
               />
               <span>保留用户与房间资料媒体（头像）</span>
             </label>
-            {value.s3Protected && value.enabled && (!value.keepProfiles || value.cleanRemote) &&
-              <ErrorBox error="旧策略与头像保护冲突，已暂停执行。请核对并重新保存策略。" />}
+            {blocked && (
+              <ErrorBox error="已阻止旧策略执行。联邦缓存清理无法保护头像，请核对本服上传规则后重新保存。" />
+            )}
             <div className="credential-box">
               <div className="credential-box-head">
                 <strong>后台调度凭据</strong>
                 {credentialType === "oauth" ? (
                   <Badge tone={tokenExpired ? "red" : "green"}>
-                    {tokenExpired ? "OIDC 凭据需重新授权" : "OIDC 自动续期已配置"}
+                    {tokenExpired
+                      ? "OIDC 凭据需重新授权"
+                      : "OIDC 自动续期已配置"}
                   </Badge>
                 ) : credentialType === "token" ? (
                   <Badge tone={tokenExpired ? "red" : "amber"}>
@@ -1751,9 +1841,15 @@ function PolicyForm({
               {oauthSupported ? (
                 <details
                   className="credential-fallback"
-                  open={credentialType === "token" && !tokenExpired ? undefined : undefined}
+                  open={
+                    credentialType === "token" && !tokenExpired
+                      ? undefined
+                      : undefined
+                  }
                 >
-                  <summary>高级：手动填写静态管理员 Access Token（备选）</summary>
+                  <summary>
+                    高级：手动填写静态管理员 Access Token（备选）
+                  </summary>
                   <label className="field">
                     <span>独立管理员 Access Token</span>
                     <input
@@ -1768,7 +1864,9 @@ function PolicyForm({
                       }
                     />
                     <small>
-                      注意：切勿直接复制 OIDC 客户端的短效 Access Token（会在数天后过期），静态令牌必须使用不含 refresh_token 的永久设备令牌。
+                      注意：切勿直接复制 OIDC 客户端的短效 Access
+                      Token（会在数天后过期），静态令牌必须使用不含
+                      refresh_token 的永久设备令牌。
                     </small>
                   </label>
                 </details>
@@ -1781,7 +1879,9 @@ function PolicyForm({
                     value={token}
                     onChange={(e) => setToken(e.target.value)}
                     placeholder={
-                      value.hasCredential ? "留空保留已有凭据" : "启用计划时必填"
+                      value.hasCredential
+                        ? "留空保留已有凭据"
+                        : "启用计划时必填"
                     }
                   />
                   <small>
@@ -1805,14 +1905,17 @@ function PolicyForm({
               保存策略
             </Button>
             <Button
-              disabled={!value.enabled || value.running}
+              disabled={!value.enabled || value.running || blocked}
               onClick={() =>
                 operate({
                   title: "后台执行已保存策略",
                   description:
-                    "任务将立即转入后台异步执行，不会阻塞当前界面操作；您可随时切换页面并在「任务窗口」查看最终结果。",
+                    [value.cleanLocal && scope, value.cleanRemote && "联邦缓存"]
+                      .filter(Boolean)
+                      .join("、") +
+                    "。立即按已保存策略清理，附件可能失效，操作不可撤销。",
                   danger: true,
-                  submitLabel: "挂起至后台执行",
+                  submitLabel: "在后台执行",
                   run: async () => {
                     const started = await request("/policy/run", "POST", {
                       confirm: true,
@@ -1821,7 +1924,7 @@ function PolicyForm({
                     onUpdate(started);
                     notifyTasks();
                     notifyAudit();
-                    toast("媒体清理任务已挂起至后台执行", "success");
+                    toast("媒体清理任务已在后台执行", "success");
                     return started;
                   },
                 })
@@ -1840,12 +1943,18 @@ function PolicyForm({
       <div className="stack">
         <div className="info-card">
           <ShieldCheck size={24} />
-          <h3>清理规则说明</h3>
+          <h3>实际删除范围</h3>
+          <p>
+            这里设置的是 Tuwunel 生命周期。不会改动 S3
+            服务商的桶规则，也不会清空整个桶。
+          </p>
           <p>
             保留时间基于存储文件修改时间，不代表最后访问时间。恢复备份可能改变时间。
           </p>
           <p>
-            本地媒体删除会影响已有消息附件。远程缓存重新获取取决于远端是否仍保存文件。
+            Tuwunel
+            会尝试删除各存储上的匹配副本，已有消息的附件可能失效。无法只清磁盘或只清
+            S3。清理数量按媒体 ID 计算。
           </p>
           <a
             href="https://matrix-construct.github.io/tuwunel/development/compliance/synapse-admin.html"
@@ -1893,159 +2002,172 @@ function PolicyForm({
             <strong>
               {value.enabled ? fmtDate(value.nextRun) : "策略未启用"}
             </strong>
-            {value.lastResult && (() => {
-              const lr = value.lastResult;
-              const localCount = lr.counts?.deleteOldMedia;
-              const remoteCount = lr.counts?.purgeRemote;
-              const totalDeleted =
-                typeof lr.totalDeleted === "number"
-                  ? lr.totalDeleted
-                  : Number(localCount || 0) + Number(remoteCount || 0);
-              const resultSteps: Data[] = Array.isArray(lr.steps)
-                ? lr.steps
-                : [];
-              const deletedSamples: string[] = Array.isArray(lr.deletedMedia)
-                ? lr.deletedMedia
-                : [];
-              return (
-                <>
-                  <div
-                    className={`final-summary-card ${lr.ok ? "ok" : "err"}`}
-                  >
-                    <div className="final-summary-top">
-                      <div className="final-summary-hero">
-                        <strong>{totalDeleted.toLocaleString()} 个</strong>
-                        <span>最终清理媒体文件总数</span>
+            {value.lastResult &&
+              (() => {
+                const lr = value.lastResult;
+                const localCount = lr.counts?.deleteOldMedia;
+                const remoteCount = lr.counts?.purgeRemote;
+                const totalDeleted =
+                  typeof lr.totalDeleted === "number"
+                    ? lr.totalDeleted
+                    : Number(localCount || 0) + Number(remoteCount || 0);
+                const resultSteps: Data[] = Array.isArray(lr.steps)
+                  ? lr.steps
+                  : [];
+                const deletedSamples: string[] = Array.isArray(lr.deletedMedia)
+                  ? lr.deletedMedia
+                  : [];
+                return (
+                  <>
+                    <div
+                      className={`final-summary-card ${lr.ok ? "ok" : "err"}`}
+                    >
+                      <div className="final-summary-top">
+                        <div className="final-summary-hero">
+                          <strong>{totalDeleted.toLocaleString()} 个</strong>
+                          <span>最终清理媒体文件总数</span>
+                        </div>
+                        <div className="inline">
+                          <Badge
+                            tone={
+                              lr.ok ? "green" : lr.canceled ? "amber" : "red"
+                            }
+                          >
+                            {lr.ok
+                              ? "执行成功"
+                              : lr.canceled
+                                ? "已取消"
+                                : "失败 / 部分完成"}
+                          </Badge>
+                          {typeof lr.durationMs === "number" && (
+                            <small className="muted num">
+                              耗时 {fmtDuration(lr.durationMs)}
+                            </small>
+                          )}
+                        </div>
                       </div>
-                      <div className="inline">
-                        <Badge
-                          tone={
-                            lr.ok ? "green" : lr.canceled ? "amber" : "red"
-                          }
-                        >
-                          {lr.ok
-                            ? "执行成功"
-                            : lr.canceled
-                              ? "已取消"
-                              : "失败 / 部分完成"}
-                        </Badge>
-                        {typeof lr.durationMs === "number" && (
-                          <small className="muted num">
-                            耗时 {fmtDuration(lr.durationMs)}
-                          </small>
-                        )}
-                      </div>
+
+                      {(localCount !== undefined ||
+                        remoteCount !== undefined) && (
+                        <div className="progress-stats">
+                          {localCount !== undefined && (
+                            <span className="progress-stat-chip ok">
+                              <span>本服上传</span>
+                              <strong>
+                                {Number(localCount).toLocaleString()} 个
+                              </strong>
+                            </span>
+                          )}
+                          {remoteCount !== undefined && (
+                            <span className="progress-stat-chip ok">
+                              <span>联邦缓存</span>
+                              <strong>
+                                {Number(remoteCount).toLocaleString()} 个
+                              </strong>
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {lr.ok && localCount === 0 && (
+                        <p className="final-summary-note">
+                          本服上传匹配 0
+                          个：按对象修改时间（LastModified）过滤，若对象近期迁移/上传至
+                          R2/S3 或均小于最小阈值则会跳过。
+                        </p>
+                      )}
+
+                      {lr.error && <ErrorBox error={lr.error} />}
+
+                      {resultSteps.length > 0 ? (
+                        <div className="live-items-wrap">
+                          <div className="live-items-head">
+                            <strong>本次清理条目明细</strong>
+                            <span className="num">
+                              共 {resultSteps.length} 步
+                            </span>
+                          </div>
+                          <div className="live-items-list">
+                            {resultSteps.map((step: Data, i: number) => (
+                              <div
+                                className={`live-item-row ${step.status || ""}`}
+                                key={step.id || i}
+                              >
+                                <span className="live-item-icon">
+                                  {step.status === "done" ? (
+                                    <CheckCircle2 size={14} />
+                                  ) : step.status === "failed" ? (
+                                    <AlertCircle size={14} />
+                                  ) : (
+                                    <CircleDashed size={14} />
+                                  )}
+                                </span>
+                                <div className="live-item-main">
+                                  <strong title={step.title}>
+                                    {step.title}
+                                  </strong>
+                                  {step.error && (
+                                    <span className="live-item-err">
+                                      {step.error}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="live-item-meta">
+                                  {step.status === "done" ? (
+                                    <Badge tone="green">
+                                      清理{" "}
+                                      {(step.deleted ?? 0).toLocaleString()} 个
+                                    </Badge>
+                                  ) : step.status === "failed" ? (
+                                    <Badge tone="red">失败</Badge>
+                                  ) : (
+                                    <Badge>未执行</Badge>
+                                  )}
+                                  {typeof step.durationMs === "number" && (
+                                    <span>{fmtDuration(step.durationMs)}</span>
+                                  )}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        Array.isArray(lr.counts?.localTiers) &&
+                        lr.counts.localTiers.length > 1 && (
+                          <div className="tier-breakdown">
+                            {lr.counts.localTiers.map((t: Data, i: number) => (
+                              <small className="num" key={i}>
+                                {t.label ? `${t.label} · ` : ""}
+                                {fmtTierSize(t.sizeGt)}（{t.days}天）：
+                                {t.deleted ?? 0} 个
+                              </small>
+                            ))}
+                          </div>
+                        )
+                      )}
+
+                      {deletedSamples.length > 0 && (
+                        <details className="media-id-box">
+                          <summary>
+                            查看已删除媒体条目样本（展示前{" "}
+                            {deletedSamples.length} 个）
+                          </summary>
+                          <div className="media-id-pills">
+                            {deletedSamples.map((id) => (
+                              <code key={id}>{id}</code>
+                            ))}
+                          </div>
+                        </details>
+                      )}
                     </div>
 
-                    {(localCount !== undefined || remoteCount !== undefined) && (
-                      <div className="progress-stats">
-                        {localCount !== undefined && (
-                          <span className="progress-stat-chip ok">
-                            <span>本地媒体</span>
-                            <strong>{Number(localCount).toLocaleString()} 个</strong>
-                          </span>
-                        )}
-                        {remoteCount !== undefined && (
-                          <span className="progress-stat-chip ok">
-                            <span>远程缓存</span>
-                            <strong>{Number(remoteCount).toLocaleString()} 个</strong>
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    {lr.ok && localCount === 0 && (
-                      <p className="final-summary-note">
-                        本地匹配 0 个：按对象修改时间（LastModified）过滤，若对象近期迁移/上传至 R2/S3 或均小于最小阈值则会跳过。
-                      </p>
-                    )}
-
-                    {lr.error && <ErrorBox error={lr.error} />}
-
-                    {resultSteps.length > 0 ? (
-                      <div className="live-items-wrap">
-                        <div className="live-items-head">
-                          <strong>本次清理条目明细</strong>
-                          <span className="num">共 {resultSteps.length} 步</span>
-                        </div>
-                        <div className="live-items-list">
-                          {resultSteps.map((step: Data, i: number) => (
-                            <div
-                              className={`live-item-row ${step.status || ""}`}
-                              key={step.id || i}
-                            >
-                              <span className="live-item-icon">
-                                {step.status === "done" ? (
-                                  <CheckCircle2 size={14} />
-                                ) : step.status === "failed" ? (
-                                  <AlertCircle size={14} />
-                                ) : (
-                                  <CircleDashed size={14} />
-                                )}
-                              </span>
-                              <div className="live-item-main">
-                                <strong title={step.title}>{step.title}</strong>
-                                {step.error && (
-                                  <span className="live-item-err">
-                                    {step.error}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="live-item-meta">
-                                {step.status === "done" ? (
-                                  <Badge tone="green">
-                                    清理 {(step.deleted ?? 0).toLocaleString()} 个
-                                  </Badge>
-                                ) : step.status === "failed" ? (
-                                  <Badge tone="red">失败</Badge>
-                                ) : (
-                                  <Badge>未执行</Badge>
-                                )}
-                                {typeof step.durationMs === "number" && (
-                                  <span>{fmtDuration(step.durationMs)}</span>
-                                )}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    ) : (
-                      Array.isArray(lr.counts?.localTiers) &&
-                      lr.counts.localTiers.length > 1 && (
-                        <div className="tier-breakdown">
-                          {lr.counts.localTiers.map((t: Data, i: number) => (
-                            <small className="num" key={i}>
-                              {t.label ? `${t.label} · ` : ""}
-                              {fmtTierSize(t.sizeGt)}（{t.days}天）：
-                              {t.deleted ?? 0} 个
-                            </small>
-                          ))}
-                        </div>
-                      )
-                    )}
-
-                    {deletedSamples.length > 0 && (
-                      <details className="media-id-box">
-                        <summary>
-                          查看已删除媒体条目样本（展示前 {deletedSamples.length}{" "}
-                          个）
-                        </summary>
-                        <div className="media-id-pills">
-                          {deletedSamples.map((id) => (
-                            <code key={id}>{id}</code>
-                          ))}
-                        </div>
-                      </details>
-                    )}
-                  </div>
-
-                  <details className="raw">
-                    <summary>查看原始执行结果</summary>
-                    <JsonView value={lr} />
-                  </details>
-                </>
-              );
-            })()}
+                    <details className="raw">
+                      <summary>查看原始执行结果</summary>
+                      <JsonView value={lr} />
+                    </details>
+                  </>
+                );
+              })()}
           </div>
         </Panel>
         {Array.isArray(value.history) && value.history.length > 0 && (
@@ -2054,12 +2176,11 @@ function PolicyForm({
               {value.history.map((h: Data, idx: number) => (
                 <div className="history-row" key={`${h.at || idx}-${idx}`}>
                   <div className="history-head">
-                    <Badge
-                      tone={h.ok ? "green" : h.canceled ? "amber" : "red"}
-                    >
+                    <Badge tone={h.ok ? "green" : h.canceled ? "amber" : "red"}>
                       {h.ok ? "成功" : h.canceled ? "已取消" : "失败"}
                     </Badge>
                     <span className="num muted">{fmtDate(h.at)}</span>
+                    {h.storageScope && <small>{h.storageScope}</small>}
                     <small className="num muted">
                       {fmtDuration(h.durationMs)}
                     </small>
@@ -2073,7 +2194,7 @@ function PolicyForm({
                           Number(h.counts?.deleteOldMedia || 0) +
                             Number(h.counts?.purgeRemote || 0)
                         ).toLocaleString()}{" "}
-                        个（本地 {h.counts?.deleteOldMedia ?? 0} · 远程缓存{" "}
+                        个（本服上传 {h.counts?.deleteOldMedia ?? 0} · 联邦缓存{" "}
                         {h.counts?.purgeRemote ?? 0}）
                       </span>
                     ) : (

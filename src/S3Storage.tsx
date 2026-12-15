@@ -1,38 +1,28 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import {
   AlertCircle,
   Cloud,
   ShieldCheck,
   RefreshCw,
-  Clock3,
+  HardDrive,
 } from "lucide-react";
 import { request, fmtDate, toast, notifyTasks, notifyAudit } from "./api";
-import { Badge, Button, ErrorBox, Loading, Modal, useLoad } from "./ui";
+import { Button, ErrorBox, Loading, Modal } from "./ui";
 import "./s3.css";
 
-type Rules = {
-  enabled: boolean;
-  transitionDays: number | null;
-  abortDays: number | null;
-};
+type Usage = { bytes: number; count: number; at: number };
 type Bucket = {
   id: string;
   target: string;
   bucket: string;
   prefix: string;
-  canEdit: boolean;
   running: boolean;
   interval: number;
-  usage?: { bytes: number; count: number; at: number };
+  usage?: Usage;
+  disk?: Usage;
+  diskError?: string;
+  diskConfigured: boolean;
   usageError?: string;
-  lifecycleError?: string;
-  lifecycle?: {
-    revision: string;
-    rules?: Rules;
-    others: number;
-    risks: number;
-    conflict: boolean;
-  };
   limitGiB: number;
   warnPercent: number;
   level: "ok" | "over" | "warning" | "unknown";
@@ -53,48 +43,28 @@ function size(value: number) {
 }
 function Edit({
   b,
-  kind,
   close,
   done,
 }: {
   b: Bucket;
-  kind: "budget" | "lifecycle";
   close: () => void;
   done: () => void;
 }) {
-  const old = b.lifecycle?.rules;
   const [limit, setLimit] = useState(String(b.limitGiB || ""));
   const [warn, setWarn] = useState(String(b.warnPercent));
-  const [enabled, setEnabled] = useState(old?.enabled ?? true);
-  const [transition, setTransition] = useState(
-    String(old?.transitionDays || ""),
-  );
-  const [abort, setAbort] = useState(String(old?.abortDays || ""));
   const [busy, setBusy] = useState(false),
     [error, setError] = useState("");
-  const life = kind === "lifecycle";
   async function save() {
     if (busy) return;
     setBusy(true);
     setError("");
     try {
-      await request(
-        "/s3/" + kind,
-        "POST",
-        life
-          ? {
-              id: b.id,
-              confirm: b.target,
-              revision: b.lifecycle?.revision,
-              rules: {
-                enabled,
-                transitionDays: Number(transition) || null,
-                abortDays: Number(abort) || null,
-              },
-            }
-          : { id: b.id, limitGiB: Number(limit), warnPercent: Number(warn) },
-      );
-      toast(life ? "已回读并核对存储桶规则" : "容量告警已保存", "success");
+      await request("/s3/budget", "POST", {
+        id: b.id,
+        limitGiB: Number(limit),
+        warnPercent: Number(warn),
+      });
+      toast("容量告警已保存", "success");
       notifyTasks();
       notifyAudit();
       done();
@@ -105,7 +75,7 @@ function Edit({
     }
   }
   return (
-    <Modal title={life ? "存储桶生命周期" : "容量告警"} onClose={close}>
+    <Modal title="S3 容量告警" onClose={close}>
       <form
         className="s3-form"
         onSubmit={(e) => {
@@ -114,104 +84,38 @@ function Edit({
         }}
       >
         <code>{b.target}</code>
-        {life ? (
-          <>
-            <div className="s3-note">
-              <ShieldCheck size={18} />
-              只调整存储级别和未完成的上传，保留全部已上传文件，包括用户和房间头像。
-            </div>
-            {old && (
-              <label className="s3-switch">
-                <input
-                  type="checkbox"
-                  checked={enabled}
-                  onChange={(e) => setEnabled(e.target.checked)}
-                />
-                启用面板规则
-              </label>
-            )}
-            {enabled ? (
-              <>
-                <label>
-                  转入低频存储（天）
-                  <input
-                    type="number"
-                    min={30}
-                    max={36500}
-                    placeholder="留空表示不转换"
-                    value={transition}
-                    onChange={(e) => setTransition(e.target.value)}
-                  />
-                  <small>
-                    至少 30
-                    天。低频对象仍可读取，可能产生转换费、取回费和最低存储时长费用。
-                  </small>
-                </label>
-                <label>
-                  终止未完成的分片上传（天）
-                  <input
-                    type="number"
-                    min={1}
-                    max={365}
-                    placeholder="留空表示不终止"
-                    value={abort}
-                    onChange={(e) => setAbort(e.target.value)}
-                  />
-                  <small>
-                    只清理尚未合并为文件的分片。超时的上传需要重新开始。
-                  </small>
-                </label>
-                <p>
-                  将更新此范围的面板规则，保留其他 {b.lifecycle?.others}{" "}
-                  条规则。请勿同时在服务商控制台修改。
-                </p>
-              </>
-            ) : (
-              <p>
-                停用后将停止后续转换和分片清理，已经转入低频存储的文件保持原存储级别。
-              </p>
-            )}
-          </>
-        ) : (
-          <>
-            <label>
-              容量预算（GiB）
-              <input
-                type="number"
-                min={0}
-                max={8388607}
-                placeholder="留空关闭容量告警"
-                value={limit}
-                onChange={(e) => setLimit(e.target.value)}
-              />
-            </label>
-            <label>
-              预警阈值（%）
-              <input
-                type="number"
-                required
-                min={1}
-                max={100}
-                value={warn}
-                onChange={(e) => setWarn(e.target.value)}
-              />
-            </label>
-            <p>
-              达到阈值后在服务器概览和此页面提醒。超过预算仍可上传，面板不会自动删除文件。
-            </p>
-          </>
-        )}
+        <label>
+          容量预算（GiB）
+          <input
+            type="number"
+            min={0}
+            max={8388607}
+            placeholder="留空关闭容量告警"
+            value={limit}
+            onChange={(e) => setLimit(e.target.value)}
+          />
+        </label>
+        <label>
+          预警阈值（%）
+          <input
+            type="number"
+            required
+            min={1}
+            max={100}
+            value={warn}
+            onChange={(e) => setWarn(e.target.value)}
+          />
+        </label>
+        <p>
+          达到阈值后在服务器概览和此页面提醒。超过预算仍可上传，面板不会自动删除文件。
+        </p>
         <ErrorBox error={error} />
         <div className="s3-actions">
           <Button disabled={busy} onClick={close}>
             取消
           </Button>
-          <Button
-            kind="primary"
-            type="submit"
-            disabled={busy || (life && enabled && !transition && !abort)}
-          >
-            {busy ? "正在保存…" : life ? "确认更新桶规则" : "保存告警"}
+          <Button kind="primary" type="submit" disabled={busy}>
+            {busy ? "正在保存…" : "保存告警"}
           </Button>
         </div>
       </form>
@@ -220,16 +124,12 @@ function Edit({
 }
 
 function Card({ b, reload }: { b: Bucket; reload: () => void }) {
-  const [edit, setEdit] = useState<{
-    b: Bucket;
-    kind: "budget" | "lifecycle";
-  }>();
+  const [edit, setEdit] = useState(false);
   const [busy, setBusy] = useState(false),
     [err, setErr] = useState("");
-  const { usage: u, lifecycle: l, level } = b;
+  const { usage: u, level } = b;
   const alerts = level === "warning" || level === "over";
   const ratio = u && b.limitGiB ? (100 * u.bytes) / (b.limitGiB * gib) : null;
-  const rule = l?.rules;
   async function refresh() {
     setBusy(true);
     setErr("");
@@ -255,7 +155,7 @@ function Card({ b, reload }: { b: Bucket; reload: () => void }) {
         </div>
         <Button disabled={running} onClick={refresh}>
           <RefreshCw size={14} className={running ? "spin" : ""} />
-          {running ? "正在统计…" : "扫描"}
+          {running ? "正在统计…" : "立即刷新"}
         </Button>
       </header>
       <ErrorBox error={err} />
@@ -298,79 +198,46 @@ function Card({ b, reload }: { b: Bucket; reload: () => void }) {
               ? "等待完整统计"
               : "仅统计用量"}
         </span>
-        <Button onClick={() => setEdit({ b, kind: "budget" })}>容量告警</Button>
+        <Button onClick={() => setEdit(true)}>容量告警</Button>
       </div>
       <ErrorBox
         error={
           b.usageError && b.usageError + (u ? "。上方保留上次成功的结果" : "")
         }
       />
-      <div className="s3-rules">
-        <div className="s3-between">
-          <h4>
-            <Clock3 size={15} />
-            生命周期
-          </h4>
-          <Badge tone={rule?.enabled ? "green" : ""}>
-            {!l
-              ? "未核实"
-              : rule?.enabled
-                ? "面板规则已启用"
-                : rule
-                  ? "已停用"
-                  : "无面板规则"}
-          </Badge>
-        </div>
-        <ErrorBox error={b.lifecycleError} />
-        {l && l.risks > 0 && (
-          <div role="alert" className="s3-warn">
-            <AlertCircle size={16} />
-            {l.risks}{" "}
-            条外部到期规则可能删除头像。请在存储服务控制台核查，面板已锁定写入。
+      {b.diskConfigured && (
+        <div className="s3-disk">
+          <div className="s3-between">
+            <h4>
+              <HardDrive size={16} />
+              本地媒体目录
+            </h4>
+            <strong>
+              {b.disk
+                ? size(b.disk.bytes) +
+                  " · " +
+                  b.disk.count.toLocaleString() +
+                  " 个文件"
+                : "—"}
+            </strong>
           </div>
-        )}
-        {l?.conflict && (
-          <ErrorBox error="同名规则含有面板不支持的设置，已锁定写入。" />
-        )}
-        {rule?.enabled && (
-          <div className="s3-lines">
-            {rule.transitionDays && (
-              <span>{rule.transitionDays} 天后转入低频存储</span>
-            )}
-            {rule.abortDays && (
-              <span>{rule.abortDays} 天后终止未完成的分片上传</span>
-            )}
-          </div>
-        )}
-        <div className="s3-between">
-          <span>
-            {l ? "其他规则 " + l.others + " 条" : "请扫描或检查读取权限"}
-          </span>
-          {b.canEdit ? (
-            <Button
-              disabled={running || !l || !!l.risks || l.conflict}
-              onClick={() => setEdit({ b, kind: "lifecycle" })}
-            >
-              设置生命周期
-            </Button>
-          ) : (
-            <span>配置为只读</span>
-          )}
+          <ErrorBox
+            error={
+              b.diskError && b.diskError + (b.disk ? "，显示上次成功结果" : "")
+            }
+          />
         </div>
-      </div>
+      )}
       <footer>
-        {u ? "统计于 " + fmtDate(u.at) : "尚无统计"} ·{" "}
-        {b.interval ? "每 " + b.interval + " 分钟扫描" : "手动扫描"}
+        上次成功统计 {u ? fmtDate(u.at) : "—"} · 页面打开时每分钟自动刷新
+        {b.interval > 0 ? " · 后台每 " + b.interval + " 分钟更新" : ""}
       </footer>
       {edit && (
         <Edit
-          {...edit}
-          close={() => {
-            setEdit(undefined);
-            reload();
-          }}
+          b={b}
+          close={() => setEdit(false)}
           done={() => {
-            setEdit(undefined);
+            setEdit(false);
             reload();
           }}
         />
@@ -379,29 +246,184 @@ function Card({ b, reload }: { b: Bucket; reload: () => void }) {
   );
 }
 
-export default function S3Storage() {
-  const result = useLoad<{ buckets: Bucket[] }>(() => request("/s3"));
-  const buckets = result.data?.buckets ?? [];
-  const running = buckets.some((b) => b.running);
+// Visible pages trigger actual inventories. Only poll cached reports during
+// a scan. Serialize requests and cancel the next tick when the tab is hidden.
+export function useInventory(active: boolean, watch: boolean) {
+  const [data, setData] = useState<Bucket[]>();
+  const [error, setError] = useState("");
+  const [revision, setRevision] = useState(0);
   useEffect(() => {
-    if (!buckets.length) return;
-    const sync = () => {
-      if (!document.hidden) result.reload(true);
+    if (!active) {
+      setData(undefined);
+      setError("");
+      return;
+    }
+    let disposed = false,
+      pending = false,
+      timer: number;
+    async function refresh(trigger: boolean) {
+      if (disposed || pending || document.hidden) return;
+      window.clearTimeout(timer);
+      pending = true;
+      let running = false;
+      try {
+        const list = () => request<{ buckets: Bucket[] }>("/s3");
+        let { buckets } = await list();
+        if (trigger && !disposed) {
+          const started = await Promise.all(
+            buckets.map((b) =>
+              b.running
+                ? true
+                : request<{ running: boolean }>("/s3/refresh", "POST", {
+                    id: b.id,
+                    automatic: true,
+                  }).then((v) => v.running),
+            ),
+          );
+          if (started.some(Boolean) && !disposed) ({ buckets } = await list());
+        }
+        if (disposed) return;
+        running = buckets.some((b) => b.running);
+        setData(buckets);
+        setError("");
+      } catch (e) {
+        if (!disposed) setError((e as Error).message);
+      } finally {
+        pending = false;
+        if (!disposed && (watch || running))
+          timer = window.setTimeout(
+            () => void refresh(!running),
+            running ? 2000 : 60000,
+          );
+      }
+    }
+    const resume = () => {
+      if (!document.hidden) void refresh(true);
     };
-    const timer = window.setInterval(sync, running ? 2000 : 60000);
-    document.addEventListener("visibilitychange", sync);
+    resume();
+    document.addEventListener("visibilitychange", resume);
     return () => {
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", sync);
+      disposed = true;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", resume);
     };
-  }, [running, buckets.length]);
+  }, [active, watch, revision]);
+  return {
+    buckets: data || [],
+    loading: !data && !error,
+    error,
+    reload: () => setRevision((v) => v + 1),
+  };
+}
+
+type Copies = {
+  disk: number | null;
+  s3: number | null;
+  count: number;
+  at: number;
+  unmatched: number;
+  error?: string;
+};
+export function useCopies(active: boolean, rows?: { user_id: string }[]) {
+  const { buckets, loading, error } = useInventory(active, false);
+  const [results, setResults] = useState<Record<string, Copies>>({});
+  const done = useRef(new Set<string>());
+  const ready =
+    active && buckets.length > 0 && !buckets.some((b) => b.running) && !error;
+  useEffect(() => {
+    if (!rows || !active) {
+      done.current.clear();
+      setResults({});
+      return;
+    }
+    if (!ready) return;
+    let disposed = false;
+    const queue = rows
+      .map((r) => r.user_id)
+      .filter((id) => !done.current.has(id));
+    async function worker() {
+      while (!disposed && queue.length) {
+        const id = queue.shift()!;
+        try {
+          const value = await request<Copies>("/s3/users", "POST", {
+            user_id: id,
+          });
+          if (!disposed) {
+            done.current.add(id);
+            setResults((old) => ({ ...old, [id]: value }));
+          }
+        } catch (e) {
+          if (!disposed)
+            setResults((old) => ({
+              ...old,
+              [id]: {
+                disk: null,
+                s3: null,
+                unmatched: 0,
+                at: 0,
+                count: 0,
+                error: (e as Error).message,
+              },
+            }));
+        }
+      }
+    }
+    void worker();
+    void worker();
+    return () => {
+      disposed = true;
+    };
+  }, [rows, active, ready]);
+  return {
+    results,
+    error:
+      error ||
+      (!loading && active && !buckets.length ? "当前服务器未配置存储统计" : ""),
+  };
+}
+
+export function CopySize({
+  row,
+  count,
+  kind,
+  error,
+}: {
+  row?: Copies;
+  count: number;
+  kind: "disk" | "s3";
+  error: string;
+}) {
+  if (error || row?.error)
+    return <span title={error || row?.error}>不可用</span>;
+  if (!row) return <span className="copy-pending">核对中…</span>;
+  const value = row[kind];
+  if (value === null)
+    return <span title="未挂载、清单不可用或超出索引上限">—</span>;
+  const partial = row.unmatched > 0 || count !== row.count;
+  const note =
+    count !== row.count
+      ? "上传清单已变化，请刷新"
+      : row.unmatched
+        ? row.unmatched + " 个原件未定位"
+        : "已核对";
+  return (
+    <span title={note + " · " + fmtDate(row.at)}>
+      {partial ? (value ? "≥ " + size(value) : "未确定") : size(value)}
+    </span>
+  );
+}
+
+export default function S3Storage() {
+  const result = useInventory(true, true);
+  const { buckets } = result;
   return (
     <section className="s3-page">
       <div className="s3-note">
         <ShieldCheck size={19} />
         <span>
-          头像保护 ·
-          桶规则不会删除已上传的对象。容量只统计当前文件，不含历史版本和未完成分片，实际账单以服务商为准。
+          只读统计 ·
+          只列出当前对象，不含历史版本和未完成分片。面板不读写桶生命周期规则。Tuwunel
+          清理本服上传时会尝试删除磁盘和 S3 上的匹配副本。
         </span>
       </div>
       <ErrorBox error={result.error} />
@@ -436,7 +458,7 @@ budget = { limit_gib = 100, warn_percent = 80 }`}</pre>
       ) : (
         <div className="s3-grid">
           {buckets.map((b) => (
-            <Card key={b.id} b={b} reload={() => result.reload(true)} />
+            <Card key={b.id} b={b} reload={result.reload} />
           ))}
         </div>
       )}

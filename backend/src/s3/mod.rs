@@ -1,8 +1,9 @@
 mod client;
-mod lifecycle;
+mod inventory;
+pub use inventory::users;
 
 use crate::{
-    app::{AppState, Payload, Session, audit_detail, auth},
+    app::{AppState, Payload, Session, auth},
     error::{AppError, Result},
     matrix::normalize,
     store::{self, now},
@@ -19,7 +20,7 @@ use std::{
 use tokio::sync::{Mutex, Semaphore};
 
 fn bad_xml() -> AppError {
-    AppError::new(502, "S3 清单或生命周期 XML 不完整、超限或格式不受支持")
+    AppError::new(502, "S3 对象清单 XML 不完整、超限或格式不受支持")
 }
 fn xml(text: &str) -> Result<roxmltree::Document<'_>> {
     roxmltree::Document::parse_with_options(
@@ -52,10 +53,13 @@ pub struct Bucket {
     region: String,
     #[serde(default)]
     use_vhost_request: bool,
+    // Legacy 1.7.6 settings are accepted for upgrades. Neither enables requests.
+    #[serde(default, rename = "allow_lifecycle")]
+    _allow_lifecycle: bool,
+    #[serde(default, rename = "allow_bucket_root")]
+    _allow_bucket_root: bool,
     #[serde(default)]
-    allow_lifecycle: bool,
-    #[serde(default)]
-    allow_bucket_root: bool,
+    local_media_dir: Option<PathBuf>,
     #[serde(default = "interval")]
     refresh_minutes: u64,
     #[serde(default)]
@@ -65,7 +69,7 @@ fn auto() -> String {
     "auto".into()
 }
 fn interval() -> u64 {
-    360
+    15
 }
 fn warning() -> u8 {
     80
@@ -115,7 +119,7 @@ impl Sources {
                 || b.bucket.contains("..")
                 || b.bucket.starts_with(['.', '-'])
                 || b.bucket.ends_with(['.', '-'])
-                || !(15..=10080).contains(&b.refresh_minutes)
+                || !(1..=10080).contains(&b.refresh_minutes)
                 || !b.budget.valid()
                 || (b.endpoint.starts_with("http://")
                     && !matches!(
@@ -130,25 +134,15 @@ impl Sources {
                 || b.prefix.chars().any(char::is_control)
                 || b.prefix.contains("//")
                 || b.prefix.split('/').any(|s| matches!(s, "." | ".."))
-                || (b.allow_lifecycle && b.prefix.is_empty() && !b.allow_bucket_root)
+                || b.local_media_dir.as_ref().is_some_and(|p| !p.is_absolute())
             {
                 return Err(AppError::new(
                     500,
-                    "S3 配置无效，请检查 ID、HTTPS 端点、目录、容量和整桶授权",
+                    "S3 配置无效，请检查 ID、HTTPS 端点、目录、容量和刷新间隔",
                 ));
             }
             if !b.prefix.is_empty() && !b.prefix.ends_with('/') {
                 b.prefix.push('/');
-            }
-        }
-        for (i, b) in self.buckets.iter().enumerate() {
-            if self.buckets[..i].iter().any(|a| {
-                a.endpoint == b.endpoint
-                    && a.bucket == b.bucket
-                    && (a.prefix.starts_with(&b.prefix) || b.prefix.starts_with(&a.prefix))
-                    && (a.allow_lifecycle || b.allow_lifecycle)
-            }) {
-                return Err(AppError::new(500, "S3 可写目录与同桶其他配置重叠"));
             }
         }
         Ok(())
@@ -156,11 +150,18 @@ impl Sources {
     pub fn protected(&self, origin: &str) -> bool {
         self.buckets.iter().any(|b| b.homeserver == origin)
     }
+    pub fn upload_scope(&self, origin: &str) -> &'static str {
+        if self.protected(origin) {
+            "本服上传 · 磁盘和 S3 匹配副本"
+        } else {
+            "本服上传 · 所有已配置存储"
+        }
+    }
     pub fn check_sweep(&self, origin: &str, keep_profiles: bool, remote: bool) -> Result<()> {
         if self.protected(origin) && (!keep_profiles || remote) {
             return Err(AppError::new(
                 409,
-                "已接入 S3，必须保留用户和房间头像。远程缓存清理无法排除头像，已阻止执行。请更新并保存策略",
+                "已接入 S3，必须保留用户和房间头像。联邦缓存清理无法排除头像，已阻止执行。请更新并保存策略",
             ));
         }
         Ok(())
@@ -195,6 +196,8 @@ fn lookup<'a>(state: &'a AppState, s: &Session, id: &str) -> Result<&'a Bucket> 
 
 #[derive(Clone, Serialize)]
 struct Usage {
+    #[serde(skip)]
+    index: std::sync::Arc<inventory::Index>,
     count: u64,
     bytes: u64,
     at: u64,
@@ -202,22 +205,22 @@ struct Usage {
 #[derive(Default, Clone)]
 struct Report {
     running: bool,
-    started: u64,
+    finished: u64,
     usage: Option<Usage>,
     usage_error: Option<String>,
-    lifecycle: Option<lifecycle::Status>,
-    lifecycle_error: Option<String>,
+    disk: Option<Usage>,
+    disk_error: Option<String>,
 }
 pub struct Monitor {
     reports: Mutex<HashMap<String, Report>>,
-    writes: Mutex<()>,
+    lookups: Semaphore,
     scans: Semaphore,
 }
 impl Default for Monitor {
     fn default() -> Self {
         Self {
             reports: Mutex::default(),
-            writes: Mutex::default(),
+            lookups: Semaphore::new(3),
             scans: Semaphore::new(2),
         }
     }
@@ -258,36 +261,40 @@ pub async fn snapshot(state: &AppState, s: &Session) -> Result<Vec<Value>> {
         };
         data.push(json!({
             "id": b.id, "target": b.target(), "prefix": b.prefix, "bucket": b.bucket,
-            "canEdit": b.allow_lifecycle, "running": report.running,
+            "running": report.running,
             "usage": report.usage, "usageError": report.usage_error,
-            "lifecycle": report.lifecycle, "lifecycleError": report.lifecycle_error,
+            "disk": report.disk, "diskError": report.disk_error, "diskConfigured": b.local_media_dir.is_some(),
+            "finished": report.finished,
             "level": level, "limitGiB": budget.limit_gib, "warnPercent": budget.warn_percent,
             "interval": if state.config.scheduler.enabled {b.refresh_minutes} else {0}
         }));
     }
     Ok(data)
 }
-async fn scan(state: AppState, b: Bucket, manual: bool) -> Result<()> {
+enum Trigger {
+    Manual,
+    Visible,
+    Background,
+}
+async fn scan(state: AppState, b: Bucket, trigger: Trigger) -> Result<bool> {
     {
-        let _guard = state.s3.writes.lock().await;
         let mut reports = state.s3.reports.lock().await;
         let report = reports.entry(b.id.clone()).or_default();
         if report.running {
-            return Ok(());
+            return Ok(true);
         }
-        let delay = if manual {
-            30_000
-        } else {
-            b.refresh_minutes * 60_000
+        let delay = match trigger {
+            Trigger::Manual => 30_000,
+            Trigger::Visible => 60_000,
+            Trigger::Background => b.refresh_minutes * 60_000,
         };
-        if now().saturating_sub(report.started) < delay {
-            if manual {
-                return Err(AppError::new(429, "刚刚扫描过，请等 30 秒再试"));
+        if now().saturating_sub(report.finished) < delay {
+            if matches!(trigger, Trigger::Manual) {
+                return Err(AppError::new(429, "已更新，请稍后再刷新"));
             }
-            return Ok(());
+            return Ok(false);
         }
         report.running = true;
-        report.started = now();
     }
     tokio::spawn(async move {
         let _permit = state
@@ -296,40 +303,57 @@ async fn scan(state: AppState, b: Bucket, manual: bool) -> Result<()> {
             .acquire()
             .await
             .expect("monitor remains open");
-        let (usage, life) = match S3::new(&b).await {
-            Ok(s3) => {
-                let (usage, life) = tokio::join!(
-                    tokio::time::timeout(Duration::from_secs(1800), s3.usage()),
-                    lifecycle::read(&s3, &b)
-                );
-                (
-                    usage.unwrap_or_else(|_| {
-                        Err(AppError::new(504, "清单读取超时，已丢弃不完整统计"))
-                    }),
-                    life,
-                )
-            }
-            Err(e) => (Err(AppError::new(503, e.message.clone())), Err(e)),
-        };
+        let (usage, disk) = tokio::join!(
+            async {
+                let s3 = S3::new(&b).await?;
+                tokio::time::timeout(Duration::from_secs(1800), s3.usage())
+                    .await
+                    .unwrap_or_else(|_| Err(AppError::new(504, "清单读取超时，已丢弃不完整统计")))
+            },
+            inventory::disk(b.local_media_dir.clone())
+        );
         let mut reports = state.s3.reports.lock().await;
-        let report = reports.entry(b.id).or_default();
+        let report = reports.entry(b.id.clone()).or_default();
         report.running = false;
+        if report.finished == 0
+            || usage.is_err() != report.usage_error.is_some()
+            || disk.is_err() != report.disk_error.is_some()
+        {
+            eprintln!(
+                "存储统计 {} · S3 对象数 {} · 磁盘文件数 {} · 清单异常 {}",
+                b.id,
+                usage
+                    .as_ref()
+                    .ok()
+                    .map(|v| v.count.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                disk.as_ref()
+                    .ok()
+                    .and_then(|u| u.as_ref())
+                    .map(|v| v.count.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                usage.is_err() || disk.is_err()
+            );
+        }
         report.usage_error = usage.as_ref().err().map(ToString::to_string);
         if let Ok(usage) = usage {
             report.usage = Some(usage);
         }
-        report.lifecycle_error = life.as_ref().err().map(ToString::to_string);
-        report.lifecycle = life.ok();
+        report.disk_error = disk.as_ref().err().map(ToString::to_string);
+        if let Ok(local) = disk {
+            report.disk = local;
+        }
+        report.finished = now();
     });
-    Ok(())
+    Ok(true)
 }
 pub fn start(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             for bucket in &state.config.s3.buckets {
-                let _ = scan(state.clone(), bucket.clone(), false).await;
+                let _ = scan(state.clone(), bucket.clone(), Trigger::Background).await;
             }
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
     })
 }
@@ -338,6 +362,8 @@ pub fn start(state: AppState) -> tokio::task::JoinHandle<()> {
 #[serde(deny_unknown_fields)]
 pub struct Target {
     id: String,
+    #[serde(default)]
+    automatic: bool,
 }
 pub async fn refresh(
     State(state): State<AppState>,
@@ -346,8 +372,17 @@ pub async fn refresh(
 ) -> Result<Json<Value>> {
     let (_, s) = auth(&state, &headers, true).await?;
     let b = lookup(&state, &s, &target.id)?;
-    scan(state.clone(), b.clone(), true).await?;
-    Ok(Json(json!({"running":true})))
+    let running = scan(
+        state.clone(),
+        b.clone(),
+        if target.automatic {
+            Trigger::Visible
+        } else {
+            Trigger::Manual
+        },
+    )
+    .await?;
+    Ok(Json(json!({"running":running})))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -388,79 +423,5 @@ pub async fn budget(
         Ok(())
     })
     .await?;
-    Ok(Json(json!({"ok":true})))
-}
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Edit {
-    id: String,
-    revision: String,
-    confirm: String,
-    rules: lifecycle::Rules,
-}
-pub async fn change(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Payload(input): Payload<Edit>,
-) -> Result<Json<Value>> {
-    let (_, s) = auth(&state, &headers, true).await?;
-    let b = lookup(&state, &s, &input.id)?;
-    if !b.allow_lifecycle {
-        return Err(AppError::new(403, "部署配置仅允许读取桶规则"));
-    }
-    if input.confirm != b.target() {
-        return Err(AppError::new(400, "请核对存储桶和作用目录"));
-    }
-    let _guard = state.s3.writes.lock().await;
-    {
-        let reports = state.s3.reports.lock().await;
-        if !reports.get(&b.id).is_some_and(|r| {
-            !r.running
-                && r.lifecycle
-                    .as_ref()
-                    .is_some_and(|l| l.revision == input.revision)
-        }) {
-            return Err(AppError::new(409, "扫描尚未完成或规则已变更，请先重新读取"));
-        }
-    }
-    if s.matrix.verify(&s.token).await? != s.user_id {
-        return Err(AppError::new(403, "管理员身份已变更"));
-    }
-    let s3 = S3::new(b).await?;
-    let describe = |days: Option<u32>| {
-        days.map(|n| format!("{n} 天"))
-            .unwrap_or_else(|| "未设置".to_owned())
-    };
-    let detail = if input.rules.enabled {
-        format!(
-            "转低频 {}，终止未完成上传 {}",
-            describe(input.rules.transition_days),
-            describe(input.rules.abort_days)
-        )
-    } else {
-        "停用面板规则".to_owned()
-    };
-    let outcome = lifecycle::update(&s3, b, &input.revision, input.rules).await;
-    {
-        let mut reports = state.s3.reports.lock().await;
-        let report = reports.entry(b.id.clone()).or_default();
-        if let Ok(saved) = &outcome {
-            report.lifecycle = Some(saved.clone());
-            report.lifecycle_error = None;
-        } else {
-            report.lifecycle = None;
-            report.lifecycle_error = Some("变更未核实，请重新扫描".into());
-        }
-    }
-    audit_detail(
-        &state,
-        &s,
-        "修改 S3 生命周期",
-        &b.target(),
-        if outcome.is_ok() { "success" } else { "error" },
-        &detail,
-    )
-    .await?;
-    outcome?;
     Ok(Json(json!({"ok":true})))
 }

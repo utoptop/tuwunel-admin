@@ -204,11 +204,12 @@
 
 预检的 `totalUnsynced` 和结果的 `counts.unsyncedEvents` 统计无法同步的目标，不能当作实际清理数。房间明细的 `adminRedaction` 返回 `unsynced`、`remote`、`departed`、`ambiguous`。单房间预览和执行同样支持精确管理员撤回，但始终要求所有目标可撤回。缺失原事件的 `replay` 仍须通过房间成员发起。
 
-## 1.7.6 对象存储
+## 1.7.7 对象存储
 
 端点要求当前服务器的管理员会话。所有 POST 校验同源和 CSRF。桶标识必须在当前 homeserver 和 Matrix 域名绑定的部署配置中。端点不接收 URL、密钥、原始 XML 或对象删除参数。
 
-- `GET /api/s3` 返回 `buckets` 中最近完整的容量统计、告警级别、生命周期状态和风险。不会触发存储服务请求。未配置时数组为空。概览接口的 `s3Alerts` 为需注意的配置 ID 列表。
-- `POST /api/s3/refresh` 接受 `{"id":"matrix-media"}`，异步扫描并通过 GET 查询进度。并发请求复用运行任务。手动扫描间隔不足 30 秒返回 429。
+- `GET /api/s3` 返回 `buckets` 中最近完整的容量统计、告警级别、可选的本地目录统计 disk 及独立的 usageError、diskError。不会触发存储服务请求。未配置时数组为空。概览接口的 `s3Alerts` 为需注意的配置 ID 列表。
+- `POST /api/s3/refresh` 接受 `{"id":"matrix-media"}`，异步扫描并通过 GET 查询进度。并发请求复用运行任务。手动扫描间隔不足 30 秒返回 429。携带 "automatic":true 时复用最近 60 秒结果，返回 running 表示是否需要继续轮询。
 - `POST /api/s3/budget` 接受 `{"id":"matrix-media","limitGiB":100,"warnPercent":80}`。设置保存在面板数据卷。预算为零关闭提醒。
-- `POST /api/s3/lifecycle` 接受 `{"id":"matrix-media","confirm":"s3://matrix-media/media/","revision":"上一次扫描返回的字符串","rules":{"enabled":true,"transitionDays":60,"abortDays":7}}`。两个天数字段至少一项，未启用的项可为 null。停用已有规则传 `{"enabled":false}`。只读配置返回 403，过期版本、范围风险或规则冲突返回 409。成功时已重新读取并核对。出现网络错误请重新扫描。
+- POST /api/s3/users 接受 {"user_id":"@alice:example.org"}，核对当前服务器的上传原件，返回 disk 和 s3 字节数、count 总数、unmatched 未确认数以及 at 清单时间。清单未接入或不可用时对应列为 null。未定位时只能将已确认部分作为下限。
+- 已移除桶生命周期端点。媒体任务中的 storageScope 表示 Tuwunel 请求的清理范围。计数来自上游接口，不保证每个存储副本都已删除。

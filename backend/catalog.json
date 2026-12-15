@@ -590,7 +590,7 @@
   {
     "group": "媒体",
     "id": "deleteMedia",
-    "label": "删除单个本地媒体",
+    "label": "删除单个本服上传",
     "method": "DELETE",
     "path": "/_synapse/admin/v1/media/{server_name}/{media_id}",
     "query": {},
@@ -600,7 +600,7 @@
   {
     "group": "媒体",
     "id": "deleteOldMedia",
-    "label": "按时间与大小删除媒体",
+    "label": "按时间与大小清理本服上传的各存储副本",
     "method": "POST",
     "path": "/_synapse/admin/v1/media/delete",
     "query": {
@@ -614,7 +614,7 @@
   {
     "group": "媒体",
     "id": "purgeRemote",
-    "label": "清理远程媒体缓存",
+    "label": "清理联邦缓存",
     "method": "POST",
     "path": "/_synapse/admin/v1/purge_media_cache",
     "query": {

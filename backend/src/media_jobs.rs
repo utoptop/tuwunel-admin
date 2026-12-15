@@ -9,7 +9,7 @@ use axum::{Json, extract::State, http::HeaderMap};
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 fn default_true() -> bool {
     true
@@ -108,15 +108,20 @@ pub async fn start(
     let actor = s.user_id.clone();
     let targets = ids.clone();
     let keep_avatar = input.keep_avatar;
+    if state.config.s3.protected(&origin) && !keep_avatar {
+        return Err(AppError::new(409, "已接入 S3，必须保留用户和房间头像"));
+    }
+    let scope = state.config.s3.upload_scope(&origin);
+
     store::access(&state.store,true,move|store|{
   if store.data.media_jobs.values().any(|v|v["homeserver"]==origin && v["status"]=="running") || store.data.cleanup_jobs.values().any(|v|v["homeserver"]==origin && v["status"]=="running") {return Err(AppError::new(409,"当前服务器已有媒体或桥接清理运行，请等待完成"));}
   if store.data.media_jobs.len()>=20 {
    let old=store.data.media_jobs.iter().filter(|(_,j)|j["status"]!="running").min_by_key(|(_,j)|j["created"].as_u64().unwrap_or(0)).map(|(k,_)|k.clone());
    if let Some(old)=old {store.data.media_jobs.remove(&old);}else{return Err(AppError::new(429,"运行中的任务过多"));}
   }
-  store.audit(&origin,&actor,"开始全量用户媒体清理",&format!("{} 位用户{}",targets.len(), if keep_avatar { "（保留头像）" } else { "（含头像）" }),"success");
+  store.audit(&origin,&actor,"开始全量用户媒体清理",&format!("{scope} · {} 位用户{}",targets.len(), if keep_avatar { "（保留头像）" } else { "（含头像）" }),"success");
   let rows=targets.iter().map(|id|json!({"userId":id,"status":"pending","deleted":0,"preserved":0})).collect::<Vec<_>>();
-  store.data.media_jobs.insert(job_id.clone(),json!({"id":job_id,"homeserver":origin,"actor":actor,"created":now(),"status":"running","cancelRequested":false,"keepAvatar":keep_avatar,"users":rows,"concurrency":3}));Ok(())
+  store.data.media_jobs.insert(job_id.clone(),json!({"id":job_id,"homeserver":origin,"actor":actor,"created":now(),"status":"running","cancelRequested":false,"keepAvatar":keep_avatar,"storageScope":scope,"users":rows,"concurrency":3}));Ok(())
  }).await?;
     let job = key.clone();
     tokio::spawn(async move {
@@ -175,12 +180,41 @@ fn parse_local_mxc(mxc: &str, expected_server: &str) -> Option<String> {
         None
     }
 }
+// A user may upload an avatar subsequently used by a room or another account.
+// Build one shared inventory per job. Never bulk-delete if a lookup fails.
+pub(crate) async fn avatars(s: &Session) -> Result<HashSet<String>> {
+    use crate::history::orphans::directory;
+    let mut protected = HashSet::new();
+    let incomplete = || AppError::new(502, "未能完整核对头像，已停止清理");
+    for room in directory(s, false).await?.keys() {
+        let path = format!("/_synapse/admin/v1/rooms/{}/state", encode(room));
+        let state = s.matrix.request(&s.token, Method::GET, &path, None).await?;
+        let events = state["state"].as_array().ok_or_else(incomplete)?;
+        for event in events {
+            let field = match event["type"].as_str().ok_or_else(incomplete)? {
+                "m.room.avatar" => "url",
+                "m.room.member" => "avatar_url",
+                _ => continue,
+            };
+            if let Some(url) = event["content"][field].as_str() {
+                protected.insert(url.to_owned());
+            }
+        }
+    }
+    for user in directory(s, true).await?.values() {
+        if let Some(url) = user["avatar_url"].as_str() {
+            protected.insert(url.to_owned());
+        }
+    }
+    Ok(protected)
+}
 async fn clean(
     state: &AppState,
     headers: &HeaderMap,
     key: &str,
     id: &str,
     keep_avatar: bool,
+    protected: &HashSet<String>,
 ) -> Result<()> {
     let s = active(state, key, headers).await?;
     s.matrix.verify(&s.token).await?;
@@ -215,7 +249,7 @@ async fn clean(
     let mut deleted = 0u64;
     let mut previous = String::new();
     update(state, key, id, json!({"status":"running"})).await?;
-    if !protected_ids.is_empty() {
+    if !protected_ids.is_empty() || state.config.s3.protected(&s.matrix.origin) {
         let mut from = 0usize;
         let mut preserved_ids = HashSet::new();
         loop {
@@ -241,7 +275,9 @@ async fn clean(
                 let mid = item["media_id"]
                     .as_str()
                     .ok_or_else(|| AppError::new(502, "媒体缺少 ID"))?;
-                if protected_ids.contains(mid) {
+                if protected_ids.contains(mid)
+                    || protected.contains(&format!("mxc://{server_name}/{mid}"))
+                {
                     preserved_ids.insert(mid.to_owned());
                 } else {
                     deletable.push(mid.to_owned());
@@ -399,6 +435,11 @@ async fn run(
     ids: Vec<String>,
     keep_avatar: bool,
 ) {
+    let protected = Arc::new(if state.config.s3.protected(&s.matrix.origin) {
+        avatars(&s).await.map_err(|e| e.message)
+    } else {
+        Ok(HashSet::new())
+    });
     let mut queue = ids.into_iter();
     let mut running = tokio::task::JoinSet::new();
     loop {
@@ -408,8 +449,12 @@ async fn run(
             let headers = headers.clone();
             let key = key.clone();
             let s = s.clone();
+            let protected = protected.clone();
             running.spawn(async move {
-                let result = clean(&state, &headers, &key, &id, keep_avatar).await;
+                let result = match protected.as_ref() {
+                    Ok(set) => clean(&state, &headers, &key, &id, keep_avatar, set).await,
+                    Err(e) => Err(AppError::new(502, format!("核对头像失败，已停止清理。{e}"))),
+                };
                 if let Err(e) = &result {
                     let _ = update(
                         &state,

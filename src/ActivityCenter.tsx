@@ -274,7 +274,7 @@ export function ActivityDrawer({
                 <div className="drawer-section-head">
                   <span>
                     <Clock3 size={14} />
-                    媒体生命周期调度
+                    Tuwunel 媒体生命周期
                   </span>
                   <button
                     className="drawer-link"
@@ -293,11 +293,11 @@ export function ActivityDrawer({
                   >
                     <div className="drawer-task-top">
                       <span
-                        className={`job-state-icon ${policy.running ? "running" : policy.lastResult?.ok === false ? "partial" : policy.enabled ? "complete" : ""}`}
+                        className={`job-state-icon ${policy.running ? "running" : policy.blocked || policy.lastResult?.ok === false ? "partial" : policy.enabled ? "complete" : ""}`}
                       >
                         {policy.running ? (
                           <LoaderCircle size={16} className="spin" />
-                        ) : policy.lastResult?.ok === false ? (
+                        ) : policy.blocked || policy.lastResult?.ok === false ? (
                           <AlertCircle size={16} />
                         ) : (
                           <CheckCircle2 size={16} />
@@ -312,7 +312,7 @@ export function ActivityDrawer({
                               : "媒体生命周期未启用"}
                         </strong>
                         <small>
-                          {policy.running
+                          {policy.blocked ? "头像保护 · 请核对并重新保存策略" : policy.running
                             ? policy.stage || "正在执行后台清理…"
                             : policy.lastRun
                               ? `上次执行：${fmtDate(policy.lastRun)}`
@@ -321,7 +321,7 @@ export function ActivityDrawer({
                       </div>
                       <Badge
                         tone={
-                          policy.running
+                          policy.blocked || policy.running
                             ? "amber"
                             : policy.lastResult?.ok === false
                               ? "red"
@@ -330,7 +330,7 @@ export function ActivityDrawer({
                                 : ""
                         }
                       >
-                        {policy.running
+                        {policy.blocked ? "已暂停" : policy.running
                           ? `${policyElapsed}s`
                           : policy.lastResult?.ok === false
                             ? "上次失败"
@@ -399,15 +399,15 @@ export function ActivityDrawer({
                       <div className="drawer-task-meta">
                         {policy.lastResult.ok ? (
                           <span className="num">
-                            共清理{" "}
+                            {policy.lastResult.storageScope && policy.lastResult.storageScope+" · "}共清理{" "}
                             {(
                               policy.lastResult.totalDeleted ??
                               Number(policy.lastResult.counts?.deleteOldMedia || 0) +
                                 Number(policy.lastResult.counts?.purgeRemote || 0)
                             ).toLocaleString()}{" "}
-                            个（本地{" "}
+                            个（本服上传{" "}
                             {policy.lastResult.counts?.deleteOldMedia ?? 0} ·
-                            远程{" "}
+                            联邦缓存{" "}
                             {policy.lastResult.counts?.purgeRemote ?? 0}）·{" "}
                             {fmtDuration(policy.lastResult.durationMs)}
                           </span>
@@ -630,8 +630,8 @@ export function ActivityDrawer({
                       <div className="drawer-task-info">
                         <strong>
                           {mediaSweep.running
-                            ? `手动${mediaSweep.kind === "local" ? "本地媒体" : "远程缓存"}清理运行中`
-                            : `手动${mediaSweep.lastResult?.kind === "local" ? "本地媒体" : "远程缓存"}清理`}
+                            ? `手动${mediaSweep.kind === "local" ? "本服上传" : "联邦缓存"}清理运行中`
+                            : `手动${mediaSweep.lastResult?.storageScope || (mediaSweep.lastResult?.kind === "local" ? "本服上传" : "联邦缓存")}清理`}
                         </strong>
                         <small>
                           {mediaSweep.running

@@ -130,14 +130,14 @@ impl Settings {
         if self.enabled && !self.clean_local && !self.clean_remote {
             return Err(AppError::new(
                 400,
-                "请至少勾选「清理本地到期媒体」或「清理远程媒体缓存」之一",
+                "请至少勾选「清理到期的本服上传」或「清理联邦缓存」之一",
             ));
         }
         if self.local_rules.is_empty() {
             if self.local_days == 0 || self.local_days > max_days {
                 return Err(AppError::new(
                     400,
-                    "策略参数超出范围：本地媒体保留天数必须为正且截止时间晚于 1970 年",
+                    "策略参数超出范围：本服上传保留天数必须为正且截止时间晚于 1970 年",
                 ));
             }
             self.local_rules = vec![LocalRule {
@@ -150,7 +150,7 @@ impl Settings {
         if self.local_rules.len() > MAX_LOCAL_RULES {
             return Err(AppError::new(
                 400,
-                format!("本地媒体大小分级规则最多支持 {MAX_LOCAL_RULES} 档"),
+                format!("本服上传大小分级规则最多支持 {MAX_LOCAL_RULES} 档"),
             ));
         }
         let mut seen_sizes = HashSet::new();
@@ -421,13 +421,13 @@ fn build_step_items(settings: &Settings) -> Vec<Value> {
         for (idx, rule) in rules.iter().enumerate() {
             let title = if rule.label.is_empty() {
                 format!(
-                    "本地媒体 · {} · 保留 {} 天",
+                    "本服上传 · 所有存储 · {} · 保留 {} 天",
                     format_size_bytes(rule.size_gt),
                     rule.days
                 )
             } else {
                 format!(
-                    "本地媒体 · {}（{} · 保留 {} 天）",
+                    "本服上传 · 所有存储 · {}（{} · 保留 {} 天）",
                     rule.label,
                     format_size_bytes(rule.size_gt),
                     rule.days
@@ -450,7 +450,7 @@ fn build_step_items(settings: &Settings) -> Vec<Value> {
         step_items.push(json!({
             "id": "remote",
             "kind": "remote",
-            "title": format!("远程媒体缓存 · 保留 {} 天", settings.remote_days),
+            "title": format!("联邦缓存 · 保留 {} 天", settings.remote_days),
             "days": settings.remote_days,
             "status": "pending",
             "deleted": 0,
@@ -470,6 +470,11 @@ async fn execute(
     let (_, initial_cred_type, _) = credential_summary(Some(&policy));
     let mut credential_type = initial_cred_type;
     let rules = policy.settings.effective_local_rules();
+    let scope = match (policy.settings.clean_local, policy.settings.clean_remote) {
+        (true, false) => state.config.s3.upload_scope(&origin),
+        (false, true) => "联邦缓存",
+        _ => "本服上传和联邦缓存 · 所有已配置存储",
+    };
     let mut step_items = build_step_items(&policy.settings);
     let total_steps = step_items.len();
     let mut completed_steps = 0usize;
@@ -484,6 +489,7 @@ async fn execute(
         };
         json!({
             "totalSteps": total_steps,
+            "storageScope":scope,
             "completedSteps": completed,
             "percent": pct,
             "deleteOldMedia": counts.get("deleteOldMedia").cloned().unwrap_or(Value::Null),
@@ -535,14 +541,14 @@ async fn execute(
                         format!("{} · {}", rule.label, format_size_bytes(rule.size_gt))
                     };
                     format!(
-                        "正在清理本地媒体（第 {}/{} 档：{} · 保留 {} 天）…",
+                        "正在清理本服上传（第 {}/{} 档：{} · 保留 {} 天）…",
                         idx + 1,
                         rules.len(),
                         tag,
                         rule.days
                     )
                 } else {
-                    "正在清理本地到期媒体…".to_owned()
+                    "正在清理到期的本服上传…".to_owned()
                 };
                 set_stage(
                     &state,
@@ -630,7 +636,7 @@ async fn execute(
             set_stage(
                 &state,
                 &origin,
-                "正在清理远程媒体缓存（对象存储逐条扫描可能耗时较长）…",
+                "正在清理联邦缓存（对象存储逐条扫描可能耗时较长）…",
                 &live_snapshot(completed_steps, total_deleted, &counts, &step_items),
             )
             .await;
@@ -694,24 +700,24 @@ async fn execute(
     state.policy_runtime.lock().await.remove(&origin);
     let ok = result.is_ok();
     let duration_ms = now().saturating_sub(started);
-    let (last_result, audit_detail_text) = match result {
+    let (mut last_result, audit_detail_text) = match result {
         Ok(()) => {
             let local_n = counts
                 .get("deleteOldMedia")
                 .and_then(Value::as_u64)
                 .map(|v| {
                     if rules.len() > 1 {
-                        format!("本地 {v} 个（{} 档）", rules.len())
+                        format!("本服上传 {v} 个（{} 档）", rules.len())
                     } else {
-                        format!("本地 {v} 个")
+                        format!("本服上传 {v} 个")
                     }
                 })
-                .unwrap_or_else(|| "本地跳过".into());
+                .unwrap_or_else(|| "本服上传跳过".into());
             let remote_n = counts
                 .get("purgeRemote")
                 .and_then(Value::as_u64)
-                .map(|v| format!("远程缓存 {v} 个"))
-                .unwrap_or_else(|| "远程跳过".into());
+                .map(|v| format!("联邦缓存 {v} 个"))
+                .unwrap_or_else(|| "联邦缓存跳过".into());
             let detail = format!(
                 "共清理 {total_deleted} 个（{local_n} · {remote_n}）· 耗时 {:.1}s",
                 duration_ms as f64 / 1000.0
@@ -763,6 +769,8 @@ async fn execute(
             )
         }
     };
+    last_result["storageScope"] = json!(scope);
+    let audit_detail_text = format!("{scope} · {audit_detail_text}");
     let mut history_entry = last_result.clone();
     history_entry["at"] = json!(started);
     policy.history.insert(0, history_entry);

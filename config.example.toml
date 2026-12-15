@@ -71,8 +71,7 @@ detect_common = true
 # bucket = "matrix-media"
 # prefix = "media/" # 与 Tuwunel base_path 一致，空字符串表示整桶
 # credentials_file = "/run/secrets/s3.toml" # 独立文件，包含 key、secret 和可选 token
-# refresh_minutes = 360
+# refresh_minutes = 15 # 后台刷新，1–10080 分钟。前台打开存储桶页每分钟自动更新
+# local_media_dir = "/mnt/tuwunel-media" # 可选，只读挂载媒体目录，不要挂载数据库
 # budget = { limit_gib = 100, warn_percent = 80 } # 设 0 GiB 关闭容量告警
 # use_vhost_request = false
-# allow_lifecycle = false # 默认只读，开启后仅允许转低频和终止未完成的分片
-# allow_bucket_root = false # 对整桶写规则时须明确开启
