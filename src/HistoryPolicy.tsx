@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  Eye,
   KeyRound,
   LoaderCircle,
   MessageSquareOff,
@@ -52,7 +53,7 @@ const SCOPE_OPTIONS: {
   },
 ];
 
-const RETENTION_PRESETS = [7, 14, 30, 90, 180, 365];
+const RETENTION_PRESETS = [1, 3, 7, 14, 30, 90, 180, 365];
 
 function isValidRoomId(id: string): boolean {
   if (!id.startsWith("!") || id.length < 2 || id.length > 255) return false;
@@ -270,6 +271,9 @@ export function HistoryPolicyPanel({
                         {item.roomName || "未命名房间"}
                       </strong>
                       <code title={item.roomId}>{item.roomId}</code>
+                      {item.reason && (
+                        <span className="live-item-note">{item.reason}</span>
+                      )}
                       {item.error && (
                         <span className="live-item-err">{item.error}</span>
                       )}
@@ -362,6 +366,29 @@ function HistoryPolicyForm({
   const [roomVersions, setRoomVersions] = useState<Record<string, string>>({});
   const [searching, setSearching] = useState(false);
   const [searchedOnce, setSearchedOnce] = useState(false);
+  const [preview, setPreview] = useState<Data | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState("");
+
+  const runPreview = async () => {
+    setPreviewBusy(true);
+    setPreviewError("");
+    try {
+      const res = await request("/history-policy/preview", "POST", {
+        enabled: false,
+        retentionDays: Number(retentionDays),
+        intervalHours: Number(intervalHours || 24),
+        scope,
+        rooms,
+        deleteLocalEvents,
+      });
+      setPreview(res);
+    } catch (e) {
+      setPreviewError((e as Error).message);
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
 
   const searchRooms = async (term: string) => {
     setSearching(true);
@@ -445,6 +472,18 @@ function HistoryPolicyForm({
   const hasSavedPolicy = Boolean(value.homeserver);
   const missingIncludeRooms = scope === "include" && rooms.length === 0;
   const needsCredential = enabled && !value.hasCredential;
+  const isDirty =
+    !hasSavedPolicy ||
+    enabled !== Boolean(value.enabled) ||
+    Number(retentionDays) !== Number(value.retentionDays ?? 90) ||
+    Number(intervalHours) !== Number(value.intervalHours ?? 24) ||
+    scope !== (value.scope || "all") ||
+    deleteLocalEvents !== (value.deleteLocalEvents !== false) ||
+    JSON.stringify(rooms) !== JSON.stringify(value.rooms || []);
+  const previewCutoffTs =
+    typeof retentionDays === "number" && retentionDays >= 1
+      ? Date.now() - retentionDays * 86_400_000
+      : null;
 
   return (
     <div className="policy-grid">
@@ -541,6 +580,13 @@ function HistoryPolicyForm({
                     </button>
                   ))}
                 </div>
+                {previewCutoffTs && (
+                  <small className="num">
+                    按当前设置，将清理早于{" "}
+                    <strong>{fmtDate(previewCutoffTs)}</strong> 的历史消息，保留近{" "}
+                    {retentionDays} 天内的消息。
+                  </small>
+                )}
               </label>
 
               <label className="field">
@@ -783,6 +829,67 @@ function HistoryPolicyForm({
             {needsCredential && (
               <ErrorBox error="启用定时自动清理需要先配置后台调度凭据（可先关闭定时开关保存，再手动执行，或先前往授权 OIDC 后台凭据）。" />
             )}
+
+            <ErrorBox error={previewError} />
+            {preview && (
+              <div className="preview-box">
+                <div className="preview-box-head">
+                  <div>
+                    <strong>
+                      清理预检结果：预计可清理{" "}
+                      {(preview.totalEligibleMessages ?? 0).toLocaleString()}
+                      {preview.anyEligibleTruncated ? "+" : ""} 条消息
+                    </strong>
+                    <small className="num">
+                      截止时间：{fmtDate(preview.cutoffTs)}（保留近{" "}
+                      {preview.retentionDays} 天）· 已检 {preview.inspectedRooms}
+                      /{preview.totalTargetRooms} 个目标房间
+                      {preview.truncatedRooms ? "（仅展示前 20 个房间）" : ""}
+                    </small>
+                  </div>
+                  <Button kind="icon" title="关闭预检" onClick={() => setPreview(null)}>
+                    <X size={14} />
+                  </Button>
+                </div>
+                {Array.isArray(preview.rooms) && preview.rooms.length > 0 && (
+                  <div className="live-items-list">
+                    {preview.rooms.map((r: Data) => (
+                      <div
+                        className={`live-item-row ${r.eligibleMessages > 0 ? "purged" : ""}`}
+                        key={r.roomId}
+                      >
+                        <span className="live-item-icon">
+                          {r.eligibleMessages > 0 ? (
+                            <CheckCircle2 size={14} />
+                          ) : (
+                            <MinusCircle size={14} />
+                          )}
+                        </span>
+                        <div className="live-item-main">
+                          <strong title={r.roomName || r.roomId}>
+                            {r.roomName || "未命名房间"}
+                          </strong>
+                          <code title={r.roomId}>{r.roomId}</code>
+                          <span className="live-item-note">
+                            {r.reason}
+                            {r.oldestMessageTs || r.newestEventTs
+                              ? `（服务端时间范围：最早消息 ${r.oldestMessageTs ? fmtDate(r.oldestMessageTs) : "无"} ～ 最新事件 ${r.newestEventTs ? fmtDate(r.newestEventTs) : "无"}）`
+                              : ""}
+                          </span>
+                        </div>
+                        <div className="live-item-meta">
+                          <Badge tone={r.eligibleMessages > 0 ? "green" : ""}>
+                            {r.eligibleMessages > 0
+                              ? `可删 ${r.eligibleMessages.toLocaleString()}${r.eligibleTruncated ? "+" : ""} 条`
+                              : "0 条可删"}
+                          </Badge>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="panel-foot">
@@ -795,19 +902,57 @@ function HistoryPolicyForm({
               保存策略
             </Button>
             <Button
-              disabled={!hasSavedPolicy || value.running}
+              disabled={
+                previewBusy ||
+                value.running ||
+                missingIncludeRooms ||
+                !retentionDays ||
+                Number(retentionDays) < 1
+              }
+              title="只读扫描目标房间真实时间线，查看当前设置下有哪些可清理消息（不会删除任何数据）"
+              onClick={() => void runPreview()}
+            >
+              {previewBusy ? (
+                <LoaderCircle size={15} className="spin" />
+              ) : (
+                <Eye size={15} />
+              )}
+              {previewBusy ? "正在预检…" : "预检待清理消息"}
+            </Button>
+            <Button
+              disabled={
+                value.running ||
+                missingIncludeRooms ||
+                needsCredential ||
+                !retentionDays ||
+                Number(retentionDays) < 1
+              }
               title={
-                !hasSavedPolicy
-                  ? "请先点击「保存策略」后再执行"
-                  : "按已保存策略立即在后台执行一次消息清理"
+                isDirty
+                  ? "将先保存当前修改后的策略，再立即在后台执行清理"
+                  : "按当前策略立即在后台执行一次消息清理"
               }
               onClick={() =>
                 operate({
-                  title: "后台执行消息历史清理",
-                  description: `将按已保存的策略（保留 ${value.retentionDays} 天 · ${scopeSummary(value.scope || "all", value.rooms || [])} · ${value.deleteLocalEvents !== false ? "含本地消息" : "仅远端消息"}）在后台逐房间清理过期历史消息，不会阻塞前台操作。清理不可逆，请确认。`,
+                  title: isDirty
+                    ? "保存并后台执行消息历史清理"
+                    : "后台执行消息历史清理",
+                  description: `${isDirty ? "检测到未保存修改，将先保存当前配置，再" : "将"}按策略（保留 ${retentionDays} 天，清理早于 ${previewCutoffTs ? fmtDate(previewCutoffTs) : "截止时间"} 的消息 · ${scopeSummary(scope, rooms)} · ${deleteLocalEvents ? "含本地消息" : "仅远端消息"}）在后台逐房间清理。清理不可逆，请确认。`,
                   danger: true,
-                  submitLabel: "挂起至后台执行",
+                  submitLabel: isDirty ? "保存并挂起执行" : "挂起至后台执行",
                   run: async () => {
+                    if (isDirty) {
+                      const saved = await request("/history-policy", "PUT", {
+                        enabled,
+                        retentionDays: Number(retentionDays),
+                        intervalHours: Number(intervalHours || 24),
+                        scope,
+                        rooms,
+                        deleteLocalEvents,
+                        confirm: true,
+                      });
+                      onUpdate(saved);
+                    }
                     const started = await request("/history-policy/run", "POST", {
                       confirm: true,
                       background: true,
@@ -826,7 +971,11 @@ function HistoryPolicyForm({
               ) : (
                 <Play size={15} />
               )}
-              {value.running ? "后台清理中…" : "立即执行（后台）"}
+              {value.running
+                ? "后台清理中…"
+                : isDirty
+                  ? "保存并立即执行（后台）"
+                  : "立即执行（后台）"}
             </Button>
           </div>
         </form>
@@ -916,6 +1065,12 @@ function HistoryPolicyForm({
 
                   {value.lastResult.counts && (
                     <div className="progress-stats">
+                      {typeof value.lastResult.cutoffTs === "number" && (
+                        <span className="progress-stat-chip">
+                          <span>清理截止时间</span>
+                          <strong>{fmtDate(value.lastResult.cutoffTs)}</strong>
+                        </span>
+                      )}
                       <span className="progress-stat-chip">
                         <span>扫描房间</span>
                         <strong>
@@ -1000,6 +1155,14 @@ function HistoryPolicyForm({
                                     {item.roomName || "未命名房间"}
                                   </strong>
                                   <code title={item.roomId}>{item.roomId}</code>
+                                  {item.reason && (
+                                    <span className="live-item-note">
+                                      {item.reason}
+                                      {item.oldestMessageTs
+                                        ? `（最早消息 ${fmtDate(item.oldestMessageTs)}）`
+                                        : ""}
+                                    </span>
+                                  )}
                                   {item.error && (
                                     <span className="live-item-err">
                                       {item.error}

@@ -451,6 +451,7 @@ pub fn router(state: AppState) -> Router {
             "/api/history-policy",
             get(get_history_policy).put(save_history_policy),
         )
+        .route("/api/history-policy/preview", post(preview_history_policy))
         .route("/api/history-policy/run", post(run_history_policy))
         .route("/api/history-policy/cancel", post(cancel_history_policy))
         .route(
@@ -1145,6 +1146,24 @@ async fn save_history_policy(
     })
     .await?;
     Ok(Json(value))
+}
+async fn preview_history_policy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Payload(input): Payload<Value>,
+) -> Result<Json<Value>> {
+    let (_, s) = auth(&state, &headers, true).await?;
+    let mut obj = input
+        .as_object()
+        .cloned()
+        .ok_or_else(|| AppError::new(400, "请求格式无效"))?;
+    obj.entry("enabled").or_insert(json!(false));
+    obj.entry("intervalHours").or_insert(json!(24));
+    let settings: history::HistorySettings = serde_json::from_value(Value::Object(obj))
+        .map_err(|_| AppError::new(400, "消息保留预览参数格式无效"))?;
+    history::preview(&state, &s.matrix, &s.token, &s.user_id, settings)
+        .await
+        .map(Json)
 }
 async fn run_history_policy(
     State(state): State<AppState>,

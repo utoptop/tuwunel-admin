@@ -71,6 +71,61 @@ async function fake(t) {
         deleted_media: [`${prefix}-1`, `${prefix}-2`],
       });
     }
+    const msgMatch = decodeURIComponent(url.pathname).match(
+      /^\/_synapse\/admin\/v1\/rooms\/([^/]+)\/messages$/,
+    );
+    if (msgMatch && req.method === "GET") {
+      const roomId = msgMatch[1];
+      const nowMs = Date.now();
+      if (roomId === "!diag_old:test") {
+        const events = [
+          {
+            event_id: "$state1",
+            type: "m.room.create",
+            state_key: "",
+            sender: "@admin:test",
+            origin_server_ts: nowMs - 120 * 86400000,
+          },
+          {
+            event_id: "$oldmsg1",
+            type: "m.room.message",
+            sender: "@admin:test",
+            origin_server_ts: nowMs - 100 * 86400000,
+          },
+          {
+            event_id: "$fresh1",
+            type: "m.room.message",
+            sender: "@admin:test",
+            origin_server_ts: nowMs - 5 * 86400000,
+          },
+        ];
+        const dir = url.searchParams.get("dir") || "f";
+        return send({
+          chunk: dir === "b" ? [events[events.length - 1]] : events,
+        });
+      }
+      if (roomId === "!diag_none:test") {
+        const events = [
+          {
+            event_id: "$state2",
+            type: "m.room.create",
+            state_key: "",
+            sender: "@admin:test",
+            origin_server_ts: nowMs - 120 * 86400000,
+          },
+          {
+            event_id: "$recent1",
+            type: "m.room.message",
+            sender: "@admin:test",
+            origin_server_ts: nowMs - 10 * 86400000,
+          },
+        ];
+        const dir = url.searchParams.get("dir") || "f";
+        return send({
+          chunk: dir === "b" ? [events[events.length - 1]] : events,
+        });
+      }
+    }
     const singleRoomMatch = decodeURIComponent(url.pathname).match(
       /^\/_synapse\/admin\/v1\/rooms\/([^/]+)$/,
     );
@@ -141,6 +196,13 @@ async function fake(t) {
             status: "complete",
             resource_id: "!yB1w4A_V12RoomNoColon",
             result: { purged: 14 },
+          },
+          {
+            id: "purge-!diag_old:test",
+            action: "purge_history",
+            status: "complete",
+            resource_id: "!diag_old:test",
+            result: { purged: 1 },
           },
         ],
       });
@@ -954,4 +1016,53 @@ test("manual media tools sweep runs asynchronously in background, supports cance
   assert.equal(state.running, false);
   assert.equal(state.lastResult.canceled, true);
   assert.equal(state.lastResult.ok, false);
+});
+test("history preview diagnoses timeline dates and execution uses exact purge_up_to_event_id boundary", async (t) => {
+  const f = await fixture(t);
+  await f.call("/login", "POST", { accessToken: "test" });
+
+  const prev = await f.call("/history-policy/preview", "POST", {
+    retentionDays: 90,
+    scope: "include",
+    rooms: ["!diag_old:test", "!diag_none:test"],
+    deleteLocalEvents: true,
+  });
+  assert.equal(prev.status, 200, JSON.stringify(prev.data));
+  assert.equal(prev.data.totalEligibleMessages, 1);
+  assert.equal(prev.data.rooms.length, 2);
+  const rOld = prev.data.rooms.find((r) => r.roomId === "!diag_old:test");
+  assert.equal(rOld.eligibleMessages, 1);
+  assert.equal(rOld.stateEventsBeforeCutoff, 1);
+  assert.equal(rOld.boundaryEventId, "$fresh1");
+  const rNone = prev.data.rooms.find((r) => r.roomId === "!diag_none:test");
+  assert.equal(rNone.eligibleMessages, 0);
+  assert.equal(rNone.stateEventsBeforeCutoff, 1);
+  assert.match(rNone.reason, /晚于截止时间/);
+
+  // Executing against both rooms uses purge_up_to_event_id=$fresh1 for !diag_old:test
+  // and cleanly skips !diag_none:test with diagnostic reason.
+  await f.call("/history-policy", "PUT", {
+    enabled: false,
+    retentionDays: 90,
+    intervalHours: 24,
+    scope: "include",
+    rooms: ["!diag_old:test", "!diag_none:test"],
+    deleteLocalEvents: true,
+    confirm: true,
+  });
+  f.upstream.calls.length = 0;
+  const run = await f.call("/history-policy/run", "POST", { confirm: true });
+  assert.equal(run.status, 200, JSON.stringify(run.data));
+  assert.equal(run.data.lastResult.ok, true);
+  assert.equal(run.data.lastResult.counts.purgedRooms, 1);
+  assert.equal(run.data.lastResult.counts.purgedEvents, 1);
+  assert.equal(run.data.lastResult.counts.skippedRooms, 1);
+  const purgeCalls = f.upstream.calls.filter((c) =>
+    c.path.startsWith("/_synapse/admin/v1/purge_history/"),
+  );
+  assert.equal(purgeCalls.length, 1);
+  assert.equal(purgeCalls[0].path, "/_synapse/admin/v1/purge_history/!diag_old:test");
+  assert.equal(purgeCalls[0].body.purge_up_to_event_id, "$fresh1");
+  assert.equal(purgeCalls[0].body.purge_up_to_ts, undefined);
+  assert.equal(purgeCalls[0].body.delete_local_events, true);
 });
